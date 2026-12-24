@@ -100,7 +100,7 @@ project's apt repository:
 
 ```bash
 sudo curl -fsSLo /etc/apt/keyrings/homebase.asc https://tjameswilliams.github.io/ai-homebase/apt/key.asc
-echo "deb [signed-by=/etc/apt/keyrings/homebase.asc] https://tjameswilliams.github.io/ai-homebase/apt stable main" |
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/homebase.asc] https://tjameswilliams.github.io/ai-homebase/apt stable main" |
   sudo tee /etc/apt/sources.list.d/homebase.list
 sudo apt update
 sudo apt install homebase
