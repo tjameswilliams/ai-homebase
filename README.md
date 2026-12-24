@@ -230,8 +230,10 @@ Some answers carry no usage, and `homebase usage` says how many:
 - A transcription is only measured when the provider's answer gives the
   length of the audio, or the upload is in a format the gateway can measure
   (see below).
-- Answers on a `raw` surface and WebSocket sessions are logged as requests
-  but not metered.
+- A WebSocket session is only metered on the OpenAI format, and only when
+  its events are in a shape the gateway knows (see below).
+- Answers and sessions on a `raw` surface are logged as requests but not
+  metered.
 
 Speech, transcription and images are not counted in tokens, so on the OpenAI
 format each has a count of its own:
@@ -258,6 +260,33 @@ billed that way), the tokens are counted as usual. The request is read as it
 streams past, the same way answers are: nothing is held back, an upload is
 never kept, and a request in a shape the gateway does not know is logged
 without a count.
+
+A WebSocket session (`/v1/realtime`, or `/v1/responses` in WebSocket mode)
+is relayed byte for byte, and metered from what the provider sends on it:
+
+| Event | What is counted |
+|---|---|
+| `response.done` (Realtime) | the response's input, cached input and output tokens |
+| `response.completed`, `response.incomplete`, `response.failed` (Responses) | the same, under the model the response names |
+| `conversation.item.input_audio_transcription.completed` | what transcribing the session's input used, in tokens or in seconds of audio |
+
+A session can last an hour and hold many responses, so it is logged when it
+ends, with the sum of what its responses used. It is logged once for each
+model it used: a voice session that also transcribes what it hears is two
+requests in the log, one under the session's model and one under the
+transcribing model, because the provider bills the two at different prices.
+The session's model is the one the provider names when the session opens,
+or failing that the `?model=` of the request. A session that ends without
+asking for anything is logged as having used nothing. One whose events are
+in another shape, or which the gateway cannot follow (a WebSocket extension
+other than `permessage-deflate`), is relayed all the same and counted among
+the requests without readable usage.
+
+Two things to know when pricing a voice model. Its token counts include
+audio tokens, which providers price well above text tokens, and the gateway
+has one input and one output price per model: set them for the kind of
+token the model mostly uses, and read the cost as rougher than usual. And a
+session is not in the log until it ends, so neither is its cost.
 
 ### What it cost
 

@@ -12,11 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
 use common::{UPSTREAM_KEY, spawn_with_socket};
+use futures_util::{SinkExt, StreamExt};
 use homebase::Config;
 use homebase_api::{
     BalanceKind, BalanceSource, BalanceSpec, CreateClient, CreateProvider, Decimal, EventKind,
@@ -195,6 +197,60 @@ async fn images(body: Bytes) -> Response {
     json_answer(r#"{"created":1,"data":[{"b64_json":"AAAA"}]}"#)
 }
 
+const RT_CREATED: &str = r#"{"type":"session.created","event_id":"e1","session":{"type":"realtime","id":"sess_1","model":"rt-1","audio":{"input":{"transcription":{"model":"stt-1"}}}}}"#;
+const RT_DONE: &str = r#"{"type":"response.done","event_id":"e9","response":{"object":"realtime.response","id":"resp_1","status":"completed","usage":{"total_tokens":253,"input_tokens":132,"output_tokens":121,"input_token_details":{"text_tokens":119,"audio_tokens":13,"cached_tokens":64},"output_token_details":{"text_tokens":30,"audio_tokens":91}}}}"#;
+const RT_HEARD: &str = r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"hello","usage":{"type":"tokens","total_tokens":26,"input_tokens":17,"input_token_details":{"audio_tokens":17},"output_tokens":9}}"#;
+
+fn rt_audio() -> String {
+    format!(
+        r#"{{"type":"response.output_audio.delta","delta":"{}"}}"#,
+        "QUJD".repeat(20_000)
+    )
+}
+
+/// A session in the shape of the Realtime API: it answers `respond` with
+/// audio and the response's usage, and `listen` with a transcription.
+async fn realtime(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        let text = |text: &str| Message::Text(text.into());
+        let mut waiting = vec![text(RT_CREATED)];
+        loop {
+            for message in waiting.drain(..) {
+                if socket.send(message).await.is_err() {
+                    return;
+                }
+            }
+            match socket.recv().await {
+                Some(Ok(Message::Text(asked))) if asked.as_str() == "respond" => {
+                    waiting = vec![
+                        text(&rt_audio()),
+                        Message::Binary(vec![0x7b; 3000].into()),
+                        text(RT_DONE),
+                    ];
+                }
+                Some(Ok(Message::Text(asked))) if asked.as_str() == "listen" => {
+                    waiting = vec![text(RT_HEARD)];
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+}
+
+/// A session in a shape of its own, usage and all.
+async fn other_session(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        let hello = r#"{"event":"ready","model":"own-1","usage":{"input_tokens":5}}"#;
+        let _ = socket.send(Message::Text(hello.into())).await;
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+}
+
 async fn spawn_upstream() -> (std::net::SocketAddr, Upstream) {
     let up = Upstream::default();
     *up.balance.lock().unwrap() = r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.34","granted_balance":"2.00","topped_up_balance":"10.34"}]}"#.to_owned();
@@ -205,6 +261,8 @@ async fn spawn_upstream() -> (std::net::SocketAddr, Upstream) {
         .route("/u/audio/transcriptions", post(transcription))
         .route("/u/images/generations", post(images))
         .route("/u/images/edits", post(images))
+        .route("/u/realtime", get(realtime))
+        .route("/u/realtime/other", get(other_session))
         .route("/a/v1/messages", post(messages))
         .route("/u/user/balance", get(balance))
         .route("/u/credits", get(credits))
@@ -993,6 +1051,131 @@ async fn a_recording_is_measured_when_the_answer_does_not_give_its_length() {
     assert_eq!((total.input_tokens, total.unpriced), (30, 1));
     // 165.345 seconds at 0.006 a minute.
     assert_eq!(shown(&total.cost), ["0.0165345 USD"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_websocket_session_is_metered_by_what_the_provider_says_it_used() {
+    use tokio_tungstenite::tungstenite::Message as Sent;
+
+    let (up, _upstream) = spawn_upstream().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
+    add(&admin, "p", spec(up), true).await;
+    let started = now();
+    let named = |model: &str| Some(model.to_owned());
+    type Session = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    let connect = async |path: &str| -> Session {
+        let (session, handshake) =
+            tokio_tungstenite::connect_async(format!("ws://{}{path}", running.addr))
+                .await
+                .unwrap();
+        assert_eq!(handshake.status(), 101);
+        session
+    };
+    let next = async |session: &mut Session| -> Sent {
+        tokio::time::timeout(Duration::from_secs(5), session.next())
+            .await
+            .expect("the provider's message did not arrive")
+            .unwrap()
+            .unwrap()
+    };
+
+    // A session with two responses and one transcription of what it heard.
+    // Everything the provider sends arrives as it was sent.
+    let mut session = connect("/p/v1/realtime?model=asked-for").await;
+    assert_eq!(next(&mut session).await, Sent::Text(RT_CREATED.into()));
+    for _ in 0..2 {
+        session.send(Sent::Text("respond".into())).await.unwrap();
+        assert_eq!(next(&mut session).await, Sent::Text(rt_audio().into()));
+        assert_eq!(
+            next(&mut session).await,
+            Sent::Binary(vec![0x7b; 3000].into())
+        );
+        assert_eq!(next(&mut session).await, Sent::Text(RT_DONE.into()));
+    }
+    session.send(Sent::Text("listen".into())).await.unwrap();
+    assert_eq!(next(&mut session).await, Sent::Text(RT_HEARD.into()));
+    // Nothing is in the log while the session is open.
+    assert!(admin.requests(10, None).await.unwrap().is_empty());
+    session.close(None).await.unwrap();
+    drop(session);
+
+    // Once it ends it is in the log once for each model it used: the
+    // session itself under its own model, with cached input told apart,
+    // then what the transcribing model used.
+    let mut records = logged(&admin, 2).await;
+    let (heard, own) = (records.remove(0), records.remove(0));
+    let summary = &own.summary;
+    assert_eq!(
+        (
+            summary.method.as_str(),
+            summary.path.as_str(),
+            summary.status
+        ),
+        ("GET", "/v1/realtime", 101)
+    );
+    assert!(summary.completed && summary.bytes > 160_000);
+    assert_eq!(summary.usage.as_ref().unwrap().model, named("rt-1"));
+    assert_eq!(counts(&own), (Some(136), Some(242), Some(128), None));
+    assert_eq!(heard.summary.usage.as_ref().unwrap().model, named("stt-1"));
+    assert_eq!(counts(&heard), (Some(17), Some(9), None, None));
+    assert_eq!((heard.summary.status, heard.summary.bytes), (101, 0));
+
+    // A session that asks for nothing used nothing, and is named by the
+    // provider, not by what the request asked for.
+    let mut session = connect("/p/v1/realtime?model=asked-for").await;
+    assert_eq!(next(&mut session).await, Sent::Text(RT_CREATED.into()));
+    session.close(None).await.unwrap();
+    drop(session);
+    let idle = logged(&admin, 3).await.remove(0);
+    assert_eq!(idle.summary.usage.as_ref().unwrap().model, named("rt-1"));
+    assert_eq!(counts(&idle), (Some(0), Some(0), None, None));
+
+    // A session in a shape the gateway does not know is relayed all the
+    // same, and logged without usage.
+    let mut session = connect("/p/v1/realtime/other").await;
+    let hello = next(&mut session).await;
+    assert!(matches!(&hello, Sent::Text(text) if text.contains("own-1")));
+    session.close(None).await.unwrap();
+    drop(session);
+    let unknown = logged(&admin, 4).await.remove(0);
+    assert_eq!(unknown.summary.status, 101);
+    assert_eq!(unknown.summary.usage, None);
+
+    // Totals: the unknown session is owned up to, and with a price for the
+    // session's model alone, what the other model used is unpriced.
+    let mut priced = spec(up);
+    let mut pricing = PricingSpec {
+        currency: "USD".into(),
+        ..PricingSpec::default()
+    };
+    pricing.models.insert(
+        "rt-1".into(),
+        Price {
+            input: Some(d("4")),
+            output: Some(d("16")),
+            cache_read: Some(d("0.4")),
+            ..Price::default()
+        },
+    );
+    priced.pricing = Some(pricing);
+    set_spec(&admin, "p", priced).await;
+    let report = admin.usage(started, now() + 1, None, &[]).await.unwrap();
+    let total = &report.total;
+    assert_eq!((total.requests, total.failed), (4, 0));
+    assert_eq!((total.metered, total.unread, total.unpriced), (3, 1, 1));
+    assert_eq!(
+        (
+            total.input_tokens,
+            total.output_tokens,
+            total.cache_read_tokens
+        ),
+        (153, 251, 128)
+    );
+    // 136 in at 4, 242 out at 16 and 128 cached at 0.4, a million.
+    assert_eq!(shown(&total.cost), ["0.0044672 USD"]);
 }
 
 // ---------------------------------------------------------------------------

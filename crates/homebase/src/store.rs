@@ -705,8 +705,8 @@ impl Store {
                     SUM(status >= 400 OR completed = 0),
                     SUM(COALESCE(input_tokens, output_tokens, cache_read_tokens,
                                  cache_write_tokens, characters, audio_ms, images) IS NOT NULL),
-                    SUM(method = 'POST' AND status < 400 AND surface != 'raw'
-                        AND cost_nanos IS NULL
+                    SUM((method = 'POST' OR status = 101) AND status < 400
+                        AND surface != 'raw' AND cost_nanos IS NULL
                         AND COALESCE(input_tokens, output_tokens, cache_read_tokens,
                                      cache_write_tokens, characters, audio_ms, images) IS NULL),
                     SUM(COALESCE(input_tokens, 0)), SUM(COALESCE(output_tokens, 0)),

@@ -16,6 +16,7 @@ use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
 use crate::gateway::{Gateway, ProviderEntry};
 use crate::route::{self, Route, RouteError};
+use crate::session::{self, Tapped};
 use crate::unified;
 use crate::usage;
 
@@ -375,6 +376,16 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     if let (Some(client_upgrade), StatusCode::SWITCHING_PROTOCOLS) = (client_upgrade, status) {
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
         let relay_gateway = gateway.clone();
+        // Read what the session used from what the provider sends, when it
+        // is of a kind that says.
+        let reader = upgrade.as_ref().and_then(|protocol| {
+            session::plan(
+                surface_kind,
+                protocol,
+                parts.uri.query(),
+                upstream_resp.headers(),
+            )
+        });
         tokio::spawn(async move {
             let (client_io, upstream_io) = match tokio::try_join!(client_upgrade, upstream_upgrade)
             {
@@ -385,7 +396,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
                 }
             };
             let mut client_io = TokioIo::new(client_io);
-            let mut upstream_io = TokioIo::new(upstream_io);
+            let mut upstream_io = Tapped::new(TokioIo::new(upstream_io), reader);
             let outcome = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
             summary.ms = started.elapsed().as_millis() as u64;
             match outcome {
@@ -398,7 +409,19 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
                     tracing::info!(provider = %summary.provider, error = %e, "upgraded connection ended");
                 }
             }
-            relay_gateway.finished(summary);
+            // A session is recorded once for each model it used: the first
+            // record is the session itself, and the others carry only what
+            // another model used in it.
+            let mut used = upstream_io.finish().into_iter();
+            summary.usage = used.next();
+            relay_gateway.finished(summary.clone());
+            for usage in used {
+                relay_gateway.finished(RequestSummary {
+                    bytes: 0,
+                    usage: Some(usage),
+                    ..summary.clone()
+                });
+            }
         });
 
         // Pass the handshake response through, including its upgrade headers.

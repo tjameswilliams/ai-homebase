@@ -264,9 +264,10 @@ struct RawUsage {
     input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     output_tokens: Option<u64>,
-    #[serde(default, deserialize_with = "lenient")]
+    // The Realtime API spells the two below without the plural.
+    #[serde(default, alias = "input_token_details", deserialize_with = "lenient")]
     input_tokens_details: Option<Details>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, alias = "output_token_details", deserialize_with = "lenient")]
     output_tokens_details: Option<Details>,
     #[serde(default, deserialize_with = "lenient")]
     cache_read_input_tokens: Option<u64>,
@@ -393,6 +394,140 @@ fn absorb(plan: Plan, usage: &mut Usage, text: &[u8]) {
     });
     if let Some(raw) = raw {
         merge(usage, normalise(dialect, &raw));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The events of a WebSocket session
+// ---------------------------------------------------------------------------
+
+/// One event a provider sent on a WebSocket session, in the shapes of the
+/// OpenAI Realtime API and of the Responses API's WebSocket mode.
+#[derive(Deserialize, Default)]
+struct Event {
+    #[serde(default, rename = "type", deserialize_with = "lenient")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    response: Option<Inner>,
+    /// A finished transcription of what the session heard carries its own.
+    #[serde(default, deserialize_with = "lenient")]
+    usage: Option<RawUsage>,
+    #[serde(default, deserialize_with = "lenient")]
+    session: Option<Session>,
+}
+
+#[derive(Deserialize, Default)]
+struct Session {
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    audio: Option<SessionAudio>,
+    /// Where the transcribing model was named before the API settled.
+    #[serde(default, deserialize_with = "lenient")]
+    input_audio_transcription: Option<Named>,
+}
+
+#[derive(Deserialize, Default)]
+struct SessionAudio {
+    #[serde(default, deserialize_with = "lenient")]
+    input: Option<SessionInput>,
+}
+
+#[derive(Deserialize, Default)]
+struct SessionInput {
+    #[serde(default, deserialize_with = "lenient")]
+    transcription: Option<Named>,
+}
+
+#[derive(Deserialize, Default)]
+struct Named {
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<String>,
+}
+
+/// What one event of a session says that matters to the ledger.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Said {
+    /// The session's settings: its model, and the model that transcribes
+    /// what it hears, where each is named.
+    Session {
+        model: Option<String>,
+        transcriber: Option<String>,
+    },
+    /// A response ended, having used this much. `model` is the response's
+    /// own, where it names one.
+    Response { model: Option<String>, usage: Usage },
+    /// Something the session heard was transcribed, by the transcribing
+    /// model and at its price.
+    Heard(Usage),
+}
+
+/// True when an event may be one [`said`] reads, without parsing it. Most of
+/// a session is audio, in events this turns away.
+pub(crate) fn may_say(text: &[u8]) -> bool {
+    let holds = |word: &[u8]| text.windows(word.len()).any(|at| at == word);
+    has_usage_object(text) || holds(b"session.created") || holds(b"session.updated")
+}
+
+/// Read one event of a session. Usage is taken only from the events that
+/// close something, each of which comes once: a running total would
+/// otherwise be counted twice.
+pub(crate) fn said(text: &[u8]) -> Option<Said> {
+    let event = serde_json::from_slice::<Event>(text).ok()?;
+    let name = |model: Option<String>| {
+        model
+            .filter(|model| !model.is_empty())
+            .map(|model| truncate(model, 200))
+    };
+    match event.kind?.as_str() {
+        "session.created"
+        | "session.updated"
+        | "transcription_session.created"
+        | "transcription_session.updated" => {
+            let session = event.session?;
+            let transcriber = session
+                .audio
+                .and_then(|audio| audio.input)
+                .and_then(|input| input.transcription)
+                .or(session.input_audio_transcription)
+                .and_then(|named| named.model);
+            Some(Said::Session {
+                model: name(session.model),
+                transcriber: name(transcriber),
+            })
+        }
+        "response.done" | "response.completed" | "response.incomplete" | "response.failed" => {
+            let response = event.response?;
+            Some(Said::Response {
+                model: name(response.model),
+                usage: normalise(Dialect::OpenAi, &response.usage?),
+            })
+        }
+        "conversation.item.input_audio_transcription.completed" => {
+            Some(Said::Heard(normalise(Dialect::OpenAi, &event.usage?)))
+        }
+        _ => None,
+    }
+}
+
+/// Add what one part of a session used to what the parts before it used.
+pub(crate) fn add(into: &mut Usage, from: &Usage) {
+    let sum = |into: &mut Option<u64>, from: Option<u64>| {
+        if let Some(from) = from {
+            *into = Some(into.unwrap_or(0).saturating_add(from));
+        }
+    };
+    sum(&mut into.input_tokens, from.input_tokens);
+    sum(&mut into.output_tokens, from.output_tokens);
+    sum(&mut into.cache_read_tokens, from.cache_read_tokens);
+    sum(&mut into.cache_write_tokens, from.cache_write_tokens);
+    sum(&mut into.reasoning_tokens, from.reasoning_tokens);
+    sum(&mut into.audio_ms, from.audio_ms);
+    if let Some(cost) = from.cost {
+        into.cost = Some(
+            into.cost
+                .map_or(cost, |so_far| so_far.checked_add(cost).unwrap_or(so_far)),
+        );
     }
 }
 

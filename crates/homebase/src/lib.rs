@@ -25,6 +25,7 @@ pub mod route;
 pub mod secret;
 pub mod server;
 pub mod service;
+mod session;
 mod store;
 pub mod tailnet;
 pub mod templates;
