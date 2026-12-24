@@ -610,9 +610,12 @@ publishes a GitHub release, and writes the formula to
 [apt workflow](.github/workflows/apt-repo.yml) then rebuilds the apt
 repository from the latest releases and publishes it with GitHub Pages.
 
-They need two repository secrets: `HOMEBREW_TAP_TOKEN`, a fine-grained token
-with write access to the tap's contents, and `APT_SIGNING_KEY`, an armored
-GPG secret key without a passphrase. The key's public half is what users
+To rehearse the build without publishing anything, start the release
+workflow by hand: `gh workflow run release.yml`.
+
+They need two repository secrets: `HOMEBREW_TAP_DEPLOY_KEY`, the private
+half of an SSH deploy key with write access to the tap, and
+`APT_SIGNING_KEY`, an armored GPG secret key without a passphrase. The key's public half is what users
 install as `/etc/apt/keyrings/homebase.asc`, so replacing it means every
 user has to fetch it again.
 
