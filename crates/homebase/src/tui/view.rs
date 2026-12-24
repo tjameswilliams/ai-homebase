@@ -688,7 +688,52 @@ fn provider_detail(sheet: &mut Sheet, model: &Model, p: &ProviderView) {
 // Usage
 // ---------------------------------------------------------------------------
 
-fn usage_cells(row: &UsageRow) -> [Cell<'static>; 6] {
+/// A column for what is not counted in tokens: its heading, its width, and
+/// what a row shows in it, with how much there is to show.
+type OtherColumn = (&'static str, u16, fn(&UsageRow) -> (u64, String));
+
+/// The width of the usage table's other columns, with the gaps between
+/// them, and the least its model column should be left with.
+const USAGE_FIXED: u16 = 14 + 8 + 6 + 8 + 8 + 8 + 16 + 7;
+const USAGE_MODEL: u16 = 12;
+
+/// The columns for characters, audio and images: each is there only when
+/// the period as a whole, `total`, has some. Where `room` is too little
+/// for them side by side, they share one column: as wide as the longest of
+/// what the `rows` show in it, but no wider than the room, so that a row
+/// with two counts is cut short before the model names are.
+fn other_columns(total: &UsageRow, rows: &[UsageRow], room: u16) -> Vec<OtherColumn> {
+    let all: [OtherColumn; 3] = [
+        ("Chars", 8, |row| {
+            (row.characters, format::tokens(row.characters))
+        }),
+        ("Audio", 8, |row| {
+            (row.audio_ms, format::audio(row.audio_ms))
+        }),
+        ("Images", 6, |row| (row.images, row.images.to_string())),
+    ];
+    let separate: Vec<OtherColumn> = all
+        .into_iter()
+        .filter(|(_, _, of)| of(total).0 > 0)
+        .collect();
+    let needed: u16 = separate.iter().map(|(_, width, _)| width + 1).sum();
+    if separate.len() > 1 && needed > room {
+        let shared: fn(&UsageRow) -> (u64, String) = |row| {
+            let counts = format::row_other_counts(row);
+            (counts.len() as u64, counts.join(", "))
+        };
+        let width = rows
+            .iter()
+            .map(|row| shared(row).1.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp("Other".len(), usize::from(room.saturating_sub(1)).max(12));
+        return vec![("Other", width as u16, shared)];
+    }
+    separate
+}
+
+fn usage_cells(row: &UsageRow, other: &[OtherColumn]) -> Vec<Cell<'static>> {
     let failed = if row.failed > 0 {
         Cell::from(row.failed.to_string()).style(bad())
     } else {
@@ -701,18 +746,28 @@ fn usage_cells(row: &UsageRow) -> [Cell<'static>; 6] {
             Cell::from(format::tokens(n))
         }
     };
-    [
+    let mut cells = vec![
         Cell::from(row.requests.to_string()),
         failed,
         count(row.input_tokens),
         count(row.cache_read_tokens + row.cache_write_tokens),
         count(row.output_tokens),
-        if row.cost.is_empty() {
-            Cell::from("-").style(dim())
-        } else {
-            Cell::from(format::monies(&row.cost))
-        },
-    ]
+    ];
+    cells.extend(other.iter().map(|(_, width, of)| match of(row) {
+        (0, _) => Cell::from("-").style(dim()),
+        // What does not fit says so, rather than look like all there is.
+        (_, text) if text.chars().count() > usize::from(*width) => {
+            let kept: String = text.chars().take(usize::from(*width) - 1).collect();
+            Cell::from(format!("{kept}…"))
+        }
+        (_, text) => Cell::from(text),
+    }));
+    cells.push(if row.cost.is_empty() {
+        Cell::from("-").style(dim())
+    } else {
+        Cell::from(format::monies(&row.cost))
+    });
+    cells
 }
 
 fn usage(frame: &mut Frame, area: Rect, model: &Model) {
@@ -753,15 +808,23 @@ fn usage(frame: &mut Frame, area: Rect, model: &Model) {
     note(format!("All providers: {}", sum.join(" · ")), bold());
     if !total.cost.is_empty() {
         note(
-            "Cost is worked out here from token counts and the prices set for each provider (or as reported per request). It is an estimate, not a bill.".into(),
+            "Cost is worked out here from what was counted and the prices set for each provider (or as reported per request). It is an estimate, not a bill.".into(),
             dim(),
         );
     }
+    // The table's borders and its mark for the selected row take four.
+    let room = area.width.saturating_sub(4 + USAGE_FIXED + USAGE_MODEL);
+    let other = other_columns(total, &report.rows, room);
     if total.unpriced > 0 {
         note(
             format!(
-                "{} requests are missing from Cost: no price is set for their model. Set one with: homebase provider price <name> <model> --input <per million> --output <per million>",
-                total.unpriced
+                "{} requests are missing from Cost: no price is set for what their model used. Set one with: homebase provider price <name> <model> --input <per million> --output <per million>{}",
+                total.unpriced,
+                if other.is_empty() {
+                    ""
+                } else {
+                    " (for speech, audio and images: --characters, --audio-minute, --image)"
+                }
             ),
             warn(),
         );
@@ -769,7 +832,7 @@ fn usage(frame: &mut Frame, area: Rect, model: &Model) {
     if total.unread > 0 {
         note(
             format!(
-                "{} requests succeeded without usage the gateway could read; their tokens are not counted.",
+                "{} requests succeeded without usage the gateway could read; what they used is not counted.",
                 total.unread
             ),
             warn(),
@@ -786,26 +849,33 @@ fn usage(frame: &mut Frame, area: Rect, model: &Model) {
     };
     let rows = report.rows.iter().map(|row| {
         let mut cells = vec![label(&row.provider), label(&row.model)];
-        cells.extend(usage_cells(row));
+        cells.extend(usage_cells(row, &other));
         Row::new(cells)
     });
+    let mut header = vec![
+        "Provider", "Model", "Requests", "Failed", "Input", "Cached", "Output",
+    ];
+    let mut widths = vec![
+        Constraint::Length(14),
+        Constraint::Fill(1),
+        Constraint::Length(8),
+        Constraint::Length(6),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    for (heading, width, _) in &other {
+        header.push(heading);
+        widths.push(Constraint::Length(*width));
+    }
+    header.push("Cost");
+    widths.push(Constraint::Length(16));
     table(
         frame,
         list,
         title,
-        &[
-            "Provider", "Model", "Requests", "Failed", "Input", "Cached", "Output", "Cost",
-        ],
-        &[
-            Constraint::Length(14),
-            Constraint::Fill(1),
-            Constraint::Length(8),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(8),
-            Constraint::Length(16),
-        ],
+        &header,
+        &widths,
         rows,
         model.selected.usage,
     );

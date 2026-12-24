@@ -409,7 +409,7 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 | View | Shows | Keys |
 |---|---|---|
 | 1 Providers | each provider, its key state, balance, last check and request count; details, usage and models of the selected one | `a` add, `e` edit, `s` set key, `x` delete key, `space` on/off, `t` test, `T` test all, `m` models, `b` read the balance now, `B` enter a starting balance, `c` client settings, `d` remove |
-| 2 Usage | requests, tokens and estimated cost by provider and model | `p` today, 24 hours, 7 days or 30 days |
+| 2 Usage | requests, tokens, characters, audio, images and estimated cost by provider and model | `p` today, 24 hours, 7 days or 30 days |
 | 3 Client keys | names, roles and the first characters of each key | `a` create (the key is shown once), `d` remove |
 | 4 Activity | requests as they finish (with token counts in a wide window), and changes, since the interface was opened | |
 | 5 Audit log | who changed what, with the selected entry in full | |

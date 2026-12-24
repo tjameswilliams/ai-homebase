@@ -408,6 +408,43 @@ fn act(model: &mut Model, action: Action) {
 }
 
 #[test]
+fn the_usage_view_shows_what_is_not_counted_in_tokens() {
+    let mut model = sample();
+    act(&mut model, Action::NextTab);
+    let sheet = model.usage.as_mut().unwrap();
+    let mut spoken = usage_row("speech", "fish-drama-3", 5, [0, 0, 0], "0.0031");
+    spoken.characters = 206_400;
+    let mut heard = usage_row("speech", "whisper-1", 9, [0, 0, 0], "");
+    (heard.audio_ms, heard.unpriced) = (3_725_000, 9);
+    let mut drawn = usage_row("openai", "gpt-image-1", 2, [1_200, 0, 8_400], "0.2400");
+    drawn.images = 4;
+    let total = &mut sheet.report.total;
+    total.requests += 16;
+    total.unpriced += 9;
+    (total.characters, total.audio_ms, total.images) = (206_400, 3_725_000, 4);
+    // A model that both speaks and listens has two counts to show.
+    let mut both = usage_row("speech", "voice-chat", 1, [0, 0, 0], "");
+    (both.characters, both.audio_ms) = (1_200, 42_000);
+    sheet.report.rows.extend([drawn, spoken, both, heard]);
+    // The columns are there because the period has some of each; a row
+    // without any shows a dash.
+    insta::assert_snapshot!("usage_other_counts", render(&model, 124, 22));
+    // Where they would crowd out the names, they share one column.
+    insta::assert_snapshot!("usage_other_counts_narrow", render(&model, 104, 24));
+    // With only speech in the period, only its column is added.
+    let sheet = model.usage.as_mut().unwrap();
+    (sheet.report.total.audio_ms, sheet.report.total.images) = (0, 0);
+    sheet.report.rows.truncate(5);
+    sheet.report.rows.remove(4);
+    sheet
+        .report
+        .rows
+        .push(usage_row("speech", "fish-drama-3", 5, [0, 0, 0], ""));
+    sheet.report.rows[4].characters = 206_400;
+    insta::assert_snapshot!("usage_speech_only", render(&model, 110, 20));
+}
+
+#[test]
 fn the_views_look_like_this() {
     let mut model = sample();
     insta::assert_snapshot!("providers_wide", render(&model, 124, 26));
