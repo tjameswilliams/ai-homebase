@@ -44,8 +44,9 @@ Balances: every balance has a `source`. `provider_api` is the provider's own fig
 is a figure the user entered, less the cost the gateway metered since; say so when you report it. \
 `unknown` means there is no figure, not that the balance is zero.
 
-Costs are estimates from token counts and prices the user configured; requests whose model has \
-no price are left out and counted in `unpriced`.
+Costs are estimates from what the gateway counted (tokens, characters of speech, audio \
+transcribed, images) and prices the user configured; requests whose model has no price for what \
+they used are left out and counted in `unpriced`.
 
 Provider API keys cannot be read, set or changed through these tools. When a provider needs a \
 key, ask the user to run `homebase provider set-key <name>` in their own terminal.";
@@ -174,7 +175,7 @@ fn spec_schema() -> Value {
             },
             "pricing": {
                 "type": "object",
-                "description": "Prices per million tokens. Prefer the set_price tool.",
+                "description": "Prices by model. Prefer the set_price tool.",
                 "properties": {
                     "currency": {"type": "string"},
                     "models": {"type": "object"}
@@ -240,7 +241,7 @@ static TOOLS: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             Look,
             "get_usage",
             "Usage and cost",
-            "Requests, tokens and estimated cost that went through the gateway in a period, grouped as asked. Costs cover only models with a configured price; `unpriced` counts the rest.",
+            "Requests, what they used (tokens, characters of speech, milliseconds of audio transcribed, images) and estimated cost that went through the gateway in a period, grouped as asked. Costs cover only models with a configured price; `unpriced` counts the rest.",
             schema(
                 json!({
                     "hours": {"type": "number", "description": "How far back to look. Default 24.", "exclusiveMinimum": 0, "maximum": 8784},
@@ -354,7 +355,7 @@ static TOOLS: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             Change,
             "set_price",
             "Set a model's price",
-            "Set or remove the price of a model, per million tokens, used to estimate cost. Use the provider's own model name, or \"*\" for every model without its own price. Figures you leave out keep their value. Changing a price re-prices past usage.",
+            "Set or remove the price of a model, used to estimate cost: tokens and characters per million, audio per minute, images each. Use the provider's own model name, or \"*\" for every model without its own price. Figures you leave out keep their value. Changing a price re-prices past usage.",
             schema(
                 json!({
                     "provider": provider_name(),
@@ -363,6 +364,9 @@ static TOOLS: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                     "output": {"type": ["number", "string"], "description": "Per million output tokens."},
                     "cache_read": {"type": ["number", "string"], "description": "Per million input tokens read from a cache. Defaults to the input price."},
                     "cache_write": {"type": ["number", "string"], "description": "Per million input tokens written to a cache. Defaults to the input price."},
+                    "characters": {"type": ["number", "string"], "description": "Per million characters of text to be spoken (text to speech)."},
+                    "audio_minute": {"type": ["number", "string"], "description": "Per minute of audio transcribed (speech to text)."},
+                    "image": {"type": ["number", "string"], "description": "Per image asked for."},
                     "currency": {"type": "string", "description": "The currency of all this provider's prices, e.g. USD."},
                     "remove": {"type": "boolean", "description": "Remove this model's price instead of setting it."}
                 }),
@@ -474,6 +478,9 @@ struct PriceArgs {
     output: Option<Decimal>,
     cache_read: Option<Decimal>,
     cache_write: Option<Decimal>,
+    characters: Option<Decimal>,
+    audio_minute: Option<Decimal>,
+    image: Option<Decimal>,
     currency: Option<String>,
     #[serde(default)]
     remove: bool,
@@ -746,6 +753,9 @@ impl McpServer {
             output,
             cache_read,
             cache_write,
+            characters,
+            audio_minute,
+            image,
             currency,
             remove,
         } = args;
@@ -768,6 +778,9 @@ impl McpServer {
                 output: output.or(price.output),
                 cache_read: cache_read.or(price.cache_read),
                 cache_write: cache_write.or(price.cache_write),
+                characters: characters.or(price.characters),
+                audio_minute: audio_minute.or(price.audio_minute),
+                image: image.or(price.image),
             };
         }
         spec.pricing = (!pricing.models.is_empty()).then_some(pricing);

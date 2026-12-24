@@ -6,12 +6,15 @@
 //! a small database and is managed through the admin API (`/api/v1`).
 
 pub mod admin;
+mod asked;
+mod audio;
 pub mod balance;
 mod body;
 mod clientcfg;
 pub mod config;
 pub mod crypto;
 pub mod events;
+mod form;
 pub mod gateway;
 mod ledger;
 pub mod lifecycle;

@@ -59,8 +59,15 @@ impl Decimal {
 
     /// The cost of `tokens` at this price per million tokens.
     pub fn per_million(self, tokens: u64) -> Option<Decimal> {
-        let product = self.0.checked_mul(i128::from(tokens))?;
-        Some(Decimal(div_round(product, 1_000_000)))
+        self.for_each(1_000_000, tokens)
+    }
+
+    /// The cost of `count` at this price for every `unit` of them, rounded
+    /// to the nearest billionth: a price per minute, `unit` 60 000, costs a
+    /// count of milliseconds.
+    pub fn for_each(self, unit: u64, count: u64) -> Option<Decimal> {
+        let product = self.0.checked_mul(i128::from(count))?;
+        Some(Decimal(div_round(product, i128::from(unit.max(1)))))
     }
 
     /// Written with exactly `places` decimals, rounded half away from zero.
@@ -254,6 +261,12 @@ mod tests {
             "0.33333309"
         );
         assert_eq!(d("3").per_million(0).unwrap(), Decimal::ZERO);
+        // 90.5 seconds at 0.006 a minute; 3 images at 0.04 each.
+        assert_eq!(
+            d("0.006").for_each(60_000, 90_500).unwrap().to_string(),
+            "0.00905"
+        );
+        assert_eq!(d("0.04").for_each(1, 3).unwrap(), d("0.12"));
         assert!(d("-1").is_negative() && !d("0").is_negative());
         assert_eq!(d("0.00042").to_nanos(), Some(420_000));
         assert_eq!(Decimal::from_nanos(420_000), d("0.00042"));

@@ -450,6 +450,9 @@ fn usage_detail(sheet: &mut Sheet, model: &Model, name: &str) {
         total.output_tokens += row.output_tokens;
         total.cache_read_tokens += row.cache_read_tokens;
         total.cache_write_tokens += row.cache_write_tokens;
+        total.characters += row.characters;
+        total.audio_ms += row.audio_ms;
+        total.images += row.images;
         total.unpriced += row.unpriced;
         for money in &row.cost {
             match total.cost.iter_mut().find(|m| m.currency == money.currency) {
@@ -472,6 +475,7 @@ fn usage_detail(sheet: &mut Sheet, model: &Model, name: &str) {
     if cached > 0 {
         parts.push(format!("{} cached", format::tokens(cached)));
     }
+    parts.extend(format::row_other_counts(&total));
     if !total.cost.is_empty() {
         parts.push(format!("about {}", format::monies(&total.cost)));
     }
@@ -742,6 +746,7 @@ fn usage(frame: &mut Frame, area: Rect, model: &Model) {
         sum.push(format!("{} cached", format::tokens(cached)));
     }
     sum.push(format!("{} out", format::tokens(total.output_tokens)));
+    sum.extend(format::row_other_counts(total));
     if !total.cost.is_empty() {
         sum.push(format!("about {}", format::monies(&total.cost)));
     }
@@ -891,6 +896,8 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
                     Cell::from(format::bytes(r.bytes)),
                     Cell::from(format::millis(r.ms)),
                     Cell::from(match r.usage.as_ref().filter(|u| u.has_counts()) {
+                        // Speech, audio and images have no tokens to show.
+                        Some(u) if !u.has_tokens() => format::usage(u),
                         Some(u) => format!(
                             "{} / {} / {}",
                             format::tokens(u.input_tokens.unwrap_or(0)),

@@ -156,12 +156,55 @@ async fn wallet(State(up): State<Upstream>) -> Response {
     json_answer(r#"{"wallet":{"cents":"123456","unit":"EUR"}}"#)
 }
 
+/// Speech is answered with audio, which says nothing of what it cost.
+async fn speech() -> Response {
+    ([("content-type", "audio/mpeg")], vec![0x61u8; 5000]).into_response()
+}
+
+/// A transcription, in the answer format the query string asks for. Like a
+/// real one, it answers once it has the whole upload.
+async fn transcription(uri: axum::http::Uri, _upload: Bytes) -> Response {
+    match uri.query() {
+        Some("as=length") => {
+            json_answer(r#"{"text":"hi","usage":{"type":"duration","seconds":90}}"#)
+        }
+        Some("as=verbose") => json_answer(
+            r#"{"task":"transcribe","language":"en","duration":12.345,"text":"hi","segments":[]}"#,
+        ),
+        Some("as=tokens") => json_answer(
+            r#"{"text":"hi","usage":{"type":"tokens","input_tokens":30,"input_token_details":{"text_tokens":4,"audio_tokens":26},"output_tokens":12,"total_tokens":42}}"#,
+        ),
+        Some("as=text") => ([("content-type", "text/plain")], "hi").into_response(),
+        _ => json_answer(r#"{"text":"hi"}"#),
+    }
+}
+
+/// Images, unless more than four are asked for at once.
+async fn images(body: Bytes) -> Response {
+    let asked = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|request| request["n"].as_u64());
+    if asked.is_some_and(|n| n > 4) {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/json")],
+            r#"{"error":{"message":"too many"}}"#,
+        )
+            .into_response();
+    }
+    json_answer(r#"{"created":1,"data":[{"b64_json":"AAAA"}]}"#)
+}
+
 async fn spawn_upstream() -> (std::net::SocketAddr, Upstream) {
     let up = Upstream::default();
     *up.balance.lock().unwrap() = r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.34","granted_balance":"2.00","topped_up_balance":"10.34"}]}"#.to_owned();
     let app = Router::new()
         .route("/u/chat/completions", post(chat))
         .route("/u/responses", post(|| async { sse(RESPONSES_STREAM) }))
+        .route("/u/audio/speech", post(speech))
+        .route("/u/audio/transcriptions", post(transcription))
+        .route("/u/images/generations", post(images))
+        .route("/u/images/edits", post(images))
         .route("/a/v1/messages", post(messages))
         .route("/u/user/balance", get(balance))
         .route("/u/credits", get(credits))
@@ -479,6 +522,7 @@ async fn usage_is_read_from_every_kind_of_answer_and_the_answer_is_untouched() {
             output: Some(d("2")),
             cache_read: Some(d("0.1")),
             cache_write: None,
+            ..Price::default()
         },
     );
     pricing.models.insert(
@@ -580,6 +624,375 @@ async fn usage_is_read_from_every_kind_of_answer_and_the_answer_is_untouched() {
         403
     );
     assert_eq!(refused(over_tcp(None).balances().await).0, 401);
+}
+
+/// What a logged request used that is not tokens: its model, characters,
+/// milliseconds of audio and images.
+fn other_counts(record: &RequestRecord) -> (Option<String>, Option<u64>, Option<u64>, Option<u64>) {
+    let usage = record.summary.usage.clone().unwrap_or_default();
+    (usage.model, usage.characters, usage.audio_ms, usage.images)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn speech_audio_and_images_are_counted_from_the_request_or_the_answer() {
+    let (up, _upstream) = spawn_upstream().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
+    add(&admin, "p", spec(up), true).await;
+    let started = now();
+    let http = reqwest::Client::new();
+    let url = |path: &str| format!("{}{path}", running.url());
+    let named = |model: &str| Some(model.to_owned());
+    // Each request is waited for in the log, so the log's order is theirs.
+    let mut sent = 0;
+    let latest = async |sent: &mut usize| {
+        *sent += 1;
+        logged(&admin, *sent).await.remove(0)
+    };
+
+    // Speech: the answer is audio, so the text is counted from the request.
+    // Thirteen characters, two of them more than one byte long.
+    let answer = http
+        .post(url("/p/v1/audio/speech"))
+        .json(&json!({"model": "tts-1", "voice": "v", "input": "Héllo, wörld!"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.bytes().await.unwrap(), vec![0x61u8; 5000]);
+    let record = latest(&mut sent).await;
+    assert_eq!(
+        other_counts(&record),
+        (named("tts-1"), Some(13), None, None)
+    );
+    assert_eq!(counts(&record), (None, None, None, None));
+
+    // The same through the address for every provider, which shortens the
+    // model's name before the request is read.
+    let answer = http
+        .post(url("/v1/audio/speech"))
+        .json(&json!({"model": "p/tts-1", "input": "abc"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.bytes().await.unwrap().len(), 5000);
+    assert_eq!(
+        other_counts(&latest(&mut sent).await),
+        (named("tts-1"), Some(3), None, None)
+    );
+
+    // Transcription: the model is in the form, on either side of a file far
+    // larger than anything the gateway keeps; the length is in the answer.
+    let audio = vec![0x52u8; 1024 * 1024];
+    let field = |name: &str, value: &str| {
+        format!("--b0und\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+            .into_bytes()
+    };
+    let file = [
+        b"--b0und\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
+            .as_slice(),
+        &audio,
+        b"\r\n",
+    ]
+    .concat();
+    let upload = |path: &str, parts: Vec<Vec<u8>>| {
+        http.post(url(path))
+            .header("content-type", "multipart/form-data; boundary=b0und")
+            .body([parts.concat(), b"--b0und--\r\n".to_vec()].concat())
+            .send()
+    };
+    for (path, model, expected) in [
+        (
+            "/v1/audio/transcriptions?as=length",
+            "p/whisper",
+            (named("whisper"), None, Some(90_000), None),
+        ),
+        (
+            "/p/v1/audio/transcriptions?as=verbose",
+            "whisper",
+            (named("whisper"), None, Some(12_345), None),
+        ),
+        // Nothing says how long the audio was: only the model is known.
+        (
+            "/p/v1/audio/transcriptions",
+            "whisper",
+            (named("whisper"), None, None, None),
+        ),
+        (
+            "/p/v1/audio/transcriptions?as=text",
+            "whisper",
+            (named("whisper"), None, None, None),
+        ),
+        (
+            "/p/v1/audio/transcriptions?as=tokens",
+            "by-token",
+            (named("by-token"), None, None, None),
+        ),
+    ] {
+        let answer = upload(path, vec![file.clone(), field("model", model)])
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200, "{path}");
+        answer.bytes().await.unwrap();
+        assert_eq!(other_counts(&latest(&mut sent).await), expected, "{path}");
+    }
+    assert_eq!(
+        counts(&logged(&admin, sent).await[0]),
+        (Some(30), Some(12), None, None)
+    );
+
+    // Images: as many as were asked for, one when the request does not say,
+    // and none when the provider refused.
+    for (body, status, expected) in [
+        (
+            json!({"model": "img-1", "prompt": "a cat", "n": 3}),
+            200,
+            (named("img-1"), None, None, Some(3)),
+        ),
+        (
+            json!({"model": "img-1", "prompt": "a cat"}),
+            200,
+            (named("img-1"), None, None, Some(1)),
+        ),
+        (
+            json!({"model": "img-1", "prompt": "cats", "n": 9}),
+            400,
+            (None, None, None, None),
+        ),
+    ] {
+        let answer = http
+            .post(url("/p/v1/images/generations"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status);
+        answer.bytes().await.unwrap();
+        assert_eq!(other_counts(&latest(&mut sent).await), expected, "{body}");
+    }
+    let answer = upload(
+        "/v1/images/edits",
+        vec![field("n", "2"), file.clone(), field("model", "p/img-1")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.status(), 200);
+    answer.bytes().await.unwrap();
+    assert_eq!(
+        other_counts(&latest(&mut sent).await),
+        (named("img-1"), None, None, Some(2))
+    );
+    assert_eq!(sent, 11);
+
+    // Totals. Without prices nothing is costed, and the two transcriptions
+    // of unknown length are owned up to.
+    let until = now() + 1;
+    let report = admin
+        .usage(started, until, None, &[UsageBy::Model])
+        .await
+        .unwrap();
+    let total = &report.total;
+    assert_eq!((total.requests, total.failed), (11, 1));
+    assert_eq!(
+        (total.characters, total.audio_ms, total.images),
+        (16, 102_345, 6)
+    );
+    assert_eq!((total.input_tokens, total.output_tokens), (30, 12));
+    assert_eq!((total.metered, total.unread, total.unpriced), (8, 2, 8));
+    assert!(total.cost.is_empty());
+
+    let mut priced = spec(up);
+    let mut pricing = PricingSpec {
+        currency: "USD".into(),
+        ..PricingSpec::default()
+    };
+    for (model, price) in [
+        (
+            "tts-1",
+            Price {
+                characters: Some(d("15")),
+                ..Price::default()
+            },
+        ),
+        (
+            "whisper",
+            Price {
+                audio_minute: Some(d("0.006")),
+                ..Price::default()
+            },
+        ),
+        (
+            "img-1",
+            Price {
+                image: Some(d("0.04")),
+                ..Price::default()
+            },
+        ),
+        (
+            "*",
+            Price {
+                input: Some(d("1")),
+                output: Some(d("2")),
+                ..Price::default()
+            },
+        ),
+    ] {
+        pricing.models.insert(model.into(), price);
+    }
+    priced.pricing = Some(pricing.clone());
+    set_spec(&admin, "p", priced.clone()).await;
+    let report = admin
+        .usage(started, until, None, &[UsageBy::Model])
+        .await
+        .unwrap();
+    let cost = |model: &str| {
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.model.as_deref() == Some(model))
+            .unwrap();
+        shown(&row.cost)
+    };
+    // 16 characters at 15 a million; 102.345 seconds at 0.006 a minute;
+    // 6 images at 0.04; 30 and 12 tokens at 1 and 2 a million.
+    assert_eq!(cost("tts-1"), ["0.00024 USD"]);
+    assert_eq!(cost("whisper"), ["0.0102345 USD"]);
+    assert_eq!(cost("img-1"), ["0.24 USD"]);
+    assert_eq!(cost("by-token"), ["0.000054 USD"]);
+    assert_eq!(shown(&report.total.cost), ["0.2505285 USD"]);
+    assert_eq!(report.total.unpriced, 0);
+
+    // A price for tokens alone does not pass audio off as free.
+    pricing.models.remove("whisper");
+    priced.pricing = Some(pricing);
+    set_spec(&admin, "p", priced).await;
+    let report = admin
+        .usage(started, until, None, &[UsageBy::Model])
+        .await
+        .unwrap();
+    assert_eq!(report.total.unpriced, 2);
+    assert_eq!(shown(&report.total.cost), ["0.240294 USD"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recording_is_measured_when_the_answer_does_not_give_its_length() {
+    let (up, _upstream) = spawn_upstream().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
+    add(&admin, "p", spec(up), true).await;
+    let started = now();
+    let http = reqwest::Client::new();
+
+    // Twenty seconds of 16-bit mono at 16 kHz, as a WAV file.
+    let seconds = 20;
+    let mut recording = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    recording.extend(16_000u32.to_le_bytes());
+    recording.extend(32_000u32.to_le_bytes());
+    recording.extend(b"\x02\0\x10\0data");
+    recording.extend((32_000u32 * seconds).to_le_bytes());
+    recording.extend(vec![0x11u8; 32_000 * seconds as usize]);
+    let other = vec![0x49u8; 50_000];
+    // Three seconds of FLAC, by what its first block says: 48 kHz, stereo,
+    // 16 bits, 144 000 samples.
+    let mut flac = b"fLaC\0\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+    flac.extend((48_000u64 << 44 | 1 << 41 | 15 << 36 | 144_000).to_be_bytes());
+    flac.extend(vec![0x22u8; 30_000]);
+
+    let upload = |path: &str, file: &[u8], model: &str| {
+        let body = [
+            b"--b0und\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n".as_slice(),
+            file,
+            format!("\r\n--b0und\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--b0und--\r\n").as_bytes(),
+        ]
+        .concat();
+        http.post(format!("{}{path}", running.url()))
+            .header("content-type", "multipart/form-data; boundary=b0und")
+            .body(body)
+            .send()
+    };
+    let mut sent = 0;
+    for (path, file, model, expected) in [
+        // The answer is the text alone: the recording's own length is used,
+        // by either address and whatever kind the answer is.
+        (
+            "/p/v1/audio/transcriptions",
+            &recording,
+            "whisper",
+            Some(20_000),
+        ),
+        (
+            "/v1/audio/transcriptions",
+            &recording,
+            "p/whisper",
+            Some(20_000),
+        ),
+        (
+            "/p/v1/audio/transcriptions?as=text",
+            &recording,
+            "whisper",
+            Some(20_000),
+        ),
+        // The provider's own figure is believed over the header's.
+        (
+            "/p/v1/audio/transcriptions?as=length",
+            &recording,
+            "whisper",
+            Some(90_000),
+        ),
+        (
+            "/p/v1/audio/transcriptions?as=verbose",
+            &recording,
+            "whisper",
+            Some(12_345),
+        ),
+        // Other formats are measured too, whatever the file is called.
+        ("/p/v1/audio/transcriptions", &flac, "whisper", Some(3_000)),
+        // A recording in a format that is not read is not guessed at.
+        ("/p/v1/audio/transcriptions", &other, "whisper", None),
+        // Nor is it when the answer counts tokens instead.
+        (
+            "/p/v1/audio/transcriptions?as=tokens",
+            &other,
+            "whisper",
+            None,
+        ),
+    ] {
+        let answer = upload(path, file, model).await.unwrap();
+        assert_eq!(answer.status(), 200, "{path}");
+        answer.bytes().await.unwrap();
+        sent += 1;
+        let record = logged(&admin, sent).await.remove(0);
+        assert_eq!(
+            other_counts(&record),
+            (Some("whisper".to_owned()), None, expected, None),
+            "{path}"
+        );
+    }
+
+    let mut priced = spec(up);
+    let mut pricing = PricingSpec {
+        currency: "USD".into(),
+        ..PricingSpec::default()
+    };
+    pricing.models.insert(
+        "whisper".into(),
+        Price {
+            audio_minute: Some(d("0.006")),
+            ..Price::default()
+        },
+    );
+    priced.pricing = Some(pricing);
+    set_spec(&admin, "p", priced).await;
+    let report = admin.usage(started, now() + 1, None, &[]).await.unwrap();
+    let total = &report.total;
+    assert_eq!(total.audio_ms, 3 * 20_000 + 90_000 + 12_345 + 3_000);
+    assert_eq!((total.requests, total.metered, total.unread), (8, 7, 1));
+    // The price is for audio, so the request that counted only tokens has
+    // none: it is reported as unpriced, not passed off as free beside the
+    // others of its model.
+    assert_eq!((total.input_tokens, total.unpriced), (30, 1));
+    // 165.345 seconds at 0.006 a minute.
+    assert_eq!(shown(&total.cost), ["0.0165345 USD"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +1188,7 @@ async fn a_balance_is_the_providers_own_figure_or_is_labelled_an_estimate() {
             output: Some(d("2000")),
             cache_read: Some(d("100")),
             cache_write: None,
+            ..Price::default()
         },
     );
     priced.pricing = Some(pricing.clone());

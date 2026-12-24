@@ -4,23 +4,28 @@
 //! providers, named `<provider>/<model>`, and its requests are routed by that
 //! prefix. Nothing else about a request changes: it is handed to the same
 //! per-provider path as `/<provider>/v1/...`, with only the `model` value in
-//! its JSON body shortened to the provider's own name for the model.
+//! its body shortened to the provider's own name for the model. The body is
+//! a JSON object, or a multipart form (transcriptions, image edits) with a
+//! `model` field.
 //!
 //! Finding the model means reading the request body first, so this address
 //! holds a request in memory (up to [`BODY_LIMIT`]) before forwarding it.
 //! Responses are streamed exactly as on the per-provider addresses, and
-//! uploads that are not JSON belong on those addresses.
+//! larger uploads belong on those addresses.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use bytes::Bytes;
 use futures_util::future::join_all;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
+use crate::form::{FormError, Kind, kind, model_field};
 use crate::gateway::{Gateway, Snapshot};
 use crate::proxy::gateway_error;
 
@@ -67,8 +72,18 @@ impl<'de> serde::Deserialize<'de> for Members<'de> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum BodyError {
     NotJson,
+    NotForm,
     NoModel,
     UnknownModel(String),
+}
+
+impl From<FormError> for BodyError {
+    fn from(error: FormError) -> Self {
+        match error {
+            FormError::NotForm => BodyError::NotForm,
+            FormError::NoModel => BodyError::NoModel,
+        }
+    }
 }
 
 /// Find the provider a JSON request body names, and return the body with the
@@ -103,6 +118,27 @@ pub(crate) fn reroute(snapshot: &Snapshot, body: &[u8]) -> Result<(String, Vec<u
     }
     out.push(b'}');
     Ok((provider.to_owned(), out))
+}
+
+/// Find the provider a multipart form names in its `model` field, and return
+/// the form with that value shortened to the provider's own name for the
+/// model. The shorter name is the end of the longer one, so the form is the
+/// same bytes with a few left out, and nothing is copied.
+pub(crate) fn reroute_form(
+    snapshot: &Snapshot,
+    body: &Bytes,
+    boundary: &str,
+) -> Result<(String, [Bytes; 2]), BodyError> {
+    let field = model_field(body, boundary)?;
+    let model = std::str::from_utf8(&body[field.clone()]).map_err(|_| BodyError::NoModel)?;
+    let Some((provider, rest)) = split(snapshot, model) else {
+        return Err(BodyError::UnknownModel(model.to_owned()));
+    };
+    let kept = [
+        body.slice(..field.start),
+        body.slice(field.end - rest.len()..),
+    ];
+    Ok((provider.to_owned(), kept))
 }
 
 fn with_path(uri: &Uri, path: &str) -> Result<Uri, http::Error> {
@@ -144,21 +180,19 @@ pub(crate) async fn prepare(
         return Ok(Request::from_parts(parts, body));
     }
 
-    let is_json = req
+    let content_type = req
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            let kind = v.split(';').next().unwrap_or("").trim();
-            kind.eq_ignore_ascii_case("application/json") || kind.ends_with("+json")
-        });
-    if !is_json {
+        .unwrap_or("")
+        .to_owned();
+    let Some(kind) = kind(&content_type) else {
         return Err(gateway_error(
             StatusCode::BAD_REQUEST,
             "provider_not_named",
-            "this address picks the provider from the model named in a JSON body; send other requests to /<provider>/v1/...",
+            "this address picks the provider from the model named in a JSON body or a multipart form; send other requests to /<provider>/v1/...",
         ));
-    }
+    };
 
     let (mut parts, body) = req.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, BODY_LIMIT).await else {
@@ -168,13 +202,32 @@ pub(crate) async fn prepare(
             "the request body could not be read, or is larger than this address accepts; send large uploads to /<provider>/v1/...",
         ));
     };
-    let (provider, bytes) = match reroute(snapshot, &bytes) {
+    let routed = match kind {
+        Kind::Json => reroute(snapshot, &bytes)
+            .map(|(provider, body)| (provider, body.len(), Body::from(body))),
+        Kind::Form(None) => Err(BodyError::NotForm),
+        Kind::Form(Some(boundary)) => {
+            reroute_form(snapshot, &bytes, boundary).map(|(provider, kept)| {
+                let length = kept.iter().map(Bytes::len).sum();
+                let kept = futures_util::stream::iter(kept.map(Ok::<_, Infallible>));
+                (provider, length, Body::from_stream(kept))
+            })
+        }
+    };
+    let (provider, length, body) = match routed {
         Ok(routed) => routed,
         Err(BodyError::NotJson) => {
             return Err(gateway_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "the request body is not a JSON object",
+            ));
+        }
+        Err(BodyError::NotForm) => {
+            return Err(gateway_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the request body is not a multipart form divided by the boundary its Content-Type names",
             ));
         }
         Err(BodyError::NoModel) => {
@@ -192,8 +245,8 @@ pub(crate) async fn prepare(
     parts.headers.remove(TRANSFER_ENCODING);
     parts
         .headers
-        .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-    Ok(Request::from_parts(parts, Body::from(bytes)))
+        .insert(CONTENT_LENGTH, HeaderValue::from(length));
+    Ok(Request::from_parts(parts, body))
 }
 
 /// The models of every enabled provider, each named `<provider>/<model>`.

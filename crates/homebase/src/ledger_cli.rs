@@ -86,19 +86,46 @@ pub struct UsageArgs {
     requests: Option<u32>,
 }
 
-fn usage_cells(row: &UsageRow) -> Vec<String> {
-    vec![
+/// The columns of a usage table. Those for speech, audio and images are
+/// there only when the report as a whole, `total`, has some.
+fn usage_header(total: &UsageRow) -> Vec<&'static str> {
+    let mut header = vec!["REQUESTS", "FAILED", "INPUT", "CACHED", "OUTPUT"];
+    if total.characters > 0 {
+        header.push("CHARS");
+    }
+    if total.audio_ms > 0 {
+        header.push("AUDIO");
+    }
+    if total.images > 0 {
+        header.push("IMAGES");
+    }
+    header.push("COST");
+    header
+}
+
+fn usage_cells(row: &UsageRow, total: &UsageRow) -> Vec<String> {
+    let mut cells = vec![
         row.requests.to_string(),
         row.failed.to_string(),
         format::tokens(row.input_tokens),
         format::tokens(row.cache_read_tokens + row.cache_write_tokens),
         format::tokens(row.output_tokens),
-        if row.cost.is_empty() {
-            "-".to_owned()
-        } else {
-            format::monies(&row.cost)
-        },
-    ]
+    ];
+    if total.characters > 0 {
+        cells.push(format::tokens(row.characters));
+    }
+    if total.audio_ms > 0 {
+        cells.push(format::audio(row.audio_ms));
+    }
+    if total.images > 0 {
+        cells.push(row.images.to_string());
+    }
+    cells.push(if row.cost.is_empty() {
+        "-".to_owned()
+    } else {
+        format::monies(&row.cost)
+    });
+    cells
 }
 
 pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
@@ -172,7 +199,7 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
         });
     }
     let lead = header.len();
-    header.extend(["REQUESTS", "FAILED", "INPUT", "CACHED", "OUTPUT", "COST"]);
+    header.extend(usage_header(&report.total));
     let mut rows = Vec::new();
     for row in &report.rows {
         let mut cells = Vec::new();
@@ -188,16 +215,16 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
                 Some(text) => text.to_owned(),
             });
         }
-        cells.extend(usage_cells(row));
+        cells.extend(usage_cells(row, &report.total));
         rows.push(cells);
     }
     if lead > 0 {
         let mut cells = vec!["TOTAL".to_owned()];
         cells.resize(lead, String::new());
-        cells.extend(usage_cells(&report.total));
+        cells.extend(usage_cells(&report.total, &report.total));
         rows.push(cells);
     } else {
-        rows.push(usage_cells(&report.total));
+        rows.push(usage_cells(&report.total, &report.total));
     }
     table(&header, &rows);
 
@@ -205,19 +232,19 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
     println!();
     if total.unread > 0 {
         println!(
-            "{} request(s) succeeded without usage the gateway could read, so their tokens and cost are not counted.",
+            "{} request(s) succeeded without usage the gateway could read, so what they used and cost is not counted.",
             total.unread
         );
     }
     if total.unpriced > 0 {
         println!(
-            "{} request(s) have no price configured for their model, so they are missing from COST. Set one with: homebase provider price <name> <model> --input <per million> --output <per million>",
+            "{} request(s) have no price configured for what their model used, so they are missing from COST. Set one with: homebase provider price <name> <model> --input <per million> --output <per million> (for speech, audio and images: --characters, --audio-minute, --image)",
             total.unpriced
         );
     }
     if !total.cost.is_empty() {
         println!(
-            "COST is worked out here from token counts and configured prices (or reported per request by the provider). It is an estimate, not a bill."
+            "COST is worked out here from what was counted and configured prices (or reported per request by the provider). It is an estimate, not a bill."
         );
     }
     Ok(())
@@ -353,6 +380,15 @@ pub struct PriceArgs {
     /// Price of a million input tokens written to a cache [default: the input price]
     #[arg(long, value_name = "AMOUNT")]
     cache_write: Option<Decimal>,
+    /// Price of a million characters of text to be spoken
+    #[arg(long, value_name = "AMOUNT")]
+    characters: Option<Decimal>,
+    /// Price of a minute of audio transcribed
+    #[arg(long, value_name = "AMOUNT")]
+    audio_minute: Option<Decimal>,
+    /// Price of one image
+    #[arg(long, value_name = "AMOUNT")]
+    image: Option<Decimal>,
     /// The currency the provider's prices are in [default: USD the first time]
     #[arg(long, value_name = "CODE")]
     currency: Option<String>,
@@ -361,44 +397,69 @@ pub struct PriceArgs {
     remove: bool,
 }
 
+impl PriceArgs {
+    /// The figures given on the command line, as a price.
+    fn given(&self) -> Price {
+        Price {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+            characters: self.characters,
+            audio_minute: self.audio_minute,
+            image: self.image,
+        }
+    }
+}
+
 fn show_prices(name: &str, pricing: Option<&PricingSpec>) {
     let Some(pricing) = pricing.filter(|p| !p.models.is_empty()) else {
         println!("No prices are configured for {name}.");
         return;
     };
     let figure = |p: Option<Decimal>| p.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+    // The columns for speech, audio and images are there when some model
+    // has such a price.
+    type Column = (&'static str, fn(&Price) -> Option<Decimal>);
+    let other: [Column; 3] = [
+        ("CHARACTERS", |p| p.characters),
+        ("AUDIO MINUTE", |p| p.audio_minute),
+        ("IMAGE", |p| p.image),
+    ];
+    let other: Vec<Column> = other
+        .into_iter()
+        .filter(|(_, of)| pricing.models.values().any(|price| of(price).is_some()))
+        .collect();
     let rows: Vec<Vec<String>> = pricing
         .models
         .iter()
         .map(|(model, price)| {
-            vec![
+            let mut row = vec![
                 model.clone(),
                 figure(price.input),
                 figure(price.output),
                 figure(price.cache_read),
                 figure(price.cache_write),
-            ]
+            ];
+            row.extend(other.iter().map(|(_, of)| figure(of(price))));
+            row
         })
         .collect();
     println!(
-        "Prices for {name}, in {} per million tokens:",
+        "Prices for {name}, in {}: tokens and characters per million, audio per minute, images each.",
         pricing.currency
     );
-    table(
-        &["MODEL", "INPUT", "OUTPUT", "CACHE READ", "CACHE WRITE"],
-        &rows,
-    );
+    let mut header = vec!["MODEL", "INPUT", "OUTPUT", "CACHE READ", "CACHE WRITE"];
+    header.extend(other.iter().map(|(title, _)| *title));
+    table(&header, &rows);
 }
 
-/// Show or change the prices used to cost a provider's metered tokens.
+/// Show or change the prices used to cost what a provider's requests used.
 pub async fn price(cli: &Cli, args: PriceArgs) -> Result<()> {
     let client = connect(cli)?;
     let provider = client.provider(&args.name).await?;
-    let changing = args.remove
-        || args.currency.is_some()
-        || [args.input, args.output, args.cache_read, args.cache_write]
-            .iter()
-            .any(Option::is_some);
+    let given = args.given();
+    let changing = args.remove || args.currency.is_some() || given.figures().next().is_some();
     if !changing {
         if cli.json {
             return print_json(&provider.spec.pricing);
@@ -425,17 +486,17 @@ pub async fn price(cli: &Cli, args: PriceArgs) -> Result<()> {
         (Some(model), false) => {
             let price = pricing.models.entry(model.clone()).or_default();
             *price = Price {
-                input: args.input.or(price.input),
-                output: args.output.or(price.output),
-                cache_read: args.cache_read.or(price.cache_read),
-                cache_write: args.cache_write.or(price.cache_write),
+                input: given.input.or(price.input),
+                output: given.output.or(price.output),
+                cache_read: given.cache_read.or(price.cache_read),
+                cache_write: given.cache_write.or(price.cache_write),
+                characters: given.characters.or(price.characters),
+                audio_minute: given.audio_minute.or(price.audio_minute),
+                image: given.image.or(price.image),
             };
         }
         (None, false) => {
-            if [args.input, args.output, args.cache_read, args.cache_write]
-                .iter()
-                .any(Option::is_some)
-            {
+            if given.figures().next().is_some() {
                 bail!("name the model the price is for, or '*' for every model without its own");
             }
         }

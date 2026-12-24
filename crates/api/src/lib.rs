@@ -162,8 +162,8 @@ impl BalanceKind {
     }
 }
 
-/// Prices per million tokens, by the provider's own model names. The entry
-/// named `*` applies to every model without one of its own.
+/// Prices by the provider's own model names. The entry named `*` applies to
+/// every model without one of its own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingSpec {
@@ -180,38 +180,87 @@ impl PricingSpec {
     }
 }
 
-/// What one million tokens cost. A missing figure counts as free.
+/// What a model costs: tokens and characters by the million, audio by the
+/// minute, images each. A missing figure counts as free, as long as the
+/// price has a figure for something the request used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
-    /// Input tokens that were not read from a cache.
+    /// A million input tokens that were not read from a cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Decimal>,
+    /// A million output tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Decimal>,
-    /// Input tokens read from a cache. Defaults to the `input` price.
+    /// A million input tokens read from a cache. Defaults to the `input` price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read: Option<Decimal>,
-    /// Input tokens written to a cache. Defaults to the `input` price.
+    /// A million input tokens written to a cache. Defaults to the `input` price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<Decimal>,
+    /// A million characters of text to be spoken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<Decimal>,
+    /// A minute of audio to be transcribed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_minute: Option<Decimal>,
+    /// One image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Decimal>,
 }
 
 impl Price {
-    /// What `usage` costs at this price, or `None` on overflow.
+    /// Every figure that is set.
+    pub fn figures(&self) -> impl Iterator<Item = Decimal> {
+        [
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.characters,
+            self.audio_minute,
+            self.image,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// What `usage` costs at this price. `None` when the price has no figure
+    /// for anything the usage counts, so that a price for tokens does not
+    /// pass speech or images off as free; and on overflow.
     pub fn cost_of(&self, usage: &Usage) -> Option<Decimal> {
-        let input = self.input.unwrap_or(Decimal::ZERO);
+        // The price, what it is the price of, and how many were used.
         let parts = [
-            (input, usage.input_tokens),
-            (self.output.unwrap_or(Decimal::ZERO), usage.output_tokens),
-            (self.cache_read.unwrap_or(input), usage.cache_read_tokens),
-            (self.cache_write.unwrap_or(input), usage.cache_write_tokens),
+            (self.input, 1_000_000, usage.input_tokens),
+            (self.output, 1_000_000, usage.output_tokens),
+            (
+                self.cache_read.or(self.input),
+                1_000_000,
+                usage.cache_read_tokens,
+            ),
+            (
+                self.cache_write.or(self.input),
+                1_000_000,
+                usage.cache_write_tokens,
+            ),
+            (self.characters, 1_000_000, usage.characters),
+            (self.audio_minute, 60_000, usage.audio_ms),
+            (self.image, 1, usage.images),
         ];
         let mut total = Decimal::ZERO;
-        for (price, tokens) in parts {
-            total = total.checked_add(price.per_million(tokens.unwrap_or(0))?)?;
+        let (mut used, mut priced) = (false, false);
+        for (price, unit, count) in parts {
+            let count = count.unwrap_or(0);
+            if count == 0 {
+                continue;
+            }
+            used = true;
+            if let Some(price) = price {
+                priced = true;
+                total = total.checked_add(price.for_each(unit, count)?)?;
+            }
         }
-        Some(total)
+        (priced || !used).then_some(total)
     }
 }
 
@@ -599,8 +648,10 @@ pub struct RequestSummary {
 // Usage and balances
 // ---------------------------------------------------------------------------
 
-/// Token counts as the provider reported them, brought to one meaning across
-/// formats: the four counts never overlap, so they can be priced separately.
+/// What one request used. Token counts are as the provider reported them,
+/// brought to one meaning across formats: the four counts never overlap, so
+/// they can be priced separately. What is not counted in tokens (text to be
+/// spoken, audio to be transcribed, images) has a count of its own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// The model the provider says answered.
@@ -619,6 +670,18 @@ pub struct Usage {
     /// The part of `output_tokens` spent on reasoning, where reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Characters of text the request gave to be spoken, counted from the
+    /// request because the answer is only audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<u64>,
+    /// Milliseconds of audio transcribed: the provider's figure where its
+    /// answer gives one, and otherwise the length the uploaded recording
+    /// itself declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_ms: Option<u64>,
+    /// Images the request asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<u64>,
     /// What the provider itself says the request cost, in its own currency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Decimal>,
@@ -626,11 +689,19 @@ pub struct Usage {
 
 impl Usage {
     /// True when at least one token count was reported.
-    pub fn has_counts(&self) -> bool {
+    pub fn has_tokens(&self) -> bool {
         self.input_tokens.is_some()
             || self.output_tokens.is_some()
             || self.cache_read_tokens.is_some()
             || self.cache_write_tokens.is_some()
+    }
+
+    /// True when anything at all was counted.
+    pub fn has_counts(&self) -> bool {
+        self.has_tokens()
+            || self.characters.is_some()
+            || self.audio_ms.is_some()
+            || self.images.is_some()
     }
 }
 
@@ -705,21 +776,31 @@ pub struct UsageRow {
     pub requests: u64,
     /// Requests the provider refused (HTTP 400 and above) or that ended early.
     pub failed: u64,
-    /// Requests whose answer carried token counts.
+    /// Requests for which something was counted: tokens, characters, audio
+    /// or images.
     pub metered: u64,
-    /// Successful inference requests whose answer carried no usage the
-    /// gateway could read, so nothing is known about what they cost.
+    /// Successful inference requests for which nothing could be counted, so
+    /// nothing is known about what they cost.
     pub unread: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
+    /// Characters of text given to be spoken.
+    #[serde(default)]
+    pub characters: u64,
+    /// Milliseconds of audio transcribed.
+    #[serde(default)]
+    pub audio_ms: u64,
+    /// Images asked for.
+    #[serde(default)]
+    pub images: u64,
     /// Response bytes passed back to clients.
     pub bytes: u64,
     /// The cost of the metered requests, per currency: what the provider
-    /// reported where it reports cost, and otherwise tokens times the
-    /// provider's configured prices. An estimate, not a bill.
+    /// reported where it reports cost, and otherwise what was counted times
+    /// the provider's configured prices. An estimate, not a bill.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cost: Vec<Money>,
     /// Metered requests left out of `cost` because no price is configured.
@@ -853,6 +934,55 @@ pub struct ErrorDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_price_costs_only_what_it_has_a_figure_for() {
+        let d = |text: &str| text.parse::<Decimal>().unwrap();
+        let tokens = Price {
+            input: Some(d("1")),
+            output: Some(d("2")),
+            ..Price::default()
+        };
+        let chat = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(500_000),
+            cache_read_tokens: Some(2_000_000),
+            ..Usage::default()
+        };
+        // Cached input is charged as input unless it has its own price.
+        assert_eq!(tokens.cost_of(&chat), Some(d("4")));
+        let speech = Usage {
+            characters: Some(2_000_000),
+            ..Usage::default()
+        };
+        // A price for tokens says nothing of what speech costs.
+        assert_eq!(tokens.cost_of(&speech), None);
+        assert_eq!(Price::default().cost_of(&chat), None);
+        let other = Price {
+            characters: Some(d("15")),
+            audio_minute: Some(d("0.006")),
+            image: Some(d("0.04")),
+            ..Price::default()
+        };
+        assert_eq!(other.cost_of(&speech), Some(d("30")));
+        assert_eq!(other.cost_of(&chat), None);
+        let mixed = Usage {
+            input_tokens: Some(1_000_000),
+            audio_ms: Some(90_000),
+            images: Some(3),
+            ..Usage::default()
+        };
+        // What has no figure is free once something else is priced.
+        assert_eq!(other.cost_of(&mixed), Some(d("0.129")));
+        assert_eq!(tokens.cost_of(&mixed), Some(d("1")));
+        // Nothing used costs nothing, at any price.
+        assert_eq!(tokens.cost_of(&Usage::default()), Some(Decimal::ZERO));
+        assert_eq!(
+            Price::default().cost_of(&Usage::default()),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(other.figures().count(), 3);
+    }
 
     #[test]
     fn roles_are_ordered_and_round_trip() {

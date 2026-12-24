@@ -1,7 +1,7 @@
 //! The data plane: authenticate the caller, pick the upstream, swap the
 //! credential, and forward bytes in both directions without touching them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::body::Body;
@@ -11,6 +11,7 @@ use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version};
 use hyper_util::rt::TokioIo;
 
+use crate::asked::{self, Endpoint, Watched};
 use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
 use crate::gateway::{Gateway, ProviderEntry};
@@ -273,6 +274,8 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     let surface = surface_kind.as_str();
     let log_path = format!("/{tail}");
     let method = req.method().clone();
+    // Some requests are the only place that says what was asked for.
+    let endpoint = asked::endpoint(surface_kind, &method, tail);
 
     let upgrade = is_upgrade(req.headers())
         .then(|| req.headers().get(UPGRADE).cloned())
@@ -280,6 +283,9 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
 
     let (parts, body) = req.into_parts();
+    let asked = endpoint
+        .and_then(|endpoint| asked::reader(endpoint, &parts.headers))
+        .map(|reader| Arc::new(Mutex::new(reader)));
     let mut headers = upstream_headers(parts.headers, upgrade.clone());
     if let Err(e) = attach_credential(&mut headers, &entry, &route) {
         let kind = match e {
@@ -291,10 +297,13 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     }
 
     // An upgrade request carries no body, and must go over HTTP/1.1.
-    let (client, body) = if upgrade.is_some() {
-        (&entry.clients.h1, Body::empty())
-    } else {
-        (&entry.clients.main, body)
+    let (client, body) = match (&upgrade, &asked) {
+        (Some(_), _) => (&entry.clients.h1, Body::empty()),
+        (None, Some(reader)) => (
+            &entry.clients.main,
+            Body::new(Watched::new(body, reader.clone())),
+        ),
+        (None, None) => (&entry.clients.main, body),
     };
     let mut upstream_req = Request::new(body);
     *upstream_req.method_mut() = parts.method;
@@ -402,6 +411,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     let (mut parts, incoming) = upstream_resp.into_parts();
     // Read usage from a copy of the answer, when it is of a kind that has any.
     let tap = usage::plan(surface_kind, &method, status, &parts.headers)
+        .map(|plan| plan.transcript(endpoint == Some(Endpoint::Transcription)))
         .map(|plan| Tap::start(plan, gateway.clone()));
     strip_hop_by_hop(&mut parts.headers);
     parts.version = Version::HTTP_11;
@@ -409,6 +419,8 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         summary,
         started,
         gateway,
+        // What was asked for was used only if the provider went on to do it.
+        asked: asked.filter(|_| status.is_success()),
     };
     Response::from_parts(
         parts,

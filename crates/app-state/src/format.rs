@@ -2,6 +2,7 @@
 
 use homebase_api::{
     BalanceSource, BalanceView, Change, Decimal, Money, ProviderSpec, ProviderView, Source, Usage,
+    UsageRow,
 };
 
 /// How long ago `then` was, as seen at `now` (both Unix seconds).
@@ -222,25 +223,59 @@ pub fn balance_note(balance: &BalanceView) -> String {
     notes.join("; ")
 }
 
+/// A length of audio, shortened: `42.5s`, `3m 05s`, `1h 02m`.
+pub fn audio(ms: u64) -> String {
+    match ms / 1000 {
+        s if s < 60 => format!("{s}.{}s", ms % 1000 / 100),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// What was used that is not tokens, each count that is there in a few
+/// words: `1.2k chars`, `3m 05s audio`, `2 images`.
+pub fn other_counts(
+    characters: Option<u64>,
+    audio_ms: Option<u64>,
+    images: Option<u64>,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(n) = characters {
+        parts.push(format!("{} chars", tokens(n)));
+    }
+    if let Some(ms) = audio_ms {
+        parts.push(format!("{} audio", audio(ms)));
+    }
+    if let Some(n) = images {
+        parts.push(format!("{n} image{}", if n == 1 { "" } else { "s" }));
+    }
+    parts
+}
+
+/// The counts of a usage row that are not tokens and are not zero.
+pub fn row_other_counts(row: &UsageRow) -> Vec<String> {
+    let some = |n: u64| (n > 0).then_some(n);
+    other_counts(some(row.characters), some(row.audio_ms), some(row.images))
+}
+
 /// One request's usage in a few words: `1.2k in, 340 out, 1.0k cached`.
 pub fn usage(usage: &Usage) -> String {
-    if !usage.has_counts() {
-        return match &usage.cost {
-            Some(cost) => format!("cost {}", amount(*cost)),
-            None => String::new(),
-        };
+    let mut parts = Vec::new();
+    if usage.has_tokens() {
+        parts.push(format!("{} in", tokens(usage.input_tokens.unwrap_or(0))));
+        parts.push(format!("{} out", tokens(usage.output_tokens.unwrap_or(0))));
+        let cached = usage.cache_read_tokens.unwrap_or(0);
+        if cached > 0 {
+            parts.push(format!("{} cached", tokens(cached)));
+        }
+        let written = usage.cache_write_tokens.unwrap_or(0);
+        if written > 0 {
+            parts.push(format!("{} to cache", tokens(written)));
+        }
     }
-    let mut parts = vec![
-        format!("{} in", tokens(usage.input_tokens.unwrap_or(0))),
-        format!("{} out", tokens(usage.output_tokens.unwrap_or(0))),
-    ];
-    let cached = usage.cache_read_tokens.unwrap_or(0);
-    if cached > 0 {
-        parts.push(format!("{} cached", tokens(cached)));
-    }
-    let written = usage.cache_write_tokens.unwrap_or(0);
-    if written > 0 {
-        parts.push(format!("{} to cache", tokens(written)));
+    parts.extend(other_counts(usage.characters, usage.audio_ms, usage.images));
+    if let (true, Some(cost)) = (parts.is_empty(), &usage.cost) {
+        return format!("cost {}", amount(*cost));
     }
     parts.join(", ")
 }
@@ -335,5 +370,27 @@ mod tests {
         };
         assert_eq!(usage(&seen), "200 in, 340 out, 1.0k cached");
         assert_eq!(usage(&Usage::default()), "");
+        let spoken = Usage {
+            characters: Some(4096),
+            ..Usage::default()
+        };
+        assert_eq!(usage(&spoken), "4.1k chars");
+        let heard = Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(20),
+            audio_ms: Some(185_400),
+            images: Some(1),
+            ..Usage::default()
+        };
+        assert_eq!(usage(&heard), "10 in, 20 out, 3m 05s audio, 1 image");
+        assert_eq!(audio(0), "0.0s");
+        assert_eq!(audio(59_999), "59.9s");
+        assert_eq!(audio(60_000), "1m 00s");
+        assert_eq!(audio(3_725_000), "1h 02m");
+        let row = UsageRow {
+            images: 2,
+            ..UsageRow::default()
+        };
+        assert_eq!(row_other_counts(&row), ["2 images"]);
     }
 }

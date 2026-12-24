@@ -17,6 +17,12 @@
 //! * Anthropic Messages: `input_tokens` excludes cached input, which is
 //!   reported beside it; a stream splits usage between `message_start` and a
 //!   running total in `message_delta`.
+//!
+//! A transcription says how much audio it heard instead: `usage.seconds`, or
+//! `duration` in the more detailed answer formats. What a request used that
+//! no answer reports (text to be spoken, images asked for, and the length
+//! of a recording when the answer leaves it out) is counted from the
+//! request, in [`crate::asked`], and joined to this by [`combine`].
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -57,6 +63,16 @@ pub(crate) struct Plan {
     dialect: Dialect,
     stream: bool,
     encoding: Encoding,
+    /// The answer is a transcription, whose `duration` is audio heard.
+    transcript: bool,
+}
+
+impl Plan {
+    /// Read the answer as a transcription, or not.
+    pub(crate) fn transcript(mut self, yes: bool) -> Self {
+        self.transcript = yes;
+        self
+    }
 }
 
 /// Decide whether a response can carry usage, from its headers alone.
@@ -103,6 +119,7 @@ pub(crate) fn plan(
         dialect,
         stream,
         encoding,
+        transcript: false,
     })
 }
 
@@ -176,7 +193,7 @@ impl Decoder {
 
 /// Accept a value of the expected shape, and treat anything else as absent
 /// instead of as an error: one odd field must not hide the rest.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -207,6 +224,9 @@ struct Envelope {
     message: Option<Inner>,
     #[serde(default, deserialize_with = "lenient")]
     choices: Option<Vec<Choice>>,
+    /// A detailed transcription gives the length of the audio, in seconds.
+    #[serde(default, deserialize_with = "lenient")]
+    duration: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -252,9 +272,18 @@ struct RawUsage {
     cache_read_input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     cache_creation_input_tokens: Option<u64>,
+    /// A transcription billed by length gives the seconds of audio.
+    #[serde(default, deserialize_with = "lenient")]
+    seconds: Option<f64>,
     /// Some providers (OpenRouter) report what the request cost.
     #[serde(default, deserialize_with = "lenient")]
     cost: Option<Decimal>,
+}
+
+/// Seconds as whole milliseconds, when the figure can be a length of audio.
+fn millis(seconds: f64) -> Option<u64> {
+    (seconds.is_finite() && (0.0..1e9).contains(&seconds))
+        .then(|| (seconds * 1000.0).round() as u64)
 }
 
 #[derive(Deserialize, Default)]
@@ -271,6 +300,7 @@ struct Details {
 fn normalise(dialect: Dialect, raw: &RawUsage) -> Usage {
     let mut usage = Usage {
         cost: raw.cost.filter(|cost| !cost.is_negative()),
+        audio_ms: raw.seconds.and_then(millis),
         ..Usage::default()
     };
     match dialect {
@@ -326,13 +356,31 @@ fn merge(into: &mut Usage, from: Usage) {
     into.cache_read_tokens = from.cache_read_tokens.or(into.cache_read_tokens);
     into.cache_write_tokens = from.cache_write_tokens.or(into.cache_write_tokens);
     into.reasoning_tokens = from.reasoning_tokens.or(into.reasoning_tokens);
+    into.audio_ms = from.audio_ms.or(into.audio_ms);
     into.cost = from.cost.or(into.cost);
 }
 
-fn absorb(dialect: Dialect, usage: &mut Usage, text: &[u8]) {
+/// What a request asked for and what its answer reported, as one record.
+/// Where both speak, the answer is believed.
+pub(crate) fn combine(asked: Option<Usage>, answered: Option<Usage>) -> Option<Usage> {
+    let (Some(asked), Some(mut usage)) = (&asked, answered.clone()) else {
+        return answered.or(asked);
+    };
+    usage.model = usage.model.or_else(|| asked.model.clone());
+    usage.characters = usage.characters.or(asked.characters);
+    usage.audio_ms = usage.audio_ms.or(asked.audio_ms);
+    usage.images = usage.images.or(asked.images);
+    Some(usage)
+}
+
+fn absorb(plan: Plan, usage: &mut Usage, text: &[u8]) {
+    let dialect = plan.dialect;
     let Ok(envelope) = serde_json::from_slice::<Envelope>(text) else {
         return;
     };
+    if plan.transcript && usage.audio_ms.is_none() {
+        usage.audio_ms = envelope.duration.and_then(millis);
+    }
     let inner = envelope.response.or(envelope.message).unwrap_or_default();
     let model = envelope.model.or(inner.model).filter(|m| !m.is_empty());
     if usage.model.is_none() {
@@ -461,7 +509,7 @@ impl Observer {
         // The first event names the model; after that only events that carry
         // a usage object are worth parsing.
         if self.usage.model.is_none() || has_usage_object(payload) {
-            absorb(self.plan.dialect, &mut self.usage, payload);
+            absorb(self.plan, &mut self.usage, payload);
         }
     }
 
@@ -478,7 +526,7 @@ impl Observer {
             return None;
         } else {
             let body = std::mem::take(&mut self.pending);
-            absorb(self.plan.dialect, &mut self.usage, &body);
+            absorb(self.plan, &mut self.usage, &body);
         }
         let usage = self.usage;
         (usage.model.is_some() || usage.has_counts() || usage.cost.is_some()).then_some(usage)
@@ -506,7 +554,12 @@ mod tests {
             dialect,
             stream: true,
             encoding: Encoding::Plain,
+            transcript: false,
         }
+    }
+
+    fn stream_plan() -> Plan {
+        stream(Dialect::OpenAi)
     }
 
     fn json(dialect: Dialect) -> Plan {
@@ -514,6 +567,7 @@ mod tests {
             dialect,
             stream: false,
             encoding: Encoding::Plain,
+            transcript: false,
         }
     }
 
@@ -757,6 +811,102 @@ mod tests {
         let long = format!("{{\"model\":\"{}é\"}}", "x".repeat(199));
         let usage = read(json(Dialect::OpenAi), long.as_bytes(), 64).unwrap();
         assert_eq!(usage.model.unwrap().len(), 199);
+    }
+
+    #[test]
+    fn reads_how_much_audio_a_transcription_heard() {
+        let heard = |body: &str| {
+            read(json(Dialect::OpenAi).transcript(true), body.as_bytes(), 9)
+                .and_then(|usage| usage.audio_ms)
+        };
+        // Billed by length, and the more detailed format's own figure.
+        assert_eq!(
+            heard(r#"{"text":"hi","usage":{"type":"duration","seconds":90}}"#),
+            Some(90_000)
+        );
+        assert_eq!(
+            heard(r#"{"task":"transcribe","duration":12.3456,"text":"hi","segments":[]}"#),
+            Some(12_346)
+        );
+        // The usage object is believed over the other figure.
+        assert_eq!(
+            heard(r#"{"duration":7,"text":"hi","usage":{"seconds":8.5}}"#),
+            Some(8_500)
+        );
+        for silent in [
+            r#"{"text":"hi"}"#,
+            r#"{"text":"hi","duration":"long"}"#,
+            r#"{"text":"hi","duration":-1}"#,
+            r#"{"text":"hi","duration":1e300}"#,
+        ] {
+            assert_eq!(heard(silent), None, "{silent}");
+        }
+        // Billed by tokens, it reads as any other answer.
+        let tokens = read(
+            json(Dialect::OpenAi).transcript(true),
+            br#"{"text":"hi","usage":{"type":"tokens","input_tokens":30,"input_token_details":{"text_tokens":4,"audio_tokens":26},"output_tokens":12,"total_tokens":42}}"#,
+            9,
+        )
+        .unwrap();
+        assert_eq!(
+            (tokens.input_tokens, tokens.output_tokens),
+            (Some(30), Some(12))
+        );
+        assert_eq!(tokens.audio_ms, None);
+        // In any other answer, `duration` is not audio.
+        let chat = read(
+            json(Dialect::OpenAi),
+            br#"{"model":"m","duration":3.5,"usage":{"prompt_tokens":1,"completion_tokens":2}}"#,
+            9,
+        )
+        .unwrap();
+        assert_eq!(chat.audio_ms, None);
+
+        // A stream reports it on the closing event.
+        let stream = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"hi\",\"usage\":{\"type\":\"duration\",\"seconds\":4}}\n\n";
+        let streamed = read(stream_plan().transcript(true), stream.as_bytes(), 5).unwrap();
+        assert_eq!(streamed.audio_ms, Some(4_000));
+    }
+
+    #[test]
+    fn joins_what_was_asked_to_what_was_answered() {
+        let asked = Usage {
+            model: Some("asked".into()),
+            characters: Some(12),
+            images: Some(2),
+            ..Usage::default()
+        };
+        let answered = Usage {
+            model: Some("answered".into()),
+            input_tokens: Some(5),
+            audio_ms: Some(900),
+            ..Usage::default()
+        };
+        let both = combine(Some(asked.clone()), Some(answered.clone())).unwrap();
+        assert_eq!(both.model.as_deref(), Some("answered"));
+        assert_eq!(
+            (
+                both.characters,
+                both.images,
+                both.audio_ms,
+                both.input_tokens
+            ),
+            (Some(12), Some(2), Some(900), Some(5))
+        );
+        let nameless = Usage {
+            model: None,
+            ..answered.clone()
+        };
+        assert_eq!(
+            combine(Some(asked.clone()), Some(nameless))
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("asked")
+        );
+        assert_eq!(combine(Some(asked.clone()), None), Some(asked));
+        assert_eq!(combine(None, Some(answered.clone())), Some(answered));
+        assert_eq!(combine(None, None), None);
     }
 
     #[test]

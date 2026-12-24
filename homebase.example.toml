@@ -69,7 +69,10 @@ base_url = "https://api.deepseek.com/anthropic"
 [providers.deepseek.balance]
 kind = "deepseek"
 url = "https://api.deepseek.com/user/balance"
-# Prices per million tokens, used to estimate what metered requests cost.
+# Prices, used to estimate what metered requests cost: tokens per million
+# (input, output, cache_read, cache_write), speech per million characters
+# (characters), transcription per minute of audio (audio_minute), and images
+# each (image).
 # THESE FIGURES ARE PLACEHOLDERS: copy the provider's current price list.
 # "*" applies to every model without an entry of its own.
 [providers.deepseek.pricing]

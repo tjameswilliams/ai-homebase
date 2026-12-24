@@ -79,8 +79,9 @@ still change between versions.
   back: the API shows its last four characters and a fingerprint.
 - Lists each provider's models, tests that a provider answers, and prints
   ready-to-paste settings for Claude Code, Codex and OpenAI-compatible clients.
-- Counts the tokens each request used, from a copy of the answer, and keeps a
-  log of requests (never of prompts or answers) to report usage from.
+- Counts what each request used (tokens, characters of speech, seconds of
+  audio transcribed, images), and keeps a log of requests (never of prompts
+  or answers) to report usage from.
 - Shows each provider's prepaid balance, and always says whether the figure
   came from the provider or is the gateway's own estimate.
 - Serves all of this to agents as an MCP server, with the tools on offer
@@ -187,11 +188,14 @@ single base URL, `http://127.0.0.1:8787/v1`, instead of one per provider.
   it had been sent to `/<provider>/v1/...`. The gateway shortens the `model`
   value to the provider's own name for it and changes nothing else in the
   body.
+- An upload sent as a multipart form (`/v1/audio/transcriptions`,
+  `/v1/images/edits`) is routed the same way, by its `model` field.
 
 To find the model the gateway reads the request body before forwarding it
-(up to 64 MiB), so this address is for JSON requests. Responses stream as
-they do everywhere else. Send file uploads and WebSocket connections to the
-provider's own prefix.
+(up to 64 MiB), so this address is for JSON requests and for uploads of that
+size. Responses stream as they do everywhere else. Send larger uploads,
+bodies of any other kind and WebSocket connections to the provider's own
+prefix.
 
 ## Usage and balances
 
@@ -223,24 +227,60 @@ Some answers carry no usage, and `homebase usage` says how many:
 - A streamed Chat Completions answer only reports usage when the client asks
   for it (`stream_options: {"include_usage": true}`). Most harnesses do. The
   gateway does not add the option, because that would change the request.
-- Answers on a `raw` surface, audio, images and WebSocket sessions are logged
-  as requests but not metered.
+- A transcription is only measured when the provider's answer gives the
+  length of the audio, or the upload is in a format the gateway can measure
+  (see below).
+- Answers on a `raw` surface and WebSocket sessions are logged as requests
+  but not metered.
+
+Speech, transcription and images are not counted in tokens, so on the OpenAI
+format each has a count of its own:
+
+| Request | What is counted | Where it is read |
+|---|---|---|
+| `/v1/audio/speech` | characters of `input` | the request |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | seconds of audio | the answer: `usage.seconds`, or `duration` in the `verbose_json` format; failing that, the uploaded file itself |
+| `/v1/images/generations`, `/v1/images/edits`, `/v1/images/variations` | images: `n`, or one | the request |
+
+These answers do not name a model, so the model is read from the request
+too. Many servers answer a transcription with the text alone. The gateway
+then measures the recording as it is uploaded, without keeping it: WAV, FLAC,
+MP3, Ogg (Vorbis or Opus) and MP4 (`.m4a`, `.mp4`, `.mov`) files, told apart
+by how they start and not by their names. A file in another format (WebM,
+raw AAC), or one that does not say how long it is (a FLAC or MP4 file written
+to a pipe), is logged without a length: the gateway does not guess. A
+measured length is what the file says of itself, which is right for honest
+uploads but can be understated by a client that writes its own file headers;
+where that matters, use a provider that reports the length in its answer.
+What a request asks for is only counted when the provider answers with
+success. Where one of these answers also reports tokens (some models are
+billed that way), the tokens are counted as usual. The request is read as it
+streams past, the same way answers are: nothing is held back, an upload is
+never kept, and a request in a shape the gateway does not know is logged
+without a count.
 
 ### What it cost
 
-Cost is an estimate worked out from token counts and prices you set, per
-million tokens, by the provider's own model names:
+Cost is an estimate worked out from what was counted and prices you set, by
+the provider's own model names. Tokens and characters are priced per million,
+audio per minute, images each:
 
 ```bash
 homebase provider price deepseek deepseek-flash --input 0.28 --output 1.10 --cache-read 0.03
 homebase provider price deepseek '*' --input 1 --output 2   # every other model
+homebase provider price openai tts-1 --characters 15
+homebase provider price openai whisper-1 --audio-minute 0.006
+homebase provider price openai dall-e-3 --image 0.04
 homebase provider price deepseek                             # show them
 ```
 
 The figures above are placeholders: there is no built-in price list, so copy
-each provider's current one. Prices are stored as exact decimals. Requests
-whose model has no price are counted and reported as missing from the cost,
-not guessed. Where a provider reports the cost of a request itself (OpenRouter
+each provider's current one. Prices are stored as exact decimals. A figure
+you leave out counts as free, but only beside one that applies: a price with
+no figure for anything a request used does not cost it, so a price for
+tokens never passes speech or images off as free. Requests whose model has
+no such price are counted and reported as missing from the cost, not
+guessed. Where a provider reports the cost of a request itself (OpenRouter
 does), that figure is used instead, in the provider's price currency (USD
 unless you set another). Changing a price re-prices the whole log.
 

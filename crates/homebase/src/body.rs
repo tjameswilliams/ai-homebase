@@ -20,8 +20,9 @@ use pin_project_lite::pin_project;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Sleep;
 
+use crate::asked;
 use crate::gateway::Gateway;
-use crate::usage::{Observer, Plan};
+use crate::usage::{self, Observer, Plan};
 
 /// How many frames may wait for the usage reader before it is given up on.
 const TAP_DEPTH: usize = 256;
@@ -37,6 +38,8 @@ pub struct StreamInfo {
     pub summary: RequestSummary,
     pub started: Instant,
     pub gateway: Arc<Gateway>,
+    /// The reader of the request, when the request says what it used.
+    pub asked: Option<asked::Shared>,
 }
 
 /// The stream's side of a usage reader.
@@ -64,8 +67,10 @@ impl Tap {
             let Ok(mut summary) = ended.await else {
                 return;
             };
+            // The request arrives carrying what it asked for; the answer
+            // adds what it reported.
             if !gave_up.load(Ordering::Relaxed) {
-                summary.usage = observer.finish();
+                summary.usage = usage::combine(summary.usage.take(), observer.finish());
             }
             gateway.finished(summary);
         });
@@ -117,6 +122,7 @@ pin_project! {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
             let mut summary = this.info.summary.clone();
+            summary.usage = this.info.asked.as_ref().and_then(asked::read);
             summary.bytes = *this.bytes;
             summary.ms = this.info.started.elapsed().as_millis() as u64;
             // With a known Content-Length the server stops polling once it has

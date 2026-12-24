@@ -773,7 +773,10 @@ async fn usage_balances_and_prices_from_the_command_line() {
             "100",
         ],
     ));
-    assert!(priced.contains("in USD per million tokens"), "{priced}");
+    assert!(
+        priced.contains("in USD: tokens and characters per million"),
+        "{priced}"
+    );
     let cells: Vec<&str> = row(&priced, "model-a").split_whitespace().collect();
     assert_eq!(cells, ["model-a", "1000", "2000", "100", "-"]);
     // A later change keeps what it does not mention.
@@ -791,6 +794,38 @@ async fn usage_balances_and_prices_from_the_command_line() {
     let cells: Vec<&str> = row(&priced, "model-a").split_whitespace().collect();
     assert_eq!(cells, ["model-a", "1000", "2000", "100", "1250.5"]);
     assert!(ok(cli(dir, &["provider", "show", "m"])).contains("prices:   1 model(s), in USD"));
+    // Speech, audio and images have prices of their own, shown once set.
+    assert!(!priced.contains("CHARACTERS"), "{priced}");
+    let priced = ok(cli(
+        dir,
+        &[
+            "provider",
+            "price",
+            "m",
+            "voice-1",
+            "--characters",
+            "15",
+            "--audio-minute",
+            "0.006",
+            "--image",
+            "0.04",
+        ],
+    ));
+    assert!(
+        priced.contains("CACHE WRITE  CHARACTERS  AUDIO MINUTE  IMAGE"),
+        "{priced}"
+    );
+    let cells: Vec<&str> = row(&priced, "voice-1").split_whitespace().collect();
+    assert_eq!(
+        cells,
+        ["voice-1", "-", "-", "-", "-", "15", "0.006", "0.04"]
+    );
+    let cells: Vec<&str> = row(&priced, "model-a").split_whitespace().collect();
+    assert_eq!(
+        cells,
+        ["model-a", "1000", "2000", "100", "1250.5", "-", "-", "-"]
+    );
+    ok(cli(dir, &["provider", "price", "m", "voice-1", "--remove"]));
     assert!(
         fails(cli(dir, &["provider", "price", "m", "--input", "1"])).contains("name the model")
     );
@@ -867,6 +902,40 @@ async fn usage_balances_and_prices_from_the_command_line() {
     let cells_after = ok(cli(dir, &["usage", "--by", "provider"]));
     assert!(row(&cells_after, "m").contains("1.96 USD"), "{cells_after}");
     assert!(row(&ok(cli(dir, &["balance"])), "m").contains("~8.04 USD est."));
+
+    // Speech is counted in characters, which get a column once there are any.
+    assert!(!cells_after.contains("CHARS"), "{cells_after}");
+    let answer = http
+        .post(format!("{}/m/v1/audio/speech", daemon.url()))
+        .json(&serde_json::json!({"model": "voice-1", "input": "hello there"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    answer.bytes().await.unwrap();
+    let mut usage = String::new();
+    for _ in 0..200 {
+        usage = ok(cli(dir, &["usage", "--by", "provider"]));
+        if usage.contains("CHARS") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(usage.contains("OUTPUT  CHARS  COST"), "{usage}");
+    let cells: Vec<&str> = row(&usage, "m").split_whitespace().collect();
+    assert_eq!(
+        cells,
+        ["m", "3", "0", "400", "2.0k", "680", "11", "1.96", "USD"],
+        "{usage}"
+    );
+    assert!(
+        usage.contains("1 request(s) have no price configured for what their model used"),
+        "{usage}"
+    );
+    let log = ok(cli(dir, &["usage", "--requests", "1"]));
+    assert!(log.contains("POST /v1/audio/speech"), "{log}");
+    assert!(log.contains("voice-1") && log.contains("11 chars"), "{log}");
+
     assert!(!daemon.log().contains(UPSTREAM_KEY));
     assert!(daemon.stop().success());
 }

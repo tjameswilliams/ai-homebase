@@ -73,13 +73,7 @@ pub fn check_pricing(pricing: &PricingSpec) -> Result<()> {
         if model.is_empty() || model.len() > 200 {
             bail!("a price needs a model name of 1 to 200 characters");
         }
-        let figures = [
-            price.input,
-            price.output,
-            price.cache_read,
-            price.cache_write,
-        ];
-        if figures.iter().flatten().any(|p| p.is_negative()) {
+        if price.figures().any(|p| p.is_negative()) {
             bail!("the price of {model:?} is negative");
         }
     }

@@ -307,9 +307,15 @@ async fn echo(req: Request) -> Response {
     let body = axum::body::to_bytes(req.into_body(), usize::MAX)
         .await
         .unwrap();
+    // A body that is not text is reported exactly when asked for: `?bytes=1`.
+    let body_hex = query
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "bytes=1"))
+        .then(|| body.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let body = String::from_utf8_lossy(&body).into_owned();
     axum::Json(serde_json::json!({
         "method": method, "path": path, "query": query, "headers": headers, "body": body,
+        "body_hex": body_hex,
     }))
     .into_response()
 }

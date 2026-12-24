@@ -12,7 +12,7 @@ use homebase_api::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -98,6 +98,13 @@ CREATE TABLE balance_readings (
 ) STRICT;
 ";
 
+/// Added in schema version 3: what a request used that is not tokens.
+const SCHEMA_V3: &str = "
+ALTER TABLE requests ADD COLUMN characters INTEGER;
+ALTER TABLE requests ADD COLUMN audio_ms INTEGER;
+ALTER TABLE requests ADD COLUMN images INTEGER;
+";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,7 +166,9 @@ pub struct UsageFilter<'a> {
 
 /// Totals for the requests that share a provider, a model and (when asked
 /// for) a client and a day, and that agree on whether the provider itself
-/// reported their cost.
+/// reported their cost and on which things were counted for them (input
+/// tokens, characters, images and so on). A price either covers every
+/// request of a group or none of them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageGroup {
     pub provider: String,
@@ -171,15 +180,18 @@ pub struct UsageGroup {
     pub cost_reported: bool,
     pub requests: u64,
     pub failed: u64,
-    /// Requests whose answer carried token counts.
+    /// Requests for which something was counted.
     pub metered: u64,
-    /// Successful inference requests whose answer carried no usage at all.
+    /// Successful inference requests for which nothing was counted at all.
     pub unread: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
+    pub characters: u64,
+    pub audio_ms: u64,
+    pub images: u64,
     pub bytes: u64,
     /// The sum of the provider-reported costs, in billionths.
     pub cost_nanos: i64,
@@ -218,16 +230,20 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut upgraded_from = None;
+        // What an older database lacks, oldest first.
+        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3];
         match version {
+            SCHEMA_VERSION => {}
             0 => {
                 conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA} {SCHEMA_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                    steps.concat()
                 ))
                 .context("creating the schema")?;
             }
-            1 => {
+            1..SCHEMA_VERSION => {
                 if let Some(path) = path {
-                    let backup = Self::backup_path(path, 1);
+                    let backup = Self::backup_path(path, version);
                     // One left by an earlier, interrupted upgrade is the
                     // older and therefore the better copy.
                     if !backup.exists() {
@@ -244,12 +260,14 @@ impl Store {
                     }
                 }
                 conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                    steps[version as usize..].concat()
                 ))
-                .context("bringing the database up to schema version 2")?;
-                upgraded_from = Some(1);
+                .with_context(|| {
+                    format!("bringing the database up to schema version {SCHEMA_VERSION}")
+                })?;
+                upgraded_from = Some(version);
             }
-            SCHEMA_VERSION => {}
             other => {
                 return Err(anyhow!(
                     "the database has schema version {other}, but this build understands version {SCHEMA_VERSION}; use a newer homebase"
@@ -583,8 +601,10 @@ impl Store {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO requests (ts, provider, surface, client, method, path, status, bytes,
                     ms, completed, model, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_tokens, reasoning_tokens, cost_nanos)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    cache_write_tokens, reasoning_tokens, cost_nanos, characters, audio_ms,
+                    images)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                         ?18, ?19, ?20)",
             )?;
             // SQLite integers are signed; a count beyond that range is not real.
             let int = |value: Option<u64>| value.and_then(|v| i64::try_from(v).ok());
@@ -608,6 +628,9 @@ impl Store {
                     int(usage.and_then(|u| u.cache_write_tokens)),
                     int(usage.and_then(|u| u.reasoning_tokens)),
                     usage.and_then(|u| u.cost).and_then(Decimal::to_nanos),
+                    int(usage.and_then(|u| u.characters)),
+                    int(usage.and_then(|u| u.audio_ms)),
+                    int(usage.and_then(|u| u.images)),
                 ])?;
             }
         }
@@ -625,7 +648,7 @@ impl Store {
         let mut stmt = conn.prepare_cached(
             "SELECT id, ts, provider, surface, client, method, path, status, bytes, ms, completed,
                     model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    reasoning_tokens, cost_nanos
+                    reasoning_tokens, cost_nanos, characters, audio_ms, images
              FROM requests WHERE ?2 IS NULL OR provider = ?2
              ORDER BY id DESC LIMIT ?1",
         )?;
@@ -641,6 +664,9 @@ impl Store {
                 cache_write_tokens: count(r, 15)?,
                 reasoning_tokens: count(r, 16)?,
                 cost: r.get::<_, Option<i64>>(17)?.map(Decimal::from_nanos),
+                characters: count(r, 18)?,
+                audio_ms: count(r, 19)?,
+                images: count(r, 20)?,
             };
             let known = usage.model.is_some() || usage.has_counts() || usage.cost.is_some();
             Ok(RequestRecord {
@@ -678,18 +704,25 @@ impl Store {
                     COUNT(*),
                     SUM(status >= 400 OR completed = 0),
                     SUM(COALESCE(input_tokens, output_tokens, cache_read_tokens,
-                                 cache_write_tokens) IS NOT NULL),
+                                 cache_write_tokens, characters, audio_ms, images) IS NOT NULL),
                     SUM(method = 'POST' AND status < 400 AND surface != 'raw'
                         AND cost_nanos IS NULL
                         AND COALESCE(input_tokens, output_tokens, cache_read_tokens,
-                                     cache_write_tokens) IS NULL),
+                                     cache_write_tokens, characters, audio_ms, images) IS NULL),
                     SUM(COALESCE(input_tokens, 0)), SUM(COALESCE(output_tokens, 0)),
                     SUM(COALESCE(cache_read_tokens, 0)), SUM(COALESCE(cache_write_tokens, 0)),
-                    SUM(COALESCE(reasoning_tokens, 0)), SUM(bytes), SUM(COALESCE(cost_nanos, 0))
+                    SUM(COALESCE(reasoning_tokens, 0)), SUM(bytes), SUM(COALESCE(cost_nanos, 0)),
+                    SUM(COALESCE(characters, 0)), SUM(COALESCE(audio_ms, 0)),
+                    SUM(COALESCE(images, 0)),
+                    (COALESCE(input_tokens, 0) > 0) + 2 * (COALESCE(output_tokens, 0) > 0)
+                        + 4 * (COALESCE(cache_read_tokens, 0) > 0)
+                        + 8 * (COALESCE(cache_write_tokens, 0) > 0)
+                        + 16 * (COALESCE(characters, 0) > 0) + 32 * (COALESCE(audio_ms, 0) > 0)
+                        + 64 * (COALESCE(images, 0) > 0)
              FROM requests
              WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR provider = ?3)
-             GROUP BY 1, 2, 3, 4, 5
-             ORDER BY 1, 2, 3, 4, 5"
+             GROUP BY 1, 2, 3, 4, 5, 20
+             ORDER BY 1, 2, 3, 4, 5, 20"
         );
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -712,6 +745,9 @@ impl Store {
                 reasoning_tokens: count(r, 13)?,
                 bytes: count(r, 14)?,
                 cost_nanos: r.get(15)?,
+                characters: count(r, 16)?,
+                audio_ms: count(r, 17)?,
+                images: count(r, 18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -959,6 +995,127 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].action, "client.remove");
         assert!(log[0].id > log[1].id);
+    }
+
+    #[test]
+    fn an_older_request_log_gains_the_newer_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO requests (ts, provider, surface, client, method, path, status,
+                    bytes, ms, completed, model, input_tokens, output_tokens)
+                 VALUES (100, 'p', 'openai', 'c', 'POST', '/v1/chat/completions', 200, 9, 5, 1,
+                    'm', 7, 3)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(2));
+        // What was logged before is still there, with nothing invented.
+        let before = store.recent_requests(5, None).unwrap();
+        let usage = before[0].summary.usage.clone().unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(7), Some(3))
+        );
+        assert_eq!(
+            (usage.characters, usage.audio_ms, usage.images),
+            (None, None, None)
+        );
+
+        let request = |path: &str, usage: Usage| RequestSummary {
+            provider: "p".into(),
+            surface: "openai".into(),
+            client: "c".into(),
+            method: "POST".into(),
+            path: path.into(),
+            status: 200,
+            bytes: 1,
+            ms: 1,
+            completed: true,
+            usage: Some(usage),
+        };
+        let spoken = Usage {
+            model: Some("tts".into()),
+            characters: Some(40),
+            ..Usage::default()
+        };
+        let heard = Usage {
+            model: Some("stt".into()),
+            audio_ms: Some(90_500),
+            ..Usage::default()
+        };
+        let drawn = Usage {
+            model: Some("img".into()),
+            images: Some(3),
+            ..Usage::default()
+        };
+        let named = Usage {
+            model: Some("stt".into()),
+            ..Usage::default()
+        };
+        store
+            .log_requests(&[
+                (200, request("/v1/audio/speech", spoken.clone())),
+                (200, request("/v1/audio/transcriptions", heard.clone())),
+                (200, request("/v1/images/generations", drawn.clone())),
+                (200, request("/v1/audio/transcriptions", named)),
+            ])
+            .unwrap();
+        let logged = store.recent_requests(3, None).unwrap();
+        assert_eq!(logged[2].summary.usage, Some(heard));
+        let groups = store
+            .usage(UsageFilter {
+                since: 0,
+                until: 1000,
+                provider: None,
+                by_client: false,
+                by_day: false,
+            })
+            .unwrap();
+        let seen: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                (
+                    g.model.as_str(),
+                    g.requests,
+                    g.metered,
+                    g.unread,
+                    (g.input_tokens, g.characters, g.audio_ms, g.images),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("img", 1, 1, 0, (0, 0, 0, 3)),
+                ("m", 1, 1, 0, (7, 0, 0, 0)),
+                // A transcription that said nothing of its length is unread,
+                // and is kept apart from the one that was measured.
+                ("stt", 1, 0, 1, (0, 0, 0, 0)),
+                ("stt", 1, 1, 0, (0, 0, 90_500, 0)),
+                ("tts", 1, 1, 0, (0, 40, 0, 0)),
+            ]
+        );
+        drop(store);
+
+        // The database as it was is kept beside it, still at version 2.
+        let backup = Store::backup_path(&path, 2);
+        assert!(backup.ends_with("homebase.db.before-v3"));
+        let old = Connection::open(&backup).unwrap();
+        let version: i64 = old
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        // Opening it again upgrades nothing.
+        assert_eq!(Store::open(&path).unwrap().upgraded_from(), None);
     }
 
     #[test]

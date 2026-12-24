@@ -108,6 +108,9 @@ fn cost_of(group: &UsageGroup, pricing: Option<&PricingSpec>, reported_in: &str)
         output_tokens: Some(group.output_tokens),
         cache_read_tokens: Some(group.cache_read_tokens),
         cache_write_tokens: Some(group.cache_write_tokens),
+        characters: Some(group.characters),
+        audio_ms: Some(group.audio_ms),
+        images: Some(group.images),
         ..Usage::default()
     };
     let priced = pricing.and_then(|pricing| {
@@ -148,6 +151,9 @@ fn add_group(row: &mut UsageRow, group: &UsageGroup, costed: Costed) {
     row.cache_read_tokens += group.cache_read_tokens;
     row.cache_write_tokens += group.cache_write_tokens;
     row.reasoning_tokens += group.reasoning_tokens;
+    row.characters += group.characters;
+    row.audio_ms += group.audio_ms;
+    row.images += group.images;
     row.bytes += group.bytes;
     row.unpriced += costed.unpriced;
     if let Some(money) = costed.money {

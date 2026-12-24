@@ -42,6 +42,10 @@ fn ids(listing: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 async fn error_kind(resp: reqwest::Response) -> (u16, String) {
     let status = resp.status().as_u16();
     let header = resp.headers()["x-homebase-error"]
@@ -247,6 +251,59 @@ async fn one_address_lists_and_reaches_every_provider() {
             .contains(r#""model":"big-1""#)
     );
 
+    // An upload names its model in a form field. The gateway takes the
+    // provider's name out of that field and leaves every other byte alone,
+    // whichever side of the file the field is on.
+    let audio: Vec<u8> = (0..=255u8).cycle().take(200_000).collect();
+    let part = |name: &str, value: &str| {
+        format!("--b0und\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+            .into_bytes()
+    };
+    let file = [
+        b"--b0und\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n".as_slice(),
+        &audio,
+        b"\r\n",
+    ]
+    .concat();
+    for model_first in [true, false] {
+        let form = |model: &str| {
+            let mut parts = vec![file.clone(), part("model", model)];
+            if model_first {
+                parts.reverse();
+            }
+            parts.push(part("language", "en"));
+            parts.push(b"--b0und--\r\n".to_vec());
+            parts.concat()
+        };
+        let resp = http
+            .post(format!("{base}/audio/transcriptions?bytes=1"))
+            .header("content-type", "multipart/form-data; boundary=b0und")
+            .header("x-custom", "kept")
+            .body(form("m/whisper-large"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let seen: Value = resp.json().await.unwrap();
+        assert_eq!(seen["path"], "/m/audio/transcriptions");
+        assert_eq!(seen["query"], "bytes=1");
+        assert_eq!(
+            seen["headers"]["content-type"],
+            "multipart/form-data; boundary=b0und"
+        );
+        assert_eq!(
+            seen["headers"]["authorization"],
+            format!("Bearer {UPSTREAM_KEY}")
+        );
+        assert_eq!(seen["headers"]["x-custom"], "kept");
+        let expected = form("whisper-large");
+        assert_eq!(
+            seen["headers"]["content-length"],
+            expected.len().to_string()
+        );
+        assert_eq!(seen["body_hex"].as_str().unwrap(), hex(&expected));
+    }
+
     // One model's details.
     let seen: Value = http
         .get(format!("{base}/models/m/model-a"))
@@ -308,8 +365,33 @@ async fn one_address_lists_and_reaches_every_provider() {
         ),
         (
             r#"{"model":"m/model-a"}"#,
+            "text/plain",
+            (400, "provider_not_named"),
+        ),
+        (
+            r#"{"model":"m/model-a"}"#,
+            "multipart/form-data; boundary=x",
+            (400, "invalid_request"),
+        ),
+        (
+            "--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm/model-a\r\n--x--",
+            "multipart/form-data",
+            (400, "invalid_request"),
+        ),
+        (
+            "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"model\"\r\n\r\nm/model-a\r\n--x--",
             "multipart/form-data; boundary=x",
             (400, "provider_not_named"),
+        ),
+        (
+            "--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nzzz/model-a\r\n--x--",
+            "multipart/form-data; boundary=x",
+            (404, "unknown_model"),
+        ),
+        (
+            "--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\noff/org/model-x\r\n--x--",
+            "multipart/form-data; boundary=x",
+            (503, "provider_disabled"),
         ),
         (
             r#"{"model":"off/org/model-x"}"#,
