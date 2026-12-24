@@ -1,0 +1,12 @@
+#!/bin/sh
+# Removing the package takes the binary away, so a service that runs it is
+# stopped and removed first. The registry, config and master key stay; only
+# `apt purge` deletes them.
+set -e
+
+UNIT=/etc/systemd/system/homebase.service
+
+if [ "$1" = remove ] && [ -f "$UNIT" ] \
+    && grep -q '^ExecStart=/usr/bin/homebase ' "$UNIT"; then
+    /usr/bin/homebase service uninstall || true
+fi

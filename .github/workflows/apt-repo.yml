@@ -1,0 +1,73 @@
+name: Apt repository
+
+# Rebuilds the signed apt repository from the Debian packages of the latest
+# releases and publishes it with GitHub Pages, at
+# https://tjameswilliams.github.io/ai-homebase/apt/. Runs after each release,
+# and by hand (for example after replacing the signing key).
+#
+# It is a workflow of its own because a run started by a tag may not deploy
+# to the github-pages environment; this one runs on the default branch.
+#
+# One-time setup: Settings -> Pages -> Source: GitHub Actions, and a secret
+# APT_SIGNING_KEY holding an armored GPG secret key without a passphrase.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # How many releases stay installable with `apt install homebase=<version>`.
+  KEEP_RELEASES: 5
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect the packages of the latest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir debs
+          gh release list --exclude-drafts --exclude-pre-releases \
+            --limit "$KEEP_RELEASES" --json tagName --jq '.[].tagName' > tags
+          while read -r tag; do
+            gh release download "$tag" --pattern '*.deb' --dir debs ||
+              echo "::warning::release $tag has no Debian packages"
+          done < tags
+          ls -l debs
+      - name: Import the signing key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::error::the APT_SIGNING_KEY secret is not set"
+            exit 1
+          fi
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+      - name: Build the repository
+        run: |
+          packaging/apt/build-repo.sh debs site/apt
+          cp packaging/apt/index.html site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

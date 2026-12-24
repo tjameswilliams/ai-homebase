@@ -108,9 +108,37 @@ fn body<T>(parsed: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     })
 }
 
-/// Work out who is calling, or refuse the request.
-async fn identify(State(gateway): State<Arc<Gateway>>, mut req: Request, next: Next) -> Response {
-    let caller = if req.extensions().get::<LocalSocket>().is_some() {
+/// A caller may ask for less than its key or connection allows by naming a
+/// lower role in this header. It can never raise a role.
+pub const ROLE_HEADER: &str = "x-homebase-role";
+
+/// The role a request asks to be limited to, if it names one.
+fn role_limit(headers: &HeaderMap) -> Result<Option<Role>, ApiError> {
+    let Some(value) = headers.get(ROLE_HEADER) else {
+        return Ok(None);
+    };
+    match value
+        .to_str()
+        .ok()
+        .and_then(|v| v.trim().parse::<Role>().ok())
+    {
+        Some(role) if role >= Role::Read => Ok(Some(role)),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("{ROLE_HEADER} must be read, operate or admin"),
+        )),
+    }
+}
+
+/// Work out who is calling, or refuse the request. Shared by the admin API
+/// and the MCP server.
+pub(crate) async fn identify(
+    State(gateway): State<Arc<Gateway>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let mut caller = if req.extensions().get::<LocalSocket>().is_some() {
         Caller {
             actor: "local-socket".into(),
             role: Role::Admin,
@@ -142,12 +170,17 @@ async fn identify(State(gateway): State<Arc<Gateway>>, mut req: Request, next: N
                 return ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "missing_client_key",
-                    "the admin API needs a client key with the read, operate or admin role, or a connection on the admin socket",
+                    "this needs a client key with the read, operate or admin role, or a connection on the admin socket",
                 )
                 .into_response();
             }
         }
     };
+    match role_limit(req.headers()) {
+        Ok(Some(limit)) => caller.role = caller.role.min(limit),
+        Ok(None) => {}
+        Err(refusal) => return refusal.into_response(),
+    }
     req.extensions_mut().insert(caller);
     next.run(req).await
 }

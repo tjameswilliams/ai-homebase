@@ -1,4 +1,6 @@
 /target
+# Release artifacts built by packaging/build-release.sh
+/dist/
 # Local configuration and secrets
 /homebase.toml
 *.env

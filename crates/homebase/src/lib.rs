@@ -15,6 +15,7 @@ pub mod events;
 pub mod gateway;
 mod ledger;
 pub mod lifecycle;
+pub mod mcp;
 pub mod paths;
 mod proxy;
 pub mod route;

@@ -108,6 +108,7 @@ impl Client {
             body,
             accept,
             last_event_id,
+            &[],
         )
         .await
     }
@@ -120,10 +121,14 @@ impl Client {
         body: Option<Vec<u8>>,
         accept: &'static str,
         last_event_id: Option<u64>,
+        headers: &[(&str, &str)],
     ) -> Result<Response<Incoming>> {
         let mut builder = Request::builder().method(method).header("accept", accept);
         if body.is_some() {
             builder = builder.header("content-type", "application/json");
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
         if let Some(id) = last_event_id {
             builder = builder.header("last-event-id", id);
@@ -367,6 +372,39 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Post one JSON message to the gateway's MCP server and return the
+    /// answer as it came: status, content type and body. The answer is
+    /// complete when this returns; the server does not hold streams open.
+    pub async fn post_mcp(
+        &self,
+        message: Vec<u8>,
+        headers: &[(&str, &str)],
+    ) -> Result<(StatusCode, Option<String>, Bytes)> {
+        let response = self
+            .send_raw(
+                Method::POST,
+                "/mcp",
+                Some(message),
+                "application/json, text/event-stream",
+                None,
+                headers,
+            )
+            .await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?
+            .to_bytes();
+        Ok((status, content_type, body))
+    }
+
     pub async fn settings(&self) -> Result<Settings> {
         self.get("/settings").await
     }
@@ -383,7 +421,7 @@ impl Client {
     /// True when the gateway answers its health check. Needs no key.
     pub async fn healthy(&self) -> bool {
         match self
-            .send_raw(Method::GET, "/healthz", None, "*/*", None)
+            .send_raw(Method::GET, "/healthz", None, "*/*", None, &[])
             .await
         {
             Ok(response) => response.status().is_success(),

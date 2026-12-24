@@ -44,13 +44,14 @@ Version 0.1. It runs on Linux and macOS.
 | Works and is tested | Planned |
 |---|---|
 | Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Approval of sensitive changes with a passkey |
-| Provider registry, encrypted key store, client keys with roles | MCP server, so agents can list providers and read balances |
-| Usage metering, request log, prepaid balances | Desktop app |
-| Command line, full-screen terminal interface, admin API | Status web page |
+| Provider registry, encrypted key store, client keys with roles | Desktop app |
+| Usage metering, request log, prepaid balances | Status web page |
+| Command line, full-screen terminal interface, admin API | |
+| MCP server, so agents can read balances and usage and manage providers | |
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 
-Until passkey approval exists, the command line and the terminal interface
-apply every change directly under admin access.
+Until passkey approval exists, the command line, the terminal interface and
+an agent holding an `admin` key apply every change directly.
 
 Besides the mock provider the tests use, it has been run against hosted
 providers with real keys, in both the OpenAI and the Anthropic format.
@@ -82,18 +83,46 @@ still change between versions.
   log of requests (never of prompts or answers) to report usage from.
 - Shows each provider's prepaid balance, and always says whether the figure
   came from the provider or is the gateway's own estimate.
+- Serves all of this to agents as an MCP server, with the tools on offer
+  decided by the role of the key the agent holds, and no tool that touches
+  a provider key.
 
 ## Install
 
-You need Rust 1.90 or later and a C compiler.
+**macOS**, with [Homebrew](https://brew.sh) (it also works on Linux):
+
+```bash
+brew install tjameswilliams/tap/homebase
+```
+
+**Debian 12 and Ubuntu 22.04 or later**, on amd64 and arm64, from the
+project's apt repository:
+
+```bash
+sudo curl -fsSLo /etc/apt/keyrings/homebase.asc https://tjameswilliams.github.io/ai-homebase/apt/key.asc
+echo "deb [signed-by=/etc/apt/keyrings/homebase.asc] https://tjameswilliams.github.io/ai-homebase/apt stable main" |
+  sudo tee /etc/apt/sources.list.d/homebase.list
+sudo apt update
+sudo apt install homebase
+```
+
+The repository's signing key has the fingerprint
+`CE59 A5EB 6C71 D621 009F  2193 1CF5 ED1B 2A3B 4F2C`.
+
+Both install the `homebase` command and nothing else: no service is started
+until you [ask for one](#running-as-a-service). `brew upgrade` and
+`apt upgrade` bring new versions.
+
+**Anything else**: each
+[release](https://github.com/tjameswilliams/ai-homebase/releases) has the
+binary as a tarball for macOS and Linux (glibc 2.35 or later), on Intel and
+Arm. Or build it, with Rust 1.90 or later and a C compiler:
 
 ```bash
 git clone https://github.com/tjameswilliams/ai-homebase
 cd ai-homebase
 cargo install --locked --path crates/homebase   # installs the `homebase` command
 ```
-
-There are no prebuilt binaries yet.
 
 ## Quick start
 
@@ -259,6 +288,70 @@ adds tables to the registry database, which an older homebase then refuses
 to open, so a copy of the database as it was is left beside it as
 `homebase.db.before-v2`.
 
+## For agents: the MCP server
+
+The gateway is also an [MCP](https://modelcontextprotocol.io) server, at
+`/mcp` on the same address, so an agent can answer "which provider is nearly
+out of credit?" or register a provider for you.
+
+```bash
+homebase client add my-agent --role read   # a key for the agent
+homebase mcp connect                       # the settings to paste
+```
+
+`homebase mcp connect` prints the command for Claude Code and for opencode,
+and the address and header for any other client: Streamable HTTP with
+`Authorization: Bearer <client key>`. An agent on the same machine as the
+gateway can skip the key and go through the admin socket:
+
+```bash
+claude mcp add homebase -- homebase mcp stdio --role read
+```
+
+### What an agent can do
+
+The role of the key decides which tools the agent is offered:
+
+| Role | Tools |
+|---|---|
+| `read` | `get_status`, `list_providers`, `get_provider`, `list_models`, `get_balances`, `get_usage`, `list_requests`, `get_client_settings`, `list_templates`, `get_audit_log` |
+| `operate` | also `test_provider`, `refresh_balance`, `set_provider_enabled` |
+| `admin` | also `register_provider`, `update_provider`, `set_price`, `set_starting_balance`, `remove_provider` |
+
+A tool above the key's role is neither listed nor callable. `homebase mcp
+stdio` asks for `read` unless told otherwise with `--role`; that keeps an
+agent from changing things by accident, but an agent that can run commands
+on the gateway's machine can run `homebase` itself, so it is not a barrier.
+Changes made through MCP are marked `(mcp)` in the audit log.
+
+Give everyday agents a `read` key. An agent acts on whatever it reads, and a
+web page or a file can tell it to do things you did not ask for; until
+changes need a person's approval, an `admin` key lets it carry them out.
+
+### What an agent cannot do
+
+- **Touch a provider key.** No tool takes, returns or changes one, and
+  results leave out even the last characters and fingerprint that the admin
+  API shows a person. After registering a provider, the agent is told to ask
+  you to run `homebase provider set-key <name>` in your own terminal. Do not
+  paste keys into a conversation.
+- **Redirect a key.** Moving a provider to another host leaves its key
+  unusable there until you enter it again, the same as everywhere else.
+- **Create or remove client keys**, or change the gateway's address.
+
+Balances come with their source, and the server's instructions tell the
+agent to say when a figure is an estimate and that an unknown balance is not
+zero.
+
+### Protocol
+
+The server speaks the current MCP revision (2026-07-28), which has no
+sessions, and the older ones that begin with an `initialize` handshake. It
+is built on the official Rust SDK, [`rmcp`](https://crates.io/crates/rmcp),
+pinned to an exact version. It answers with plain JSON, offers no event
+stream to listen on, and does not use OAuth: the client key is the
+credential, as it is for inference.
+
 ## Terminal interface
 
 ```bash
@@ -298,7 +391,7 @@ The interface needs a window of at least 70 x 16.
 
 ## Who may call it
 
-| Caller | Inference | Admin API |
+| Caller | Inference | Admin API and MCP |
 |---|---|---|
 | Loopback, while no client key exists | allowed without a key | refused |
 | Any address, with a client key | allowed | by the key's role |
@@ -308,6 +401,10 @@ The interface needs a window of at least 70 x 16.
 Client keys have a role: `inference` (proxy only), `read` (also view the
 registry), `operate` (also test, enable and disable providers) or `admin`
 (everything). Creating the first client key ends keyless access.
+
+A caller can ask for less than its key allows by sending
+`x-homebase-role: read` (or `operate`). The header can lower a role and
+never raise one.
 
 The admin socket is how the CLI reaches a gateway on the same machine.
 Whoever can open that file is an administrator, so never forward it to a
@@ -344,15 +441,21 @@ sudo homebase service install --system # macOS: LaunchDaemon, starts at boot
 homebase doctor                        # check the installation
 ```
 
-On Linux this copies the binary to `/usr/local/bin`, creates a `homebase`
-system user, generates the master key and installs a sandboxed unit
+On Linux this creates a `homebase` system user, generates the master key and
+installs a sandboxed unit
 ([`packaging/systemd/homebase.service`](packaging/systemd/homebase.service)).
+A binary installed with apt is run where it is, `/usr/bin/homebase`, so
+`apt upgrade` restarts the service on the new version; any other copy is
+first copied to `/usr/local/bin`, and upgrading means running
+`sudo homebase service install` again with the new binary. The same goes for
+macOS after a `brew upgrade`.
 The master key is printed once so it can be written down: without it the
 stored provider keys cannot be recovered on another machine. To let your own
 account use the CLI without `sudo`, add it to the `homebase` group.
 
 `homebase service uninstall` removes the service and leaves the registry and
-keys in place.
+keys in place. So does `apt remove homebase`; `apt purge homebase` also
+deletes the registry, the config and the master key.
 
 Checked in an Ubuntu 24.04 virtual machine (systemd 255, arm64): the service
 starts on its own after a reboot with its providers and keys intact, a frozen
@@ -457,6 +560,13 @@ for byte while its usage is read, that costs are exact, that a provider's
 key is never sent to a balance address it was not entered for, and that the
 request log is written out when the gateway stops.
 
+The MCP server is driven by the official SDK's own client, in the current
+protocol style and the older one, over HTTP and through `homebase mcp
+stdio`. The tests check that each role sees and can call only its own tools,
+that nothing any tool returns contains a provider key, a client key or a
+key's fingerprint, and that the endpoint refuses whoever the admin API
+refuses.
+
 ## Layout
 
 | Path | Contents |
@@ -466,8 +576,9 @@ request log is written out when the gateway stops.
 | `crates/client` | typed admin client over the socket or HTTP |
 | `crates/app-state` | what an interface knows and does, with nothing about how it is drawn; shared by the terminal interface and the planned desktop app |
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
+| `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
-| `packaging/` | the systemd unit, as generated by `service install` |
+| `packaging/` | the systemd unit, as generated by `service install`; the Debian package scripts, the apt repository builder and the Homebrew formula generator |
 
 ## Contributing
 
@@ -481,6 +592,29 @@ cargo test --workspace
 ```
 
 Never put a real provider key in an issue, a test or a log excerpt.
+
+## Releasing
+
+Set the new version in `crates/homebase/Cargo.toml`, run `cargo check` so
+that `Cargo.lock` follows, commit, then tag and push:
+
+```bash
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
+The [release workflow](.github/workflows/release.yml) builds the four
+targets with [`packaging/build-release.sh`](packaging/build-release.sh),
+publishes a GitHub release, and writes the formula to
+[the tap](https://github.com/tjameswilliams/homebrew-tap). The
+[apt workflow](.github/workflows/apt-repo.yml) then rebuilds the apt
+repository from the latest releases and publishes it with GitHub Pages.
+
+They need two repository secrets: `HOMEBREW_TAP_TOKEN`, a fine-grained token
+with write access to the tap's contents, and `APT_SIGNING_KEY`, an armored
+GPG secret key without a passphrase. The key's public half is what users
+install as `/etc/apt/keyrings/homebase.asc`, so replacing it means every
+user has to fetch it again.
 
 ## License
 

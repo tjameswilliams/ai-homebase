@@ -1,5 +1,6 @@
 mod doctor;
 mod ledger_cli;
+mod mcp_cli;
 mod tailnet_cli;
 
 use std::io::{IsTerminal, Read, Write};
@@ -96,6 +97,9 @@ enum Cmd {
     /// Make the gateway reachable from your tailnet with Tailscale Serve
     #[command(subcommand)]
     Tailnet(TailnetCmd),
+    /// Connect agents to the gateway's MCP server
+    #[command(subcommand)]
+    Mcp(mcp_cli::McpCmd),
     /// Manage the gateway from a full-screen terminal interface
     Tui,
     /// Check this installation for problems
@@ -933,6 +937,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         Cmd::Service(command) => service_command(cli, &command),
         Cmd::Tui => homebase::tui::run(connect(cli)?).await,
         Cmd::Doctor => doctor::run(cli).await,
+        Cmd::Mcp(command) => mcp_cli::run(cli, command).await,
         Cmd::Tailnet(command) => tailnet_cli::run(cli, &command).await,
         Cmd::Provider(command) => provider(cli, command).await,
         Cmd::Client(command) => client_keys(cli, command).await,
@@ -1055,7 +1060,10 @@ fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
         if action == "print" {
             print!(
                 "{}",
-                service::systemd_unit(systemd_version().is_none_or(|v| v >= 250))
+                service::systemd_unit(
+                    service::service_binary(&exe),
+                    systemd_version().is_none_or(|v| v >= 250)
+                )
             );
             return Ok(());
         }
@@ -1073,7 +1081,7 @@ fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
                 plain_key_exists: Path::new(service::PLAIN_KEY_FILE).exists(),
             })?
         } else {
-            service::systemd_uninstall()
+            service::systemd_uninstall(&exe)
         };
         return service::execute(&plan, args.dry_run, &mut out);
     }

@@ -1,0 +1,15 @@
+#!/bin/sh
+# `apt purge` erases everything `homebase service install` created, apart
+# from the homebase system user. The master key and the registry go together:
+# either is useless without the other.
+set -e
+
+if [ "$1" = purge ]; then
+    if [ -f /etc/systemd/system/homebase.service ]; then
+        # A service installed from another copy of the binary is still here.
+        echo "homebase: a service not installed from this package remains; its data is left in place." >&2
+    else
+        rm -rf /etc/homebase /var/lib/homebase
+        rm -f /etc/credstore.encrypted/homebase-master-key /etc/sysusers.d/homebase.conf
+    fi
+fi

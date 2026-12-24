@@ -870,3 +870,140 @@ async fn usage_balances_and_prices_from_the_command_line() {
     assert!(!daemon.log().contains(UPSTREAM_KEY));
     assert!(daemon.stop().success());
 }
+
+/// An MCP client that starts `homebase mcp stdio` as its server, the way a
+/// harness on the same machine does.
+async fn stdio_agent(
+    dir: &Path,
+    role: Option<&str>,
+    lifecycle: rmcp::ClientLifecycleMode,
+) -> rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig> {
+    use rmcp::ClientServiceExt;
+    let mut command = tokio::process::Command::from(base_command(dir));
+    command
+        .arg("--socket")
+        .arg(Daemon::socket(dir))
+        .args(["mcp", "stdio"]);
+    if let Some(role) = role {
+        command.args(["--role", role]);
+    }
+    let (transport, _stderr) = rmcp::transport::TokioChildProcess::builder(command)
+        .spawn()
+        .unwrap();
+    rmcp::model::ClientConfig::default()
+        .serve_with_lifecycle(transport, lifecycle)
+        .await
+        .expect("the MCP client should start over stdio")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_on_this_machine_reaches_the_mcp_server_over_stdio() {
+    use rmcp::ClientLifecycleMode;
+    use rmcp::model::{CallToolRequestParams, ProtocolVersion};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &[]);
+    ok(cli(
+        dir,
+        &["provider", "add", "deepseek", "--template", "deepseek"],
+    ));
+    let current = || ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    };
+    let arguments = |value: serde_json::Value| value.as_object().cloned().unwrap();
+
+    // Without --role the agent may only read, in either protocol style.
+    for lifecycle in [ClientLifecycleMode::Initialize, current()] {
+        let agent = stdio_agent(dir, None, lifecycle).await;
+        assert_eq!(agent.list_all_tools().await.unwrap().len(), 10);
+        let listed = agent
+            .call_tool(CallToolRequestParams::new("list_providers"))
+            .await
+            .unwrap();
+        let providers = listed.structured_content.unwrap();
+        assert_eq!(providers["providers"][0]["name"], "deepseek");
+        let refused = agent
+            .call_tool(
+                CallToolRequestParams::new("remove_provider")
+                    .with_arguments(arguments(serde_json::json!({"name": "deepseek"}))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.is_error, Some(true));
+        agent.cancel().await.unwrap();
+    }
+    assert!(ok(cli(dir, &["provider", "list"])).contains("deepseek"));
+
+    // With --role it may do more, and what it does is on record as its own.
+    let operator = stdio_agent(dir, Some("operate"), current()).await;
+    assert_eq!(operator.list_all_tools().await.unwrap().len(), 13);
+    operator.cancel().await.unwrap();
+    let boss = stdio_agent(dir, Some("admin"), ClientLifecycleMode::Initialize).await;
+    assert_eq!(boss.list_all_tools().await.unwrap().len(), 18);
+    // Several calls at once come back to the right callers.
+    let calls = (0..8).map(|_| boss.call_tool(CallToolRequestParams::new("get_status")));
+    for answer in futures_util::future::join_all(calls).await {
+        assert_eq!(
+            answer.unwrap().structured_content.unwrap()["your_role"],
+            "admin"
+        );
+    }
+    let removed = boss
+        .call_tool(
+            CallToolRequestParams::new("remove_provider")
+                .with_arguments(arguments(serde_json::json!({"name": "deepseek"}))),
+        )
+        .await
+        .unwrap();
+    assert_ne!(removed.is_error, Some(true), "{:?}", removed.content);
+    boss.cancel().await.unwrap();
+    assert!(!ok(cli(dir, &["provider", "list"])).contains("deepseek"));
+    assert!(ok(cli(dir, &["audit"])).contains("local-socket (mcp)"));
+    assert!(fails(cli(dir, &["mcp", "stdio", "--role", "inference"])).contains("--role"));
+
+    // The settings to paste name this gateway's address and never a key.
+    let settings = ok(cli(dir, &["mcp", "connect"]));
+    assert!(
+        settings.contains(&format!("{}/mcp", daemon.url())),
+        "{settings}"
+    );
+    assert!(settings.contains("claude mcp add --transport http homebase"));
+    assert!(settings.contains("homebase mcp stdio --role read"));
+    assert!(settings.contains("<client key>") && !settings.contains("hb_"));
+    let elsewhere = ok(cli(
+        dir,
+        &[
+            "mcp",
+            "connect",
+            "--gateway-url",
+            "https://gw.example.ts.net:8787/",
+        ],
+    ));
+    assert!(
+        elsewhere.contains("https://gw.example.ts.net:8787/mcp"),
+        "{elsewhere}"
+    );
+
+    // With the gateway gone, a request is answered with the reason instead
+    // of being left waiting, and the process ends when its input does.
+    daemon.stop();
+    let orphan = cli_with_stdin(
+        dir,
+        &["mcp", "stdio"],
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+    );
+    assert!(orphan.status.success());
+    let answers = String::from_utf8_lossy(&orphan.stdout);
+    let lines: Vec<&str> = answers.lines().collect();
+    assert_eq!(lines.len(), 1, "one answer for the one request: {answers}");
+    let answer: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(answer["id"], 7);
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not reach the gateway"),
+        "{answer}"
+    );
+}

@@ -1,0 +1,39 @@
+#!/bin/sh
+# The package installs the binary only. The service is set up by
+# `homebase service install`, which generates the master key and shows it
+# once: that must not happen here, where the output ends up in apt's logs.
+set -e
+
+UNIT=/etc/systemd/system/homebase.service
+
+runs_packaged_binary() {
+    [ -f "$UNIT" ] && grep -q '^ExecStart=/usr/bin/homebase ' "$UNIT"
+}
+
+if [ "$1" = configure ]; then
+    if [ -x /usr/local/bin/homebase ]; then
+        cat <<'MSG'
+
+homebase: an older copy at /usr/local/bin/homebase comes first on PATH and is
+the one a service installed from it runs. To switch to this package:
+
+    sudo rm /usr/local/bin/homebase
+    sudo homebase service install
+
+MSG
+    elif runs_packaged_binary; then
+        # An upgrade: move a running service to the new binary. Streams in
+        # flight get the unit's stop timeout to finish.
+        if [ -d /run/systemd/system ]; then
+            systemctl try-restart homebase.service || true
+        fi
+    elif [ -z "$2" ]; then
+        cat <<'MSG'
+
+homebase is installed. To start the gateway at boot as a system service:
+
+    sudo homebase service install
+
+MSG
+    fi
+fi

@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 use crate::admin::{self, LocalSocket};
 use crate::gateway::Gateway;
+use crate::mcp;
 use crate::proxy::{self, gateway_error};
 
 /// How long in-flight streams may keep running after shutdown is requested.
@@ -40,28 +41,40 @@ async fn healthz() -> &'static str {
     "ok\n"
 }
 
+/// The MCP server, behind the same check of who is calling as the admin API.
+fn mcp_routes(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
+    Router::new()
+        .route_service(mcp::PATH, mcp::service(gateway.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            gateway,
+            admin::identify,
+        ))
+}
+
 /// The router for the TCP listener: everything except the gateway's own few
 /// routes falls through to the proxy.
 pub fn tcp_router(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", admin::router(gateway.clone()))
+        .merge(mcp_routes(gateway.clone()))
         .fallback(proxy::handle)
         .layer(axum::middleware::from_fn(refuse_funnel))
         .with_state(gateway)
 }
 
-/// The router for the admin socket: the admin API only, with every caller
-/// treated as an administrator. It must never be exposed to a network.
+/// The router for the admin socket: the admin API and the MCP server only,
+/// with every caller treated as an administrator. It must never be exposed to a network.
 pub fn socket_router(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", admin::router(gateway.clone()))
+        .merge(mcp_routes(gateway.clone()))
         .fallback(|| async {
             gateway_error(
                 StatusCode::NOT_FOUND,
                 "not_found",
-                "the admin socket serves only /api/v1",
+                "the admin socket serves only /api/v1 and /mcp",
             )
         })
         .layer(axum::middleware::from_fn(refuse_funnel))

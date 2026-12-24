@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>homebase apt repository</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111; color: #ddd; } pre { background: #222; } a { color: #8ab4f8; }
+  }
+</style>
+<h1>homebase apt repository</h1>
+<p>Packages of <a href="https://github.com/tjameswilliams/ai-homebase">homebase</a>
+for Debian 12 and Ubuntu 22.04 or later, on amd64 and arm64.</p>
+<pre>sudo curl -fsSLo /etc/apt/keyrings/homebase.asc https://tjameswilliams.github.io/ai-homebase/apt/key.asc
+echo "deb [signed-by=/etc/apt/keyrings/homebase.asc] https://tjameswilliams.github.io/ai-homebase/apt stable main" |
+  sudo tee /etc/apt/sources.list.d/homebase.list
+sudo apt update
+sudo apt install homebase</pre>
+<p>Then see the <a href="https://github.com/tjameswilliams/ai-homebase#quick-start">quick start</a>.</p>
+</html>

@@ -16,6 +16,8 @@ use crate::secret::Secret;
 
 pub const UNIT_PATH: &str = "/etc/systemd/system/homebase.service";
 pub const SYSTEM_BINARY: &str = "/usr/local/bin/homebase";
+/// Where a distribution package (the `.deb`) puts the binary.
+pub const PACKAGED_BINARY: &str = "/usr/bin/homebase";
 pub const SYSTEM_CONFIG: &str = "/etc/homebase/homebase.toml";
 pub const ENCRYPTED_CREDENTIAL: &str = "/etc/credstore.encrypted/homebase-master-key";
 pub const PLAIN_KEY_FILE: &str = "/etc/homebase/master.key";
@@ -37,10 +39,23 @@ listen = \"127.0.0.1:8787\"\n\
 // Unit files
 // ---------------------------------------------------------------------------
 
-/// The systemd unit. `encrypted` selects `LoadCredentialEncrypted=` (systemd
-/// 250 or later); otherwise the key is a root-only file passed with
-/// `LoadCredential=`.
-pub fn systemd_unit(encrypted: bool) -> String {
+/// The binary the service runs. A copy owned by a package manager is run
+/// where it is, so that upgrading the package upgrades the service. Any other
+/// copy is installed as [`SYSTEM_BINARY`]: it may sit in a home directory,
+/// which the unit's sandbox hides.
+pub fn service_binary(exe: &Path) -> &Path {
+    if exe == Path::new(PACKAGED_BINARY) {
+        exe
+    } else {
+        Path::new(SYSTEM_BINARY)
+    }
+}
+
+/// The systemd unit, running `binary`. `encrypted` selects
+/// `LoadCredentialEncrypted=` (systemd 250 or later); otherwise the key is a
+/// root-only file passed with `LoadCredential=`.
+pub fn systemd_unit(binary: &Path, encrypted: bool) -> String {
+    let binary = binary.display();
     let credential = if encrypted {
         format!("LoadCredentialEncrypted={CREDENTIAL_NAME}:{ENCRYPTED_CREDENTIAL}")
     } else {
@@ -60,7 +75,7 @@ After=network-online.target tailscaled.service
 [Service]
 Type=notify
 NotifyAccess=main
-ExecStart={SYSTEM_BINARY} serve --config {SYSTEM_CONFIG}
+ExecStart={binary} serve --config {SYSTEM_CONFIG}
 # Optional KEY=value lines for providers declared in the config file.
 EnvironmentFile=-/etc/homebase/env
 WatchdogSec=30s
@@ -323,14 +338,15 @@ pub fn systemd_install(facts: &SystemdFacts) -> Result<Plan> {
         },
         Step::run("systemd-sysusers", &[SYSUSERS_PATH]),
     ];
-    if facts.exe != Path::new(SYSTEM_BINARY) {
+    let binary = service_binary(&facts.exe);
+    if facts.exe != binary {
         steps.push(Step::Run {
             program: "install".into(),
             args: vec![
                 "-m".into(),
                 "0755".into(),
                 facts.exe.display().to_string(),
-                SYSTEM_BINARY.into(),
+                binary.display().to_string(),
             ],
             stdin: None,
             best_effort: false,
@@ -382,7 +398,7 @@ pub fn systemd_install(facts: &SystemdFacts) -> Result<Plan> {
 
     steps.push(Step::WriteFile {
         path: UNIT_PATH.into(),
-        contents: systemd_unit(encrypted),
+        contents: systemd_unit(binary, encrypted),
         mode: 0o644,
         keep_existing: false,
         secret: false,
@@ -402,6 +418,11 @@ pub fn systemd_install(facts: &SystemdFacts) -> Result<Plan> {
             "This system cannot use encrypted credentials (it needs systemd 250 or later with systemd-creds), so the master key is a root-only file: {PLAIN_KEY_FILE}"
         ));
     }
+    if binary == Path::new(PACKAGED_BINARY) {
+        notes.push(format!(
+            "The service runs {PACKAGED_BINARY}, which your package manager owns: upgrading the package restarts the service on the new version."
+        ));
+    }
     if encrypted {
         notes.push(
             "Back up /var/lib/homebase only. Never store /var/lib/systemd/credential.secret in the same place as /etc/credstore.encrypted."
@@ -415,7 +436,14 @@ pub fn systemd_install(facts: &SystemdFacts) -> Result<Plan> {
     })
 }
 
-pub fn systemd_uninstall() -> Plan {
+/// `exe` is the binary doing the uninstalling: only a copy that
+/// `service install` made is reported as left behind.
+pub fn systemd_uninstall(exe: &Path) -> Plan {
+    let copied_binary = if service_binary(exe) == Path::new(SYSTEM_BINARY) {
+        format!(", {SYSTEM_BINARY}")
+    } else {
+        String::new()
+    };
     Plan {
         steps: vec![
             Step::Run {
@@ -431,7 +459,7 @@ pub fn systemd_uninstall() -> Plan {
         ],
         new_master_key: None,
         notes: vec![format!(
-            "Left in place: /var/lib/homebase (registry), /etc/homebase (config), the master key ({ENCRYPTED_CREDENTIAL} or {PLAIN_KEY_FILE}), {SYSTEM_BINARY} and the homebase user. Remove them by hand to erase everything."
+            "Left in place: /var/lib/homebase (registry), /etc/homebase (config), the master key ({ENCRYPTED_CREDENTIAL} or {PLAIN_KEY_FILE}){copied_binary} and the homebase user. Remove them by hand to erase everything."
         )],
     }
 }
@@ -728,7 +756,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../packaging/systemd/homebase.service"
         );
-        let generated = systemd_unit(true);
+        let generated = systemd_unit(Path::new(SYSTEM_BINARY), true);
         if std::env::var_os("HOMEBASE_BLESS").is_some() {
             std::fs::write(path, &generated).unwrap();
         }
@@ -816,8 +844,28 @@ mod tests {
     }
 
     #[test]
+    fn a_packaged_binary_is_run_where_the_package_put_it() {
+        let mut packaged = facts(Some(255), true);
+        packaged.exe = PACKAGED_BINARY.into();
+        let plan = systemd_install(&packaged).unwrap();
+        let text = rendered(&plan);
+        assert!(!text.contains("install -m"));
+        assert!(text.contains("ExecStart=/usr/bin/homebase serve"));
+        assert!(!text.contains(SYSTEM_BINARY));
+        assert!(!rendered(&systemd_uninstall(&packaged.exe)).contains(SYSTEM_BINARY));
+
+        // Any other copy is installed for the service, and stays after an
+        // uninstall.
+        let built = facts(Some(255), true);
+        let text = rendered(&systemd_install(&built).unwrap());
+        assert!(text.contains("install -m 0755 /home/u/homebase /usr/local/bin/homebase"));
+        assert!(text.contains("ExecStart=/usr/local/bin/homebase serve"));
+        assert!(rendered(&systemd_uninstall(&built.exe)).contains(SYSTEM_BINARY));
+    }
+
+    #[test]
     fn the_unit_keeps_the_directives_a_forward_proxy_needs() {
-        let unit = systemd_unit(true);
+        let unit = systemd_unit(Path::new(SYSTEM_BINARY), true);
         for wanted in [
             "Type=notify",
             "WatchdogSec=30s",

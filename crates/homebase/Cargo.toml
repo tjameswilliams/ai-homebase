@@ -1,9 +1,29 @@
 [package]
 name = "homebase"
 version = "0.1.0"
+description = "Self-hosted passthrough gateway for inference providers"
+repository = "https://github.com/tjameswilliams/ai-homebase"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+
+# The Debian package, built with cargo-deb by packaging/build-release.sh.
+[package.metadata.deb]
+maintainer = "Tim Williams <tjameswilliams@users.noreply.github.com>"
+copyright = "2026 The homebase authors"
+section = "net"
+priority = "optional"
+extended-description = """\
+Register every inference provider once, keep the keys in one place and \
+stream everything through. Run `sudo homebase service install` after \
+installing to start the gateway at boot as a sandboxed systemd service."""
+depends = "$auto"
+maintainer-scripts = "../../packaging/deb"
+assets = [
+    ["target/release/homebase", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/homebase/", "644"],
+    ["../../homebase.example.toml", "usr/share/doc/homebase/examples/", "644"],
+]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -27,13 +47,15 @@ libc = "0.2.192"
 pin-project-lite = "0.2.19"
 ratatui = "=0.30.2"
 rpassword = "7.5.5"
+# Pinned: the SDK is released often and its API still moves between minor versions.
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 subtle = "2.6.1"
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync", "fs"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "io-std", "sync", "fs"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
@@ -48,6 +70,7 @@ futures-util = "0.3.34"
 insta = "1.49.0"
 libc = "0.2.192"
 reqwest = { version = "0.13.5", default-features = false, features = ["stream", "json"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }
 tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
