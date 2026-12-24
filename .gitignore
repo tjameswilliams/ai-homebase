@@ -1,0 +1,18 @@
+/target
+# Local configuration and secrets
+/homebase.toml
+*.env
+# Machine-specific notes and design research that are not part of the project
+/mega-inventory.txt
+/scripts/mega-inventory.sh
+/reports/
+/research_notes/
+.DS_Store
+
+# Local gateway state, if a state directory is pointed here
+/state/
+*.db
+*.db-wal
+*.db-shm
+master.key
+*.snap.new

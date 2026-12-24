@@ -1,0 +1,15 @@
+display_name = "Moonshot (Kimi)"
+docs_url = "https://platform.kimi.ai/docs"
+needs_key = true
+notes = ["The Responses format is stateless here: previous_response_id is always null."]
+
+[spec.openai]
+base_url = "https://api.moonshot.ai/v1"
+
+[spec.anthropic]
+base_url = "https://api.moonshot.ai/anthropic"
+auth = "bearer"
+
+[spec.balance]
+kind = "moonshot"
+url = "https://api.moonshot.ai/v1/users/me/balance"

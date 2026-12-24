@@ -1,0 +1,984 @@
+//! The terminal interface: what each screen looks like (snapshots), and a
+//! whole management session driven through the real key bindings against a
+//! running gateway.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use common::{UPSTREAM_KEY, spawn_mock, spawn_with_socket};
+use homebase::Config;
+use homebase::tui::{keys, view};
+use homebase_api::{
+    Anchor, AuditEntry, BalanceKind, BalancePart, BalanceSource, BalanceSpec, BalanceView, Change,
+    ClientConfig, ClientView, CreateProvider, EstimateView, Event, EventKind, KeyView, Money,
+    ProviderSpec, ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status,
+    SurfaceSpec, TemplateView, TestResult, UpdateProvider, Usage, UsageBy, UsageReport, UsageRow,
+};
+use homebase_app_state::{
+    Action, Link, Loadable, Modal, Model, ModelsState, Msg, Outcome, Period, Session, Tab,
+    TestState, UsageSheet, update,
+};
+use homebase_client::{Client, Endpoint};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+
+const NOW: i64 = 1_798_073_923;
+
+fn render(model: &Model, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| view::draw(frame, model)).unwrap();
+    terminal.backend().to_string()
+}
+
+fn surface(url: &str) -> Option<SurfaceSpec> {
+    Some(SurfaceSpec::new(url))
+}
+
+fn provider(name: &str, spec: ProviderSpec) -> ProviderView {
+    ProviderView {
+        name: name.to_owned(),
+        source: Source::Stored,
+        template: None,
+        enabled: true,
+        spec,
+        has_key: false,
+        key: None,
+        created_at: NOW - 86_400 * 9,
+        updated_at: NOW - 3600,
+    }
+}
+
+fn money(amount: &str, currency: &str) -> Money {
+    Money {
+        amount: amount.parse().unwrap(),
+        currency: currency.to_owned(),
+    }
+}
+
+fn balance(provider: &str, source: BalanceSource, amounts: Vec<Money>) -> BalanceView {
+    BalanceView {
+        provider: provider.to_owned(),
+        source,
+        amounts,
+        parts: Vec::new(),
+        as_of: None,
+        stale: false,
+        error: None,
+        available: None,
+        estimate: None,
+    }
+}
+
+fn usage_row(provider: &str, model: &str, requests: u64, tokens: [u64; 3], cost: &str) -> UsageRow {
+    UsageRow {
+        provider: Some(provider.to_owned()),
+        model: Some(model.to_owned()),
+        requests,
+        metered: requests,
+        input_tokens: tokens[0],
+        cache_read_tokens: tokens[1],
+        output_tokens: tokens[2],
+        cost: if cost.is_empty() {
+            Vec::new()
+        } else {
+            vec![money(cost, "USD")]
+        },
+        ..UsageRow::default()
+    }
+}
+
+fn request(seq: u64, provider: &str, path: &str, status: u16, completed: bool) -> Event {
+    Event {
+        seq,
+        ts_ms: (NOW as u64 - 600 + seq * 30) * 1000,
+        kind: EventKind::RequestFinished(RequestSummary {
+            provider: provider.to_owned(),
+            surface: "openai".to_owned(),
+            client: "macbook".to_owned(),
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            status,
+            bytes: 880 * seq * seq,
+            ms: 310 * seq,
+            completed,
+            usage: (seq == 1).then(|| Usage {
+                model: Some("deepseek-flash".into()),
+                input_tokens: Some(200),
+                output_tokens: Some(340),
+                cache_read_tokens: Some(1000),
+                ..Usage::default()
+            }),
+        }),
+    }
+}
+
+/// A gateway in the middle of ordinary use, with made-up values throughout.
+fn sample() -> Model {
+    let mut model = Model::new("unix:/run/homebase/homebase.sock", NOW);
+    model.link = Link::Live;
+    model.status = Some(Status {
+        version: "0.1.0".into(),
+        api_version: 1,
+        uptime_secs: 3 * 86_400 + 7 * 3600,
+        listen: "127.0.0.1:8787".into(),
+        open_access: false,
+        providers: 4,
+        providers_enabled: 3,
+        clients: 2,
+        master_key_source: "systemd credential".into(),
+        persistent: true,
+        event_seq: 42,
+    });
+    model.settings = Some(Settings {
+        public_url: Some("https://gateway.example.ts.net:8787".into()),
+        public_url_from_config: false,
+    });
+
+    let mut deepseek = provider(
+        "deepseek",
+        ProviderSpec {
+            openai: surface("https://api.deepseek.example/v1"),
+            anthropic: surface("https://api.deepseek.example/anthropic"),
+            ..ProviderSpec::default()
+        },
+    );
+    deepseek.template = Some("deepseek".into());
+    deepseek.has_key = true;
+    deepseek.key = Some(KeyView {
+        hint: "9f3c".into(),
+        fingerprint: "a1b2c3d4".into(),
+        set_at: NOW - 86_400 * 2,
+        origins: vec!["https://api.deepseek.example".into()],
+        unbound_surfaces: Vec::new(),
+    });
+    let mut gpu = provider(
+        "gpu-box",
+        ProviderSpec {
+            openai: surface("http://gpu-box:8100/v1"),
+            first_byte_timeout_secs: Some(1200.0),
+            ..ProviderSpec::default()
+        },
+    );
+    gpu.source = Source::Config;
+    let mut moved = provider(
+        "openai",
+        ProviderSpec {
+            openai: surface("https://api.openai.example/v1"),
+            ..ProviderSpec::default()
+        },
+    );
+    moved.enabled = false;
+    moved.has_key = true;
+    moved.key = Some(KeyView {
+        hint: "77aa".into(),
+        fingerprint: "0f0e0d0c".into(),
+        set_at: NOW - 86_400 * 30,
+        origins: vec!["https://old.openai.example".into()],
+        unbound_surfaces: vec!["openai".into()],
+    });
+    let speech = provider(
+        "speech",
+        ProviderSpec {
+            raw: surface("https://api.speech.example"),
+            ..ProviderSpec::default()
+        },
+    );
+    model.providers = vec![deepseek, gpu, moved, speech];
+
+    model.templates = ["DeepSeek", "Moonshot", "OpenAI"]
+        .into_iter()
+        .map(|name| TemplateView {
+            id: name.to_lowercase(),
+            display_name: name.to_owned(),
+            docs_url: None,
+            key_url: Some(format!(
+                "https://platform.{}.example/keys",
+                name.to_lowercase()
+            )),
+            needs_key: true,
+            notes: vec!["Serves both the OpenAI and the Anthropic format.".into()],
+            spec: ProviderSpec {
+                openai: surface("https://x.example/v1"),
+                anthropic: surface("https://x.example/anthropic"),
+                ..ProviderSpec::default()
+            },
+        })
+        .collect();
+
+    model.clients = Loadable::Ready(vec![
+        ClientView {
+            name: "ci".into(),
+            role: Role::Read,
+            source: Source::Config,
+            prefix: "hb_52ab".into(),
+            created_at: NOW - 86_400 * 40,
+        },
+        ClientView {
+            name: "macbook".into(),
+            role: Role::Inference,
+            source: Source::Stored,
+            prefix: "hb_c0de".into(),
+            created_at: NOW - 3 * 3600,
+        },
+    ]);
+
+    model.tests.insert(
+        "deepseek".into(),
+        TestState::Done {
+            result: TestResult {
+                provider: "deepseek".into(),
+                ok: true,
+                status: Some(200),
+                latency_ms: 412,
+                models: Some(2),
+                error: None,
+            },
+            at: NOW - 30,
+        },
+    );
+    model.tests.insert("gpu-box".into(), TestState::Running);
+    model.tests.insert(
+        "speech".into(),
+        TestState::Done {
+            result: TestResult {
+                provider: "speech".into(),
+                ok: false,
+                status: Some(401),
+                latency_ms: 96,
+                models: None,
+                error: Some("the provider answered 401: it wants a key".into()),
+            },
+            at: NOW - 30,
+        },
+    );
+    model.models.insert(
+        "deepseek".into(),
+        ModelsState::Loaded {
+            models: vec!["deepseek-flash".into(), "deepseek-v4-pro".into()],
+            fetched_at: NOW - 45,
+        },
+    );
+
+    let events = [
+        request(1, "deepseek", "/v1/chat/completions", 200, true),
+        request(2, "gpu-box", "/v1/audio/speech", 200, false),
+        Event {
+            seq: 3,
+            ts_ms: (NOW as u64 - 510) * 1000,
+            kind: EventKind::ProviderChanged {
+                name: "openai".into(),
+                change: Change::Disabled,
+            },
+        },
+        Event {
+            seq: 4,
+            ts_ms: (NOW as u64 - 480) * 1000,
+            kind: EventKind::ClientChanged {
+                name: "macbook".into(),
+                change: Change::Created,
+            },
+        },
+        request(5, "deepseek", "/anthropic/v1/messages", 429, true),
+    ];
+    for event in events {
+        update(&mut model, Msg::Event(event));
+    }
+
+    // One balance of each kind.
+    let mut reported = balance(
+        "deepseek",
+        BalanceSource::ProviderApi,
+        vec![money("12.34", "USD")],
+    );
+    reported.as_of = Some(NOW - 180);
+    reported.available = Some(true);
+    reported.parts = vec![
+        BalancePart {
+            label: "granted".into(),
+            money: money("2", "USD"),
+        },
+        BalancePart {
+            label: "topped up".into(),
+            money: money("10.34", "USD"),
+        },
+    ];
+    let mut estimated = balance(
+        "openai",
+        BalanceSource::Estimated,
+        vec![money("23.03958", "USD")],
+    );
+    estimated.estimate = Some(EstimateView {
+        anchor: Anchor {
+            amount: "25".parse().unwrap(),
+            currency: "USD".into(),
+            at: NOW - 86_400 * 5,
+        },
+        spent: "1.96042".parse().unwrap(),
+        requests: 14,
+        uncosted: 2,
+        problem: None,
+    });
+    for view in [
+        reported,
+        balance("gpu-box", BalanceSource::NotApplicable, Vec::new()),
+        estimated,
+        balance("speech", BalanceSource::Unknown, Vec::new()),
+    ] {
+        model.balances.insert(view.provider.clone(), view);
+    }
+
+    let mut unpriced = usage_row("gpu-box", "whisper-large", 3, [0, 0, 0], "");
+    unpriced.metered = 0;
+    unpriced.unread = 2;
+    unpriced.failed = 1;
+    let mut local = usage_row("gpu-box", "qwen3-coder", 40, [1_840_000, 0, 96_300], "");
+    local.unpriced = 40;
+    let mut total = usage_row("", "", 62, [2_072_500, 1_204_000, 140_920], "0.2143");
+    (total.provider, total.model) = (None, None);
+    total.failed = 2;
+    total.unread = 2;
+    total.unpriced = 40;
+    model.usage = Some(UsageSheet {
+        period: Period::Day,
+        report: UsageReport {
+            since: NOW - 86_400,
+            until: NOW,
+            by: vec![UsageBy::Provider, UsageBy::Model],
+            rows: vec![
+                {
+                    let mut row = usage_row(
+                        "deepseek",
+                        "deepseek-flash",
+                        12,
+                        [182_000, 1_204_000, 31_400],
+                        "0.0421",
+                    );
+                    row.failed = 1;
+                    row
+                },
+                usage_row(
+                    "deepseek",
+                    "deepseek-v4-pro",
+                    7,
+                    [50_500, 0, 13_220],
+                    "0.1722",
+                ),
+                local,
+                unpriced,
+            ],
+            total,
+        },
+    });
+
+    model.audit = vec![
+        AuditEntry {
+            id: 3,
+            ts: NOW - 400,
+            actor: "local-socket".into(),
+            action: "client.create".into(),
+            target: "macbook".into(),
+            detail: json!({"role": "inference"}),
+        },
+        AuditEntry {
+            id: 2,
+            ts: NOW - 500,
+            actor: "ci".into(),
+            action: "provider.disable".into(),
+            target: "openai".into(),
+            detail: json!({}),
+        },
+        AuditEntry {
+            id: 1,
+            ts: NOW - 86_400 * 2,
+            actor: "local-socket".into(),
+            action: "provider.key.set".into(),
+            target: "deepseek".into(),
+            detail: json!({"fingerprint": "a1b2c3d4"}),
+        },
+    ];
+    model
+}
+
+fn act(model: &mut Model, action: Action) {
+    update(model, Msg::Action(action));
+}
+
+#[test]
+fn the_views_look_like_this() {
+    let mut model = sample();
+    insta::assert_snapshot!("providers_wide", render(&model, 124, 26));
+    insta::assert_snapshot!("providers_narrow", render(&model, 80, 28));
+    act(&mut model, Action::Down);
+    act(&mut model, Action::Down);
+    // Also the provider whose balance is an estimate.
+    insta::assert_snapshot!("providers_key_not_sent", render(&model, 100, 26));
+    act(&mut model, Action::Down);
+    insta::assert_snapshot!("providers_balance_unknown", render(&model, 100, 24));
+    act(&mut model, Action::NextTab);
+    insta::assert_snapshot!("usage", render(&model, 110, 18));
+    // Another period shows nothing of the old one while it loads.
+    let asked = update(&mut model, Msg::Action(Action::Period));
+    assert!(
+        matches!(
+            asked[..],
+            [homebase_app_state::Command::LoadUsage { period: Period::Week, since }] if since == NOW - 7 * 86_400
+        ),
+        "{asked:?}"
+    );
+    let loading = render(&model, 110, 16);
+    assert!(
+        loading.contains("Usage in the last 7 days") && loading.contains("Loading"),
+        "{loading}"
+    );
+    assert!(!loading.contains("deepseek-flash"), "{loading}");
+    act(&mut model, Action::NextTab);
+    insta::assert_snapshot!("clients", render(&model, 90, 16));
+    act(&mut model, Action::NextTab);
+    insta::assert_snapshot!("activity", render(&model, 100, 16));
+    insta::assert_snapshot!("activity_wide", render(&model, 130, 16));
+    act(&mut model, Action::NextTab);
+    insta::assert_snapshot!("audit", render(&model, 100, 16));
+    act(&mut model, Action::NextTab);
+    insta::assert_snapshot!("status", render(&model, 100, 22));
+
+    insta::assert_snapshot!("window_too_small", render(&model, 50, 10));
+    insta::assert_snapshot!(
+        "before_anything_loads",
+        render(&Model::new("unix:/x.sock", NOW), 80, 16)
+    );
+
+    let mut lost = sample();
+    lost.link = Link::Lost("connection refused".into());
+    lost.busy = 1;
+    update(
+        &mut lost,
+        Msg::Done(Outcome::Failed {
+            what: "speech".into(),
+            error: "the gateway did not answer".into(),
+        }),
+    );
+    let screen = render(&lost, 100, 16);
+    assert!(
+        screen.contains("disconnected: connection refused"),
+        "{screen}"
+    );
+    assert!(screen.contains("working"), "{screen}");
+    assert!(
+        screen.contains("speech: the gateway did not answer"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_dialogs_look_like_this() {
+    let mut model = sample();
+    act(&mut model, Action::Help);
+    insta::assert_snapshot!("help", render(&model, 100, 30));
+    act(&mut model, Action::Cancel);
+
+    act(&mut model, Action::Add);
+    act(&mut model, Action::Down);
+    insta::assert_snapshot!("add_pick_template", render(&model, 100, 24));
+    act(&mut model, Action::Confirm);
+    insta::assert_snapshot!("add_from_template", render(&model, 100, 24));
+    act(&mut model, Action::Cancel);
+
+    act(&mut model, Action::Add);
+    act(&mut model, Action::Up);
+    act(&mut model, Action::Confirm);
+    for c in "tts".chars() {
+        act(&mut model, Action::Input(c));
+    }
+    act(&mut model, Action::Confirm);
+    insta::assert_snapshot!("add_custom_with_error", render(&model, 100, 24));
+    act(&mut model, Action::Cancel);
+
+    // Editing a provider whose values are longer than the field.
+    act(&mut model, Action::Edit);
+    insta::assert_snapshot!("edit", render(&model, 72, 24));
+    act(&mut model, Action::Cancel);
+
+    act(&mut model, Action::Remove);
+    insta::assert_snapshot!("confirm_remove", render(&model, 100, 24));
+    act(&mut model, Action::Cancel);
+
+    act(&mut model, Action::Connect);
+    insta::assert_snapshot!("connect_loading", render(&model, 100, 24));
+    update(
+        &mut model,
+        Msg::Done(Outcome::ClientConfig {
+            provider: "deepseek".into(),
+            result: Ok(ClientConfig {
+                provider: "deepseek".into(),
+                gateway_url: "https://gateway.example.ts.net:8787".into(),
+                snippets: vec![
+                    Snippet {
+                        harness: "claude-code".into(),
+                        title: "Claude Code".into(),
+                        language: "sh".into(),
+                        content: "export ANTHROPIC_BASE_URL=https://gateway.example.ts.net:8787/deepseek\nexport ANTHROPIC_AUTH_TOKEN=<client key>".into(),
+                    },
+                    Snippet {
+                        harness: "codex".into(),
+                        title: "Codex".into(),
+                        language: "toml".into(),
+                        content: "[model_providers.deepseek]\nbase_url = \"https://gateway.example.ts.net:8787/deepseek/v1\"".into(),
+                    },
+                ],
+                notes: vec!["Replace <client key> with a client key from this gateway.".into()],
+            }),
+        }),
+    );
+    act(&mut model, Action::Right);
+    insta::assert_snapshot!("connect", render(&model, 100, 24));
+    act(&mut model, Action::Cancel);
+
+    act(&mut model, Action::GoTab(Tab::Clients));
+    act(&mut model, Action::Add);
+    act(&mut model, Action::NextField);
+    act(&mut model, Action::Right);
+    insta::assert_snapshot!("new_client_form", render(&model, 100, 20));
+    act(&mut model, Action::Cancel);
+    update(
+        &mut model,
+        Msg::Done(Outcome::ClientCreated(homebase_api::CreatedClient {
+            client: ClientView {
+                name: "phone".into(),
+                role: Role::Inference,
+                source: Source::Stored,
+                prefix: "hb_feed".into(),
+                created_at: NOW,
+            },
+            key: "hb_feed00000000000000000000000000000000000000000000".into(),
+        })),
+    );
+    insta::assert_snapshot!("new_client_key", render(&model, 100, 20));
+    act(&mut model, Action::Cancel);
+
+    // A starting balance, for the provider that reports none: speech.
+    act(&mut model, Action::GoTab(Tab::Providers));
+    act(&mut model, Action::Bottom);
+    act(&mut model, Action::StartingBalance);
+    act(&mut model, Action::Paste("lots".into()));
+    act(&mut model, Action::Confirm);
+    insta::assert_snapshot!("starting_balance_with_error", render(&model, 100, 24));
+}
+
+#[test]
+fn a_key_being_entered_is_never_drawn() {
+    const KEY: &str = "sk-live-looking-7Q2xXvB81kPz";
+    let mut model = sample();
+    act(&mut model, Action::SetKey);
+    let empty = render(&model, 100, 24);
+    act(&mut model, Action::Paste(format!("{KEY}\n")));
+    let screen = render(&model, 100, 24);
+    insta::assert_snapshot!("key_entry", screen);
+    assert!(screen.contains(&format!("{} characters", KEY.len())));
+    assert!(empty != screen);
+    for width in [70, 100, 200] {
+        let screen = render(&model, width, 30);
+        for piece in [KEY, &KEY[..6], &KEY[KEY.len() - 4..]] {
+            assert!(!screen.contains(piece), "the screen shows part of the key");
+        }
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[test]
+fn keys_mean_what_the_help_says() {
+    use homebase_app_state::InputMode::*;
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for mode in [Normal, Text, Confirm, List, Dismiss] {
+        assert_eq!(keys::action(ctrl_c, mode), Some(Action::Quit));
+    }
+    // Letters are commands only when nothing is being typed.
+    assert_eq!(
+        keys::action(key(KeyCode::Char('q')), Normal),
+        Some(Action::Quit)
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('q')), Text),
+        Some(Action::Input('q'))
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('d')), Normal),
+        Some(Action::Remove)
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('d')), Text),
+        Some(Action::Input('d'))
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('2')), Normal),
+        Some(Action::GoTab(Tab::Usage))
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('4')), Normal),
+        Some(Action::GoTab(Tab::Activity))
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('6')), Normal),
+        Some(Action::GoTab(Tab::Status))
+    );
+    assert_eq!(keys::action(key(KeyCode::Char('7')), Normal), None);
+    assert_eq!(
+        keys::action(key(KeyCode::Char('b')), Normal),
+        Some(Action::Balance)
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Char('B')), Normal),
+        Some(Action::StartingBalance)
+    );
+    // Enter alone never answers a yes-or-no question.
+    assert_eq!(keys::action(key(KeyCode::Enter), Confirm), None);
+    assert_eq!(
+        keys::action(key(KeyCode::Char('y')), Confirm),
+        Some(Action::Confirm)
+    );
+    assert_eq!(
+        keys::action(key(KeyCode::Esc), Confirm),
+        Some(Action::Cancel)
+    );
+    assert_eq!(keys::action(key(KeyCode::Char('s')), Dismiss), None);
+    assert_eq!(keys::action(key(KeyCode::Esc), Text), Some(Action::Cancel));
+
+    // Every key the help lists for the main views does something there.
+    for c in [
+        'r', 'T', 'a', 'e', 's', 'x', ' ', 't', 'm', 'b', 'B', 'c', 'd', 'p', 'g', 'G', 'j', 'k',
+        '?', 'q',
+    ] {
+        assert!(
+            keys::action(key(KeyCode::Char(c)), Normal).is_some(),
+            "{c:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A whole session against a running gateway
+// ---------------------------------------------------------------------------
+
+struct Driver {
+    session: Session,
+    /// Every screen drawn along the way.
+    screens: VecDeque<String>,
+}
+
+impl Driver {
+    fn draw(&mut self) -> &str {
+        self.screens.push_back(render(&self.session.model, 110, 30));
+        self.screens.back().unwrap()
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        if let Some(action) = keys::action(key(code), self.session.model.input_mode()) {
+            self.session.act(action);
+        }
+        self.draw();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(KeyCode::Char(c));
+        }
+    }
+
+    async fn until(&mut self, what: &str, done: impl Fn(&Model) -> bool) {
+        let waiting = async {
+            while !done(&self.session.model) {
+                self.session.next().await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .is_err()
+        {
+            panic!(
+                "timed out waiting until {what}\n{}",
+                render(&self.session.model, 110, 30)
+            );
+        }
+        self.draw();
+    }
+}
+
+fn socket_client(running: &common::Running) -> Client {
+    Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_is_managed_from_the_keyboard() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let mut ui = Driver {
+        session: Session::start(socket_client(&running)),
+        screens: VecDeque::new(),
+    };
+    ui.until("everything has loaded", |m| {
+        m.link == Link::Live
+            && m.status.is_some()
+            && !m.templates.is_empty()
+            && m.clients == Loadable::Ready(Vec::new())
+    })
+    .await;
+    assert!(ui.draw().contains("No providers yet"));
+
+    // Add a provider by hand: a, "something else", name, base URL, enter.
+    ui.press(KeyCode::Char('a'));
+    ui.press(KeyCode::Up);
+    ui.press(KeyCode::Enter);
+    ui.type_text("m");
+    ui.press(KeyCode::Tab);
+    ui.type_text(&format!("http://{}/m", mock.addr));
+    ui.press(KeyCode::Enter);
+    ui.until("the provider is listed", |m| m.providers.len() == 1)
+        .await;
+    assert_eq!(ui.session.model.providers[0].name, "m");
+
+    // Without a key the provider refuses the test request.
+    ui.press(KeyCode::Char('t'));
+    ui.until("the test has run", |m| {
+        matches!(m.tests.get("m"), Some(TestState::Done { .. }))
+    })
+    .await;
+    let Some(TestState::Done { result, .. }) = ui.session.model.tests.get("m") else {
+        unreachable!()
+    };
+    assert!(!result.ok);
+    assert_eq!(result.status, Some(401));
+
+    // Enter the key: s, paste, enter.
+    ui.press(KeyCode::Char('s'));
+    ui.session.act(Action::Paste(format!("{UPSTREAM_KEY}\n")));
+    assert!(
+        ui.draw()
+            .contains(&format!("{} characters", UPSTREAM_KEY.len()))
+    );
+    ui.press(KeyCode::Enter);
+    ui.until("the key is stored", |m| m.providers[0].has_key)
+        .await;
+    let hint = &ui.session.model.providers[0].key.as_ref().unwrap().hint;
+    assert!(UPSTREAM_KEY.ends_with(hint.as_str()));
+
+    ui.press(KeyCode::Char('t'));
+    ui.until(
+        "the test passes",
+        |m| matches!(m.tests.get("m"), Some(TestState::Done { result, .. }) if result.ok),
+    )
+    .await;
+    ui.press(KeyCode::Char('m'));
+    ui.until("its models are listed", |m| {
+        matches!(m.models.get("m"), Some(ModelsState::Loaded { models, .. }) if !models.is_empty())
+    })
+    .await;
+
+    // Traffic through the gateway shows up by itself.
+    let response = reqwest::get(format!("{}/m/v1/models", running.url()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    ui.until("the request is counted", |m| {
+        m.stats.get("m").is_some_and(|s| s.requests == 1)
+    })
+    .await;
+    ui.press(KeyCode::Char('4'));
+    assert!(ui.draw().contains("GET /v1/models"));
+    // ...and in the usage view, once the request log has it.
+    ui.press(KeyCode::Char('2'));
+    ui.until("usage shows the request", |m| {
+        m.usage_report().is_some_and(|r| r.total.requests == 1)
+    })
+    .await;
+    let screen = ui.draw();
+    assert!(screen.contains("Usage in the last 24 hours"), "{screen}");
+    assert!(screen.contains("All providers: 1 requests"), "{screen}");
+    ui.press(KeyCode::Char('1'));
+
+    // The provider reports no balance until it is told where one is read;
+    // then the figure arrives by itself, and b reads it again.
+    assert_eq!(
+        ui.session.model.balances["m"].source,
+        BalanceSource::Unknown
+    );
+    ui.press(KeyCode::Char('b'));
+    assert!(ui.draw().contains("m does not report a balance here"));
+    let mut with_balance = ui.session.model.providers[0].spec.clone();
+    with_balance.balance = Some(BalanceSpec::of(
+        BalanceKind::Deepseek,
+        format!("http://{}/m/balance", mock.addr),
+    ));
+    socket_client(&running)
+        .update_provider(
+            "m",
+            &UpdateProvider {
+                spec: Some(with_balance),
+                enabled: None,
+            },
+        )
+        .await
+        .unwrap();
+    ui.until("the balance shows up", |m| {
+        m.balances.get("m").is_some_and(|b| !b.amounts.is_empty())
+    })
+    .await;
+    let screen = ui.draw();
+    assert!(
+        screen.contains("7.50 USD · reported by the provider"),
+        "{screen}"
+    );
+    ui.press(KeyCode::Char('b'));
+    assert!(ui.session.model.reading.contains("m"));
+    ui.until("the balance was read again", |m| m.reading.is_empty())
+        .await;
+    assert!(ui.draw().contains("m: balance read: 7.50 USD"));
+    // It reports its own, so there is nothing to enter by hand.
+    ui.press(KeyCode::Char('B'));
+    assert!(ui.session.model.modal.is_none());
+
+    // So does a change made by someone else.
+    socket_client(&running)
+        .create_provider(&CreateProvider {
+            name: "other".into(),
+            template: None,
+            spec: Some(ProviderSpec {
+                raw: surface("https://other.example"),
+                ..ProviderSpec::default()
+            }),
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    ui.until("the other provider appears", |m| m.providers.len() == 2)
+        .await;
+    // The selection stayed on the provider it was on.
+    assert_eq!(ui.session.model.selected_provider().unwrap().name, "m");
+
+    // Settings for a harness.
+    ui.press(KeyCode::Char('c'));
+    ui.until("client settings arrive", |m| {
+        matches!(&m.modal, Some(Modal::Connect { config: Some(c), .. }) if !c.snippets.is_empty())
+    })
+    .await;
+    assert!(ui.draw().contains("/m"));
+    ui.press(KeyCode::Esc);
+
+    // The other provider reports no balance: enter one read off its site.
+    ui.press(KeyCode::Down);
+    ui.press(KeyCode::Char('B'));
+    ui.press(KeyCode::Enter);
+    assert!(ui.draw().contains("give the balance"));
+    ui.type_text("25.5");
+    ui.press(KeyCode::Enter);
+    ui.until("the estimate shows up", |m| {
+        m.balances
+            .get("other")
+            .is_some_and(|b| b.source == BalanceSource::Estimated)
+    })
+    .await;
+    let screen = ui.draw();
+    assert!(screen.contains("~25.50 USD"), "{screen}");
+    assert!(screen.contains("ESTIMATE"), "{screen}");
+    // An empty amount takes it away again.
+    ui.press(KeyCode::Char('B'));
+    for _ in 0..4 {
+        ui.press(KeyCode::Backspace);
+    }
+    ui.press(KeyCode::Enter);
+    ui.until("the estimate is gone", |m| {
+        m.balances
+            .get("other")
+            .is_some_and(|b| b.source == BalanceSource::Unknown)
+    })
+    .await;
+    ui.press(KeyCode::Up);
+
+    // A client key: shown once, then only its beginning.
+    ui.press(KeyCode::Char('3'));
+    ui.press(KeyCode::Char('a'));
+    ui.type_text("laptop");
+    ui.press(KeyCode::Enter);
+    ui.until("the new key is shown", |m| {
+        matches!(m.modal, Some(Modal::NewClientKey { .. }))
+    })
+    .await;
+    let Some(Modal::NewClientKey {
+        key: client_key, ..
+    }) = &ui.session.model.modal
+    else {
+        unreachable!()
+    };
+    let client_key = client_key.expose().to_owned();
+    assert!(ui.draw().contains(&client_key));
+    ui.press(KeyCode::Enter);
+    ui.until("the key is listed", |m| m.client_list().len() == 1)
+        .await;
+    assert!(!ui.draw().contains(&client_key));
+    // The key works, and from now on a request without one is refused.
+    let http = reqwest::Client::new();
+    let url = format!("{}/m/v1/models", running.url());
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(&url)
+            .bearer_auth(&client_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Switch the provider off, then remove it; removal asks first.
+    ui.press(KeyCode::Char('1'));
+    ui.press(KeyCode::Char(' '));
+    ui.until("the provider is off", |m| !m.providers[0].enabled)
+        .await;
+    ui.press(KeyCode::Char('d'));
+    ui.press(KeyCode::Enter);
+    assert!(ui.draw().contains("Remove the provider m?"));
+    ui.press(KeyCode::Char('y'));
+    ui.until("the provider is gone", |m| m.providers.len() == 1)
+        .await;
+    assert_eq!(ui.session.model.providers[0].name, "other");
+
+    // All of it is in the audit log.
+    ui.press(KeyCode::Char('5'));
+    ui.until("the audit log has caught up", |m| {
+        m.audit
+            .iter()
+            .any(|e| e.action.contains("remove") || e.action.contains("delete"))
+    })
+    .await;
+    let actions: Vec<&str> = ui
+        .session
+        .model
+        .audit
+        .iter()
+        .map(|e| e.action.as_str())
+        .collect();
+    assert!(actions.len() >= 6, "{actions:?}");
+    for action in [
+        "balance.refresh",
+        "balance.set_anchor",
+        "balance.clear_anchor",
+    ] {
+        assert!(actions.contains(&action), "{actions:?}");
+    }
+
+    // The provider's key was pasted, sealed and used, and never drawn.
+    assert!(ui.screens.len() > 60);
+    for screen in &ui.screens {
+        assert!(!screen.contains(UPSTREAM_KEY));
+        assert!(!screen.contains(&UPSTREAM_KEY[..12]));
+    }
+
+    ui.press(KeyCode::Char('q'));
+    assert!(ui.session.model.quit);
+}

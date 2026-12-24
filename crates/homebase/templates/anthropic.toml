@@ -1,0 +1,6 @@
+display_name = "Anthropic"
+needs_key = true
+notes = ["Use an API key from the Claude Console. Subscription logins are not API keys and must not be stored here."]
+
+[spec.anthropic]
+base_url = "https://api.anthropic.com"

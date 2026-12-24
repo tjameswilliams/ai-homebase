@@ -1,0 +1,15 @@
+[package]
+name = "homebase-app-state"
+version = "0.1.0"
+edition = "2024"
+description = "The interface-independent state of a homebase client: model, messages and update function"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+homebase-api = { path = "../api" }
+homebase-client = { path = "../client" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+http = "1"
+
+[dev-dependencies]
+serde_json = "1"

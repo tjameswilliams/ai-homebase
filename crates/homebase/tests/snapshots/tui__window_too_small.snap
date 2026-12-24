@@ -1,0 +1,14 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&model, 50, 10)"
+---
+"This window is 50 x 10. homebase needs at least 70"
+"x 16.                                             "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "
+"                                                  "

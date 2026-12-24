@@ -1,0 +1,10 @@
+display_name = "OpenAI"
+docs_url = "https://developers.openai.com/api/docs"
+needs_key = true
+notes = [
+    "Serves Chat Completions and Responses, including the Responses WebSocket mode.",
+    "Has no Anthropic-compatible endpoint, so Claude Code cannot use it through a passthrough gateway.",
+]
+
+[spec.openai]
+base_url = "https://api.openai.com/v1"

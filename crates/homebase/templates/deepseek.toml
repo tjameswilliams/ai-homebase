@@ -1,0 +1,15 @@
+display_name = "DeepSeek"
+docs_url = "https://api-docs.deepseek.com"
+needs_key = true
+notes = ["The Responses format is stateless here: previous_response_id is always null."]
+
+[spec.openai]
+base_url = "https://api.deepseek.com"
+
+[spec.anthropic]
+base_url = "https://api.deepseek.com/anthropic"
+auth = "both"
+
+[spec.balance]
+kind = "deepseek"
+url = "https://api.deepseek.com/user/balance"

@@ -1,0 +1,490 @@
+# homebase
+
+[![CI](https://github.com/tjameswilliams/ai-homebase/actions/workflows/ci.yml/badge.svg)](https://github.com/tjameswilliams/ai-homebase/actions/workflows/ci.yml)
+
+One gateway for all your inference providers. Register each provider once on
+a machine you own, point every agent harness and app at the gateway, and keep
+the real API keys in one place.
+
+homebase is a self-hosted passthrough proxy written in Rust, built to sit on
+a private network such as a [Tailscale](https://tailscale.com) tailnet. It
+does not translate between API formats: a request is forwarded to the
+provider as the client sent it, and the answer comes back as the provider
+sent it, streaming included. That keeps it out of the way of anything a
+provider or a harness adds later, and makes it work for speech, images and
+other inference as well as chat.
+
+```
+  Claude Code ──┐                       ┌── OpenAI
+  Codex ────────┤                       ├── Anthropic
+  opencode ─────┼────►  homebase  ─────►├── DeepSeek, Moonshot, Z.ai, OpenRouter
+  your scripts ─┘                       └── any OpenAI-compatible or custom server,
+                                            hosted or on your own hardware
+     callers hold a gateway key      only homebase holds the provider keys
+```
+
+## Why
+
+- **Set each provider up once.** Harnesses get a gateway address and a
+  gateway key. Adding, replacing or rotating a provider key happens in one
+  place and no harness has to be touched.
+- **Provider keys stay on one machine.** They are stored encrypted, are never
+  shown again after they are entered, and are only ever sent to the addresses
+  they were entered for.
+- **See what you have left.** Prepaid balance and token usage for every
+  provider, in one table.
+- **Nothing in the way.** Streams are not buffered, requests to a provider's
+  own address are not parsed, and a client that disconnects cancels the
+  request at the provider.
+
+## Status
+
+Version 0.1. It runs on Linux and macOS.
+
+| Works and is tested | Planned |
+|---|---|
+| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Approval of sensitive changes with a passkey |
+| Provider registry, encrypted key store, client keys with roles | MCP server, so agents can list providers and read balances |
+| Usage metering, request log, prepaid balances | Desktop app |
+| Command line, full-screen terminal interface, admin API | Status web page |
+| Service installation (systemd, launchd), Tailscale Serve setup | |
+
+Until passkey approval exists, the command line and the terminal interface
+apply every change directly under admin access.
+
+Besides the mock provider the tests use, it has been run against hosted
+providers with real keys, in both the OpenAI and the Anthropic format.
+Balance reading has been checked against the live DeepSeek and Moonshot
+services; OpenRouter and the generic JSON reader are tested only against
+answers in the documented shape. The command line and the admin API may
+still change between versions.
+
+## What it does
+
+- Routes `/<provider>/...` to a registered provider by path prefix.
+- Swaps the caller's gateway key for the provider's key. Provider keys never
+  reach clients, and the client key never reaches a provider.
+- Forwards request and response bodies as untouched byte streams: SSE, chunked
+  audio, large uploads and WebSockets pass through without buffering,
+  re-encoding or compression.
+- Cancels the upstream request when the client disconnects.
+- Forwards only the paths that belong to each API surface, so a provider's own
+  management endpoints are not exposed.
+- Passes provider errors, status codes and headers through unmodified. Errors
+  the gateway itself produces carry an `x-homebase-error` header.
+- Adds, changes, disables and removes providers while running. Streams in
+  flight are not interrupted.
+- Stores provider keys encrypted. A key can be set and replaced, never read
+  back: the API shows its last four characters and a fingerprint.
+- Lists each provider's models, tests that a provider answers, and prints
+  ready-to-paste settings for Claude Code, Codex and OpenAI-compatible clients.
+- Counts the tokens each request used, from a copy of the answer, and keeps a
+  log of requests (never of prompts or answers) to report usage from.
+- Shows each provider's prepaid balance, and always says whether the figure
+  came from the provider or is the gateway's own estimate.
+
+## Install
+
+You need Rust 1.90 or later and a C compiler.
+
+```bash
+git clone https://github.com/tjameswilliams/ai-homebase
+cd ai-homebase
+cargo install --locked --path crates/homebase   # installs the `homebase` command
+```
+
+There are no prebuilt binaries yet.
+
+## Quick start
+
+```bash
+homebase serve
+```
+
+With no config file the gateway listens on `127.0.0.1:8787` and keeps its
+registry under the per-user state directory. In a second terminal:
+
+```bash
+homebase templates                                  # built-in provider descriptions:
+                                                    # anthropic, deepseek, moonshot, openai, openrouter, zai
+homebase provider add deepseek --template deepseek
+homebase provider set-key deepseek                  # prompts; the key is not echoed
+homebase provider test deepseek
+homebase provider models deepseek
+homebase client add laptop                          # prints a gateway key once
+homebase connect deepseek --harness claude-code     # settings to paste
+```
+
+Any OpenAI-compatible server is a provider too, hosted or local:
+
+```bash
+homebase provider add local --openai-url http://127.0.0.1:8100/v1 --first-byte-timeout 1200
+```
+
+`homebase --help` lists every command; all of them accept `--json`.
+
+To keep it running, see [Running as a service](#running-as-a-service); to
+use it from your other machines, see
+[Reaching it from your tailnet](#reaching-it-from-your-tailnet).
+
+## Pointing clients at it
+
+A provider has one or more *surfaces*. The gateway picks the surface from the
+request path, so one provider name serves every format it supports.
+
+| Client format | Base URL to configure | Example request path |
+|---|---|---|
+| OpenAI Chat Completions | `http://127.0.0.1:8787/<provider>/v1` | `/<provider>/v1/chat/completions` |
+| OpenAI Responses (Codex) | `http://127.0.0.1:8787/<provider>/v1` | `/<provider>/v1/responses` |
+| Anthropic Messages (Claude Code) | `http://127.0.0.1:8787/<provider>` | `/<provider>/v1/messages` |
+| Model listing | either of the above | `/<provider>/v1/models` |
+| Anything else (a `raw` surface) | `http://127.0.0.1:8787/<provider>` | every path under the base URL |
+
+Use a gateway client key wherever the client asks for an API key.
+`homebase connect <provider>` prints these settings filled in.
+
+### One address for every provider
+
+A client that discovers models by itself (opencode, for one) can be given a
+single base URL, `http://127.0.0.1:8787/v1`, instead of one per provider.
+
+- `GET /v1/models` lists the models of every enabled provider, each named
+  `<provider>/<model>`. A provider registered later is in the next answer; a
+  provider that cannot be reached is left out and named in the
+  `x-homebase-skipped` response header. Each provider's list is remembered
+  for five minutes.
+- A request to `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or any
+  other JSON endpoint goes to the provider its `model` names, exactly as if
+  it had been sent to `/<provider>/v1/...`. The gateway shortens the `model`
+  value to the provider's own name for it and changes nothing else in the
+  body.
+
+To find the model the gateway reads the request body before forwarding it
+(up to 64 MiB), so this address is for JSON requests. Responses stream as
+they do everywhere else. Send file uploads and WebSocket connections to the
+provider's own prefix.
+
+## Usage and balances
+
+```bash
+homebase usage                         # the last 24 hours, by provider and model
+homebase usage --since 7d --by provider,day
+homebase usage --requests              # the most recent requests, one per line
+homebase balance                       # every provider's balance and its source
+```
+
+### What is counted
+
+Every request is logged when its answer ends: time, provider, client key
+name, method, path, status, size, duration and, when the answer says so, the
+model and token counts. Prompts, answers and keys are never logged. The log
+is kept for 90 days (`request_log_days` in the config file; 0 keeps it for
+ever).
+
+Token counts come from the provider's own usage figures in the answer, for
+the OpenAI formats (Chat Completions and Responses) and the Anthropic format,
+streamed or not, compressed or not. They are read from a copy: the bytes the
+client receives are exactly the provider's, and a reader that cannot keep up
+is dropped rather than slowing the stream (that request is then logged without
+usage). Four counts are kept and never overlap: input, input read from a
+cache, input written to a cache, and output.
+
+Some answers carry no usage, and `homebase usage` says how many:
+
+- A streamed Chat Completions answer only reports usage when the client asks
+  for it (`stream_options: {"include_usage": true}`). Most harnesses do. The
+  gateway does not add the option, because that would change the request.
+- Answers on a `raw` surface, audio, images and WebSocket sessions are logged
+  as requests but not metered.
+
+### What it cost
+
+Cost is an estimate worked out from token counts and prices you set, per
+million tokens, by the provider's own model names:
+
+```bash
+homebase provider price deepseek deepseek-flash --input 0.28 --output 1.10 --cache-read 0.03
+homebase provider price deepseek '*' --input 1 --output 2   # every other model
+homebase provider price deepseek                             # show them
+```
+
+The figures above are placeholders: there is no built-in price list, so copy
+each provider's current one. Prices are stored as exact decimals. Requests
+whose model has no price are counted and reported as missing from the cost,
+not guessed. Where a provider reports the cost of a request itself (OpenRouter
+does), that figure is used instead, in the provider's price currency (USD
+unless you set another). Changing a price re-prices the whole log.
+
+### Balances
+
+Each balance carries its source, and an estimate is never shown as if it
+were the provider's figure:
+
+| Source | Meaning | Shown as |
+|---|---|---|
+| from provider | read from the provider's balance endpoint with its own key | `12.34 USD`, with when it was read; `(old)` once it is over 45 minutes old or the last read failed |
+| estimate | a balance you entered, less the metered cost since then | `~41.20 USD est.`, with what was entered, what was subtracted and how many requests could not be costed |
+| no balance | declared as having nothing to run out of (`--balance none`) | `none` |
+| not known | the provider reports none here and none was entered | `?` |
+
+The DeepSeek, Moonshot and OpenRouter templates say where the balance is
+read. Any other provider that answers with JSON can be described by pointer:
+
+```bash
+homebase provider update acme --balance json --balance-url https://api.acme.example/v1/credit \
+  --balance-amount /data/remaining --balance-currency USD
+```
+
+The balance address must be one the provider's key is already sent to; the
+gateway refuses to send a key anywhere else. Balances are read when a key is
+entered, every 15 minutes, and within a minute of traffic; `homebase balance
+refresh [name]` reads now.
+
+For a provider that reports no balance with an ordinary API key (OpenAI,
+Anthropic and Z.ai among them), enter what its website shows:
+
+```bash
+homebase balance set zai 25.00 USD     # as of now; --at 2026-12-01 or --at 2h for earlier
+homebase balance clear zai
+```
+
+The estimate is that figure less the metered cost since, so it is only as
+good as the prices you set, and it knows nothing of spending that did not go
+through the gateway. Enter the balance again after a top-up.
+
+After upgrading from a version without balances, providers that were added
+from the DeepSeek or Moonshot template start reading their balance by
+themselves; the audit log records this with the actor `upgrade`. The upgrade
+adds tables to the registry database, which an older homebase then refuses
+to open, so a copy of the database as it was is left beside it as
+`homebase.db.before-v2`.
+
+## Terminal interface
+
+```bash
+homebase tui
+```
+
+A full-screen interface for everything the CLI does, meant for the machine
+the gateway runs on, including over SSH. It takes the same `--socket` and
+`--url` flags as every other command; with a system service it needs the
+same access to the admin socket (`sudo homebase tui`, or membership of the
+`homebase` group). From another machine on the tailnet, give it the
+gateway's address and a client key with the role `read` (to look) or `admin`
+(to change things): `HOMEBASE_TOKEN=<key> homebase --url https://<gateway> tui`.
+
+| View | Shows | Keys |
+|---|---|---|
+| 1 Providers | each provider, its key state, balance, last check and request count; details, usage and models of the selected one | `a` add, `e` edit, `s` set key, `x` delete key, `space` on/off, `t` test, `T` test all, `m` models, `b` read the balance now, `B` enter a starting balance, `c` client settings, `d` remove |
+| 2 Usage | requests, tokens and estimated cost by provider and model | `p` today, 24 hours, 7 days or 30 days |
+| 3 Client keys | names, roles and the first characters of each key | `a` create (the key is shown once), `d` remove |
+| 4 Activity | requests as they finish (with token counts in a wide window), and changes, since the interface was opened | |
+| 5 Audit log | who changed what, with the selected entry in full | |
+| 6 Status | version, uptime, addresses, open access, key storage | |
+
+In the Providers list an estimated balance is marked `~`, an old reading
+`old`, and the detail pane spells out where the figure comes from.
+
+`tab` or `1`-`6` switches view, `?` lists every key, `q` quits. Changes made
+elsewhere (the CLI, another terminal, the API) appear by themselves, because
+the interface follows the gateway's event feed.
+
+A provider key typed or pasted into the key dialog is never drawn: the
+dialog shows only how many characters it holds. Removing a provider, a
+client key or a stored key asks first, and only `y` confirms. Enter keys in
+a terminal you opened yourself, not in one an agent is driving.
+
+The interface needs a window of at least 70 x 16.
+
+## Who may call it
+
+| Caller | Inference | Admin API |
+|---|---|---|
+| Loopback, while no client key exists | allowed without a key | refused |
+| Any address, with a client key | allowed | by the key's role |
+| Non-loopback listener, while no client key exists | refused | refused |
+| The admin socket (local file, mode 0660) | not served there | full access |
+
+Client keys have a role: `inference` (proxy only), `read` (also view the
+registry), `operate` (also test, enable and disable providers) or `admin`
+(everything). Creating the first client key ends keyless access.
+
+The admin socket is how the CLI reaches a gateway on the same machine.
+Whoever can open that file is an administrator, so never forward it to a
+network.
+
+## Where keys live
+
+Provider keys are sealed with AES-256-GCM under a master key and stored in the
+registry database. The master key comes from, in order:
+
+1. a systemd credential (`homebase service install` sets this up, encrypted
+   with the TPM or the host key where systemd 250 or later is present);
+2. the file named by `HOMEBASE_MASTER_KEY_FILE`;
+3. `master.key` in the state directory, created on first start with mode 0600.
+
+The third option keeps the master key beside the database it protects. That
+stops a key from being read through the API or out of a database copy alone,
+but not from a backup that holds both files.
+
+A stored key is bound to the addresses it was entered for. If a provider's
+base URL is later changed to a different host, port or scheme, the gateway
+refuses to send the key there until the key is entered again. Changing where a
+provider points therefore cannot be used to capture its key.
+
+Client keys are stored as SHA-256 hashes and shown once, when created.
+
+## Running as a service
+
+```bash
+homebase service install --dry-run     # show every step, change nothing
+sudo homebase service install          # Linux: systemd unit, starts at boot
+homebase service install               # macOS: LaunchAgent, starts at login
+sudo homebase service install --system # macOS: LaunchDaemon, starts at boot
+homebase doctor                        # check the installation
+```
+
+On Linux this copies the binary to `/usr/local/bin`, creates a `homebase`
+system user, generates the master key and installs a sandboxed unit
+([`packaging/systemd/homebase.service`](packaging/systemd/homebase.service)).
+The master key is printed once so it can be written down: without it the
+stored provider keys cannot be recovered on another machine. To let your own
+account use the CLI without `sudo`, add it to the `homebase` group.
+
+`homebase service uninstall` removes the service and leaves the registry and
+keys in place.
+
+Checked in an Ubuntu 24.04 virtual machine (systemd 255, arm64): the service
+starts on its own after a reboot with its providers and keys intact, a frozen
+process is killed and restarted by the watchdog after 30 seconds, and
+`systemd-analyze security homebase.service` reports an exposure level of
+**1.3 (OK)**. That machine had no TPM, so the master key was sealed with the
+host key only.
+
+On macOS the login service (LaunchAgent) has been installed on one Mac:
+upgrading in place restarts it onto the new binary, and a killed process is
+restarted by launchd within a few seconds. A start at login after a real
+reboot, and the boot-time `--system` variant, have not been exercised.
+
+## Reaching it from your tailnet
+
+The gateway listens on loopback. To use it from other machines on a
+[Tailscale](https://tailscale.com) network, let Tailscale Serve terminate
+HTTPS on the machine's tailnet name and forward to it:
+
+```bash
+homebase client add laptop        # a key for the machine that will call in
+sudo homebase tailnet setup       # add --dry-run to see the one command it runs
+homebase tailnet status
+```
+
+`setup` runs `tailscale serve --bg --https=<port> http://127.0.0.1:<port>`
+(the gateway's own port unless `--https-port` says otherwise), records the
+resulting `https://<machine>.<tailnet>.ts.net:<port>` address so that
+`homebase connect` prints it, and checks that it answers. `homebase tailnet
+remove` undoes it. It refuses to proceed when:
+
+- no client key exists, because Serve delivers tailnet requests to the
+  gateway from loopback;
+- Tailscale is older than 1.104.4, which fixed several Serve security bugs;
+- the port already serves something else, or is published with Funnel;
+- the tailnet has no HTTPS certificates, or the gateway is not on loopback.
+
+Independently of that, the gateway never applies its keyless loopback
+allowance to a request that carries reverse-proxy headers (`X-Forwarded-*`,
+`Forwarded`, `Tailscale-*`), refuses Funnel traffic outright, and removes
+those headers, including your Tailscale login, before forwarding to a provider.
+
+## Configuration file
+
+Optional. See [`homebase.example.toml`](homebase.example.toml). It holds the
+gateway's own settings and, if you prefer files to commands, providers and
+client keys. Entries declared there are read-only through the API and never
+contain a key: each secret is named by an environment variable or a file path.
+
+## Admin API
+
+`/api/v1` on the admin socket, and on the TCP listener for callers with a
+client key of the right role. Types are in the `homebase-api` crate and a
+typed client in `homebase-client`.
+
+| Method and path | Role | Purpose |
+|---|---|---|
+| `GET /status` | read | version, listener, counts |
+| `GET /templates` | read | built-in provider descriptions |
+| `GET /providers`, `GET /providers/{name}` | read | the registry, without keys |
+| `POST /providers` | admin | register a provider |
+| `PATCH /providers/{name}` | operate to enable or disable, admin to change URLs | |
+| `DELETE /providers/{name}` | admin | remove a provider and its key |
+| `PUT`, `DELETE /providers/{name}/key` | admin | set or clear the key |
+| `GET /providers/{name}/models` | read | model list, cached five minutes |
+| `POST /providers/{name}/test` | operate | check that the provider answers |
+| `GET /providers/{name}/client-config` | read | harness settings |
+| `GET /balances`, `GET /providers/{name}/balance` | read | balances with their source |
+| `POST /providers/{name}/balance/refresh` | operate | read the balance from the provider now |
+| `PUT`, `DELETE /providers/{name}/balance/anchor` | admin | enter or remove a starting balance |
+| `GET /usage?since=&until=&provider=&by=` | read | totals; `by` is any of `provider,model,client,day` |
+| `GET /requests?limit=&provider=` | read | the request log, newest first |
+| `GET`, `POST /clients`, `DELETE /clients/{name}` | admin | client keys |
+| `GET`, `PUT /settings` | read, admin | the address clients are told to use |
+| `GET /audit` | read | who changed what |
+| `GET /events` | read | server-sent events; resumes with `Last-Event-ID` |
+
+## Tests
+
+```bash
+cargo test --workspace                                 # under ten seconds
+cargo test --test passthrough -- --ignored five_minute # the five-minute stream
+```
+
+The terminal interface is tested in three ways: its logic as a pure function
+(`crates/app-state/tests`), every view and dialog against a stored snapshot
+(`crates/homebase/tests/snapshots`), and a whole session driven through the
+real key bindings against a running gateway. After changing a screen on
+purpose, rewrite the snapshots and read the diff:
+
+```bash
+INSTA_UPDATE=always cargo test -p homebase --test tui
+```
+
+The end-to-end tests run a real HTTP client, the gateway and a mock provider
+over loopback. They check that events are not delayed, a client disconnect
+cancels the upstream within a second, a 200 MiB upload does not grow memory,
+keys never appear in API responses, logs or state files in plain text, roles
+are enforced, and a restarted gateway comes back with its providers and keys.
+For metering they check that every kind of answer reaches the client byte
+for byte while its usage is read, that costs are exact, that a provider's
+key is never sent to a balance address it was not entered for, and that the
+request log is written out when the gateway stops.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/homebase` | the gateway and the `homebase` binary |
+| `crates/api` | request, response and event types of the admin API |
+| `crates/client` | typed admin client over the socket or HTTP |
+| `crates/app-state` | what an interface knows and does, with nothing about how it is drawn; shared by the terminal interface and the planned desktop app |
+| `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
+| `crates/homebase/templates` | provider descriptions, one TOML file each |
+| `packaging/` | the systemd unit, as generated by `service install` |
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending a change, run what CI
+runs:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Never put a real provider key in an issue, a test or a log excerpt.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option. Unless you state
+otherwise, any contribution you submit for inclusion in this project is
+licensed the same way, without additional terms.

@@ -1,0 +1,1531 @@
+//! The registry service. Every interface (the admin API today; the MCP server
+//! and the web pages later) changes the gateway through this one type, and the
+//! proxy reads the snapshot it publishes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use arc_swap::ArcSwap;
+use axum::body::Body;
+use homebase_api::{
+    AuditEntry, Change, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
+    EventKind, KeyView, ModelsView, ProviderSpec, ProviderView, Role, Settings, Source, Status,
+    TemplateView, TestResult, UpdateProvider,
+};
+use http::{HeaderMap, Request, StatusCode};
+use http_body_util::{BodyExt, Limited};
+use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+
+use crate::clientcfg;
+use crate::config::{
+    BaseUrl, Config, Provider, check_secret, resolve_provider, validate_name,
+    validate_provider_name,
+};
+use crate::crypto::{self, Sealer};
+use crate::events::EventBus;
+use crate::ledger::Ledger;
+use crate::proxy;
+use crate::route;
+use crate::secret::Secret;
+use crate::store::{Audit, ClientRow, KeyRow, ProviderRow, Store, now};
+use crate::templates;
+use crate::upstream::{ClientPair, Upstreams};
+
+/// How long a provider's model list is reused before asking again.
+/// The `meta` key of the stored public URL.
+const PUBLIC_URL: &str = "public_url";
+const MODELS_TTL: Duration = Duration::from_secs(300);
+/// Budget for a model listing or a provider test.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// The API version named in the gateway's own requests to an Anthropic-format
+/// surface, which refuses a request without one. This is the version that
+/// Anthropic-compatible providers also accept; a model listing is the same
+/// in every version.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Anthropic's model listing comes in pages of 20 unless more are asked for;
+/// this is the most one page may hold.
+const ANTHROPIC_MODELS_PAGE: &str = "limit=1000";
+
+/// Where the registry lives.
+pub enum StateLocation {
+    /// A directory holding the database and, by default, the master key file.
+    Dir(PathBuf),
+    /// Nothing is written to disk and everything is lost on exit.
+    Memory,
+}
+
+/// Why an operation was refused. The message is safe to show to the caller.
+#[derive(Debug, thiserror::Error)]
+pub enum OpError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Upstream(String),
+    #[error("internal error; see the gateway log")]
+    Internal(#[from] anyhow::Error),
+}
+
+type Op<T> = Result<T, OpError>;
+
+// ---------------------------------------------------------------------------
+// The snapshot the proxy runs on
+// ---------------------------------------------------------------------------
+
+pub struct Snapshot {
+    pub providers: BTreeMap<String, Arc<ProviderEntry>>,
+    pub clients: Vec<ClientCred>,
+    /// Inference needs no client key: the listener is loopback-only and no
+    /// client key exists. The admin API is never open.
+    pub open_access: bool,
+}
+
+pub struct ProviderEntry {
+    pub provider: Provider,
+    pub enabled: bool,
+    /// The origins the stored key may be sent to. `None` for providers from
+    /// the config file, whose key and URLs are declared side by side.
+    pub key_origins: Option<BTreeSet<String>>,
+    pub clients: ClientPair,
+}
+
+pub struct ClientCred {
+    pub name: String,
+    pub hash: [u8; 32],
+    pub role: Role,
+}
+
+impl Snapshot {
+    /// The client whose key the request presents, if any.
+    pub fn find_client(&self, headers: &HeaderMap) -> Option<&ClientCred> {
+        let presented = crypto::hash_client_key(proxy::presented_key(headers)?);
+        // Compare against every key so timing does not reveal which matched.
+        let mut found = None;
+        for client in &self.clients {
+            if bool::from(client.hash.ct_eq(&presented)) {
+                found = Some(client);
+            }
+        }
+        found
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The gateway
+// ---------------------------------------------------------------------------
+
+pub struct Gateway {
+    pub(crate) config: Config,
+    pub(crate) store: Store,
+    pub(crate) ledger: Ledger,
+    sealer: Sealer,
+    key_source: String,
+    persistent: bool,
+    templates: Vec<TemplateView>,
+    upstreams: Upstreams,
+    snapshot: ArcSwap<Snapshot>,
+    /// Serialises "write, then rebuild the snapshot".
+    reload_lock: Mutex<()>,
+    models: Mutex<HashMap<String, CachedModels>>,
+    pub events: EventBus,
+    closing: watch::Sender<bool>,
+    started: Instant,
+}
+
+#[derive(Clone)]
+struct CachedModels {
+    at: Instant,
+    fetched_at: i64,
+    models: Vec<String>,
+}
+
+impl Gateway {
+    pub fn open(config: Config, state: StateLocation) -> Result<Arc<Self>> {
+        let (store, key_provider, persistent) = match state {
+            StateLocation::Memory => (
+                Store::in_memory()?,
+                Box::new(crypto::Ephemeral) as Box<dyn crypto::MasterKeyProvider>,
+                false,
+            ),
+            StateLocation::Dir(dir) => {
+                create_private_dir(&dir)
+                    .with_context(|| format!("creating the state directory {}", dir.display()))?;
+                let store = Store::open(&dir.join("homebase.db"))?;
+                let provider = crypto::default_provider(&dir, &|name| std::env::var(name).ok());
+                (store, provider, true)
+            }
+        };
+        let key_source = key_provider.describe();
+        let master = key_provider
+            .load()
+            .with_context(|| format!("loading the master key ({key_source})"))?;
+        let sealer = Sealer::new(&master)?;
+        drop(master);
+
+        // Refuse to run with a master key that cannot open this database,
+        // before anything is overwritten.
+        match store.meta("master_key_check")? {
+            None => store.set_meta("master_key_check", &sealer.check_value())?,
+            Some(check) if check == sealer.check_value() => {}
+            Some(_) => bail!(
+                "the master key ({key_source}) is not the one this database was created with; \
+                 restore the original key, or move the database aside to start empty"
+            ),
+        }
+
+        let gateway = Self {
+            templates: templates::built_in()?,
+            upstreams: Upstreams::new()?,
+            snapshot: ArcSwap::from_pointee(Snapshot {
+                providers: BTreeMap::new(),
+                clients: Vec::new(),
+                open_access: false,
+            }),
+            reload_lock: Mutex::new(()),
+            models: Mutex::new(HashMap::new()),
+            events: EventBus::new(),
+            closing: watch::channel(false).0,
+            started: Instant::now(),
+            ledger: Ledger::default(),
+            config,
+            store,
+            sealer,
+            key_source,
+            persistent,
+        };
+        gateway.adopt_template_balances()?;
+        gateway.reload()?;
+        gateway.load_readings()?;
+
+        let snapshot = gateway.snapshot();
+        if snapshot.clients.is_empty() && !gateway.config.listen.ip().is_loopback() {
+            tracing::warn!(
+                listen = %gateway.config.listen,
+                "no client key exists, so every inference request will be refused; create one with: homebase client add <name>"
+            );
+        }
+        Ok(Arc::new(gateway))
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot.load_full()
+    }
+
+    pub fn listen(&self) -> SocketAddr {
+        self.config.listen
+    }
+
+    /// Resolves once the daemon starts shutting down, so long-lived admin
+    /// streams can end and let it exit.
+    pub fn closing(&self) -> watch::Receiver<bool> {
+        self.closing.subscribe()
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// A database from before balances existed holds providers whose
+    /// description was copied from a template that has since gained a
+    /// balance address. Give them that address, once, when it is at an
+    /// address the provider already uses.
+    fn adopt_template_balances(&self) -> Result<()> {
+        if self.store.upgraded_from() != Some(1) {
+            return Ok(());
+        }
+        for row in self.store.providers()? {
+            let Some(template) = row
+                .template
+                .as_ref()
+                .and_then(|id| self.templates.iter().find(|t| &t.id == id))
+            else {
+                continue;
+            };
+            let (None, Some(balance)) = (&row.spec.balance, &template.spec.balance) else {
+                continue;
+            };
+            let before = unique(&spec_origins(&row.spec)?);
+            let mut spec = row.spec.clone();
+            spec.balance = Some(balance.clone());
+            if unique(&spec_origins(&spec)?) != before || resolve_provider(&spec, None).is_err() {
+                continue;
+            }
+            self.store.update_provider(
+                Audit {
+                    actor: "upgrade",
+                    action: "provider.update",
+                    target: &row.name,
+                    detail: serde_json::json!({
+                        "balance": balance.kind.as_str(),
+                        "reason": format!("the {} template now says where the balance is read", template.id),
+                    }),
+                },
+                &row.name,
+                Some(&spec),
+                None,
+            )?;
+            tracing::info!(provider = %row.name, "this provider's balance will now be read from the provider");
+        }
+        Ok(())
+    }
+
+    // -- snapshot -----------------------------------------------------------
+
+    fn reload(&self) -> Result<()> {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut providers = BTreeMap::new();
+
+        for row in self.store.providers()? {
+            if self.config.providers.contains_key(&row.name) {
+                tracing::warn!(provider = %row.name, "a stored provider is hidden by one of the same name in the config file");
+                continue;
+            }
+            match self.entry_for_row(&row) {
+                Ok(entry) => {
+                    providers.insert(row.name, Arc::new(entry));
+                }
+                Err(e) => {
+                    tracing::error!(provider = %row.name, error = format!("{e:#}"), "skipping a stored provider that cannot be loaded");
+                }
+            }
+        }
+        for (name, declared) in &self.config.providers {
+            let provider = declared
+                .resolve()
+                .with_context(|| format!("provider {name:?} in the config file"))?;
+            let clients = self.upstreams.clients(provider.timeouts.connect);
+            providers.insert(
+                name.clone(),
+                Arc::new(ProviderEntry {
+                    provider,
+                    enabled: true,
+                    key_origins: None,
+                    clients,
+                }),
+            );
+        }
+
+        let mut clients: Vec<ClientCred> = self
+            .config
+            .clients
+            .iter()
+            .map(|c| ClientCred {
+                name: c.name.clone(),
+                hash: crypto::hash_client_key(c.key.expose()),
+                role: c.role,
+            })
+            .collect();
+        for row in self.store.clients()? {
+            if clients.iter().any(|c| c.name == row.name) {
+                tracing::warn!(client = %row.name, "a stored client key is hidden by one of the same name in the config file");
+                continue;
+            }
+            clients.push(ClientCred {
+                name: row.name,
+                hash: row.hash,
+                role: row.role,
+            });
+        }
+
+        let open_access = clients.is_empty() && self.config.listen.ip().is_loopback();
+        self.snapshot.store(Arc::new(Snapshot {
+            providers,
+            clients,
+            open_access,
+        }));
+        Ok(())
+    }
+
+    fn entry_for_row(&self, row: &ProviderRow) -> Result<ProviderEntry> {
+        let (api_key, key_origins) = match &row.key {
+            None => (None, Some(BTreeSet::new())),
+            Some(key) => {
+                let plain = self
+                    .sealer
+                    .open(
+                        &key_context(&row.name, &key.origins),
+                        &key.nonce,
+                        &key.ciphertext,
+                    )
+                    .context("opening the stored provider key")?;
+                let text = String::from_utf8(plain)
+                    .map_err(|_| anyhow!("the stored provider key is not text"))?;
+                (
+                    Some(Secret::new(text)),
+                    Some(key.origins.iter().cloned().collect()),
+                )
+            }
+        };
+        let provider = resolve_provider(&row.spec, api_key)?;
+        let clients = self.upstreams.clients(provider.timeouts.connect);
+        Ok(ProviderEntry {
+            provider,
+            enabled: row.enabled,
+            key_origins,
+            clients,
+        })
+    }
+
+    /// Rebuild the snapshot after a successful write and announce the change.
+    fn changed(&self, event: EventKind) -> Op<()> {
+        self.reload()?;
+        self.poll_soon();
+        self.events.emit(event);
+        Ok(())
+    }
+
+    // -- status and templates -----------------------------------------------
+
+    pub fn status(&self) -> Status {
+        let snapshot = self.snapshot();
+        Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            api_version: homebase_api::API_VERSION,
+            uptime_secs: self.started.elapsed().as_secs(),
+            listen: self.config.listen.to_string(),
+            open_access: snapshot.open_access,
+            providers: snapshot.providers.len(),
+            providers_enabled: snapshot.providers.values().filter(|p| p.enabled).count(),
+            clients: snapshot.clients.len(),
+            master_key_source: self.key_source.clone(),
+            persistent: self.persistent,
+            event_seq: self.events.last_seq(),
+        }
+    }
+
+    pub fn templates(&self) -> &[TemplateView] {
+        &self.templates
+    }
+
+    // -- providers ----------------------------------------------------------
+
+    pub fn providers(&self) -> Op<Vec<ProviderView>> {
+        let mut views: Vec<ProviderView> = self
+            .config
+            .providers
+            .iter()
+            .map(|(name, declared)| ProviderView {
+                name: name.clone(),
+                source: Source::Config,
+                template: None,
+                enabled: true,
+                spec: declared.spec.clone(),
+                has_key: declared.api_key.is_some(),
+                key: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect();
+        for row in self.store.providers()? {
+            if !self.config.providers.contains_key(&row.name) {
+                views.push(view_of(row));
+            }
+        }
+        views.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(views)
+    }
+
+    pub fn provider(&self, name: &str) -> Op<ProviderView> {
+        self.providers()?
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| no_provider(name))
+    }
+
+    /// A provider that can be changed: stored, not declared in the config file.
+    fn stored(&self, name: &str) -> Op<ProviderRow> {
+        if self.config.providers.contains_key(name) {
+            return Err(OpError::Conflict(format!(
+                "provider {name:?} is declared in the config file and can only be changed there"
+            )));
+        }
+        self.store.provider(name)?.ok_or_else(|| no_provider(name))
+    }
+
+    pub fn create_provider(&self, actor: &str, req: CreateProvider) -> Op<ProviderView> {
+        validate_provider_name(&req.name).map_err(invalid)?;
+        if self.config.providers.contains_key(&req.name)
+            || self.store.provider(&req.name)?.is_some()
+        {
+            return Err(OpError::Conflict(format!(
+                "a provider named {:?} already exists",
+                req.name
+            )));
+        }
+        let template = match &req.template {
+            None => None,
+            Some(id) => Some(
+                self.templates
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .ok_or_else(|| OpError::Invalid(format!("there is no template {id:?}")))?,
+            ),
+        };
+        let spec = match (req.spec, template) {
+            (Some(spec), _) => spec,
+            (None, Some(template)) => template.spec.clone(),
+            (None, None) => {
+                return Err(OpError::Invalid(
+                    "give a template, or a description with at least one surface".into(),
+                ));
+            }
+        };
+        resolve_provider(&spec, None).map_err(invalid)?;
+        let origins = spec_origins(&spec).map_err(invalid)?;
+
+        self.store.insert_provider(
+            Audit {
+                actor,
+                action: "provider.create",
+                target: &req.name,
+                detail: serde_json::json!({ "template": req.template, "origins": unique(&origins) }),
+            },
+            &req.name,
+            &spec,
+            req.template.as_deref(),
+            req.enabled.unwrap_or(true),
+        )?;
+        self.changed(EventKind::ProviderChanged {
+            name: req.name.clone(),
+            change: Change::Created,
+        })?;
+        self.provider(&req.name)
+    }
+
+    pub fn update_provider(
+        &self,
+        actor: &str,
+        name: &str,
+        req: UpdateProvider,
+    ) -> Op<ProviderView> {
+        let row = self.stored(name)?;
+        if req.spec.is_none() && req.enabled.is_none() {
+            return Err(OpError::Invalid("nothing to change".into()));
+        }
+        let mut detail = serde_json::Map::new();
+        if let Some(spec) = &req.spec {
+            resolve_provider(spec, None).map_err(invalid)?;
+            let origins = spec_origins(spec).map_err(invalid)?;
+            detail.insert("origins".into(), serde_json::json!(unique(&origins)));
+        }
+        if let Some(enabled) = req.enabled {
+            detail.insert("enabled".into(), enabled.into());
+        }
+        self.store.update_provider(
+            Audit {
+                actor,
+                action: "provider.update",
+                target: name,
+                detail: detail.into(),
+            },
+            name,
+            req.spec.as_ref(),
+            req.enabled,
+        )?;
+        self.forget_models(name);
+        if req
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.balance != row.spec.balance)
+        {
+            self.forget_reading(name, false);
+        }
+
+        let spec_changed = req.spec.as_ref().is_some_and(|spec| *spec != row.spec);
+        let change = match req.enabled {
+            Some(enabled) if enabled != row.enabled && !spec_changed => {
+                if enabled {
+                    Change::Enabled
+                } else {
+                    Change::Disabled
+                }
+            }
+            _ => Change::Updated,
+        };
+        self.changed(EventKind::ProviderChanged {
+            name: name.to_owned(),
+            change,
+        })?;
+        self.provider(name)
+    }
+
+    pub fn remove_provider(&self, actor: &str, name: &str) -> Op<()> {
+        self.stored(name)?;
+        self.store.delete_provider(
+            Audit {
+                actor,
+                action: "provider.remove",
+                target: name,
+                detail: serde_json::Value::Null,
+            },
+            name,
+        )?;
+        self.forget_models(name);
+        self.forget_reading(name, true);
+        self.changed(EventKind::ProviderChanged {
+            name: name.to_owned(),
+            change: Change::Removed,
+        })
+    }
+
+    /// Store a provider key. It is bound to the origins of the provider's
+    /// current base URLs: if a URL later moves to another origin, the gateway
+    /// will not send the key there until it is entered again.
+    pub fn set_key(&self, actor: &str, name: &str, key: &str) -> Op<ProviderView> {
+        let row = self.stored(name)?;
+        let key = check_secret(key).map_err(invalid)?;
+        let origins = unique(&spec_origins(&row.spec).map_err(invalid)?);
+        let secret = key.expose();
+        let sealed = self
+            .sealer
+            .seal(&key_context(name, &origins), secret.as_bytes())?;
+        let fingerprint = self.sealer.fingerprint(secret.as_bytes());
+        let hint = if secret.len() >= 16 {
+            secret[secret.len() - 4..].to_owned()
+        } else {
+            String::new()
+        };
+        self.store.set_key(
+            Audit {
+                actor,
+                action: "provider.set_key",
+                target: name,
+                detail: serde_json::json!({ "fingerprint": fingerprint, "origins": origins }),
+            },
+            name,
+            &KeyRow {
+                nonce: sealed.nonce.to_vec(),
+                ciphertext: sealed.ciphertext,
+                origins,
+                hint,
+                fingerprint,
+                set_at: now(),
+            },
+        )?;
+        self.forget_models(name);
+        self.forget_reading(name, false);
+        self.changed(EventKind::ProviderChanged {
+            name: name.to_owned(),
+            change: Change::KeySet,
+        })?;
+        self.provider(name)
+    }
+
+    pub fn clear_key(&self, actor: &str, name: &str) -> Op<ProviderView> {
+        self.stored(name)?;
+        self.store.clear_key(
+            Audit {
+                actor,
+                action: "provider.clear_key",
+                target: name,
+                detail: serde_json::Value::Null,
+            },
+            name,
+        )?;
+        self.forget_models(name);
+        self.forget_reading(name, false);
+        self.changed(EventKind::ProviderChanged {
+            name: name.to_owned(),
+            change: Change::KeyCleared,
+        })?;
+        self.provider(name)
+    }
+
+    // -- model discovery and health -----------------------------------------
+
+    fn forget_models(&self, name: &str) {
+        self.models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+    }
+
+    fn cached_models(&self, name: &str) -> Option<CachedModels> {
+        self.models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .filter(|c| c.at.elapsed() < MODELS_TTL)
+            .cloned()
+    }
+
+    /// The provider's own model list, asked for with the stored key and
+    /// remembered for a few minutes.
+    pub async fn models(&self, name: &str, refresh: bool) -> Op<ModelsView> {
+        let entry = self
+            .snapshot()
+            .providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| no_provider(name))?;
+        if !refresh && let Some(cached) = self.cached_models(name) {
+            return Ok(ModelsView {
+                provider: name.to_owned(),
+                models: cached.models,
+                fetched_at: cached.fetched_at,
+                cached: true,
+            });
+        }
+        let (status, body) = probe(&entry, "v1/models")
+            .await
+            .map_err(OpError::Upstream)?;
+        if !status.is_success() {
+            return Err(OpError::Upstream(format!(
+                "the provider answered its model listing with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let models = parse_models(&body).ok_or_else(|| {
+            OpError::Upstream("the provider's model listing was not in the expected format".into())
+        })?;
+        let fetched_at = now();
+        self.models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                name.to_owned(),
+                CachedModels {
+                    at: Instant::now(),
+                    fetched_at,
+                    models: models.clone(),
+                },
+            );
+        Ok(ModelsView {
+            provider: name.to_owned(),
+            models,
+            fetched_at,
+            cached: false,
+        })
+    }
+
+    /// Check that the provider answers. The request goes to the provider's
+    /// registered URL only, and the result never includes a response body.
+    pub async fn test(&self, actor: &str, name: &str) -> Op<TestResult> {
+        let entry = self
+            .snapshot()
+            .providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| no_provider(name))?;
+        let has_listing = entry.provider.openai.is_some() || entry.provider.anthropic.is_some();
+        let started = Instant::now();
+        let outcome = probe(&entry, if has_listing { "v1/models" } else { "" }).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        let mut result = TestResult {
+            provider: name.to_owned(),
+            ok: false,
+            status: None,
+            latency_ms,
+            models: None,
+            error: None,
+        };
+        match outcome {
+            Err(message) => result.error = Some(message),
+            Ok((status, body)) => {
+                result.status = Some(status.as_u16());
+                if !has_listing {
+                    // A service with its own API shape: any answer that is not
+                    // a server error shows it is reachable.
+                    result.ok = !status.is_server_error();
+                } else if !status.is_success() {
+                    result.error = Some(match status.as_u16() {
+                        401 | 403 => "the provider rejected the key".into(),
+                        code => format!("the provider answered HTTP {code}"),
+                    });
+                } else {
+                    match parse_models(&body) {
+                        Some(models) => {
+                            result.ok = true;
+                            result.models = Some(models.len());
+                        }
+                        None => {
+                            result.error =
+                                Some("the provider answered, but not with a model listing".into());
+                        }
+                    }
+                }
+            }
+        }
+        self.store.audit(Audit {
+            actor,
+            action: "provider.test",
+            target: name,
+            detail: serde_json::json!({ "ok": result.ok, "status": result.status }),
+        })?;
+        Ok(result)
+    }
+
+    // -- client keys --------------------------------------------------------
+
+    pub fn clients(&self) -> Op<Vec<ClientView>> {
+        let mut views: Vec<ClientView> = self
+            .config
+            .clients
+            .iter()
+            .map(|c| ClientView {
+                name: c.name.clone(),
+                role: c.role,
+                source: Source::Config,
+                prefix: String::new(),
+                created_at: 0,
+            })
+            .collect();
+        for row in self.store.clients()? {
+            if !views.iter().any(|v| v.name == row.name) {
+                views.push(client_view(&row));
+            }
+        }
+        views.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(views)
+    }
+
+    /// Create a client key. The key is returned here and never again.
+    pub fn create_client(&self, actor: &str, req: CreateClient) -> Op<CreatedClient> {
+        validate_name("client", &req.name).map_err(invalid)?;
+        if self.clients()?.iter().any(|c| c.name == req.name) {
+            return Err(OpError::Conflict(format!(
+                "a client key named {:?} already exists",
+                req.name
+            )));
+        }
+        let key = crypto::new_client_key()?;
+        let row = ClientRow {
+            name: req.name.clone(),
+            hash: crypto::hash_client_key(&key),
+            role: req.role,
+            prefix: key[..7].to_owned(),
+            created_at: now(),
+        };
+        self.store.insert_client(
+            Audit {
+                actor,
+                action: "client.create",
+                target: &req.name,
+                detail: serde_json::json!({ "role": req.role }),
+            },
+            &row,
+        )?;
+        self.changed(EventKind::ClientChanged {
+            name: req.name,
+            change: Change::Created,
+        })?;
+        Ok(CreatedClient {
+            client: client_view(&row),
+            key,
+        })
+    }
+
+    pub fn remove_client(&self, actor: &str, name: &str) -> Op<()> {
+        if self.config.clients.iter().any(|c| c.name == name) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} is declared in the config file and can only be removed there"
+            )));
+        }
+        let removed = self.store.delete_client(
+            Audit {
+                actor,
+                action: "client.remove",
+                target: name,
+                detail: serde_json::Value::Null,
+            },
+            name,
+        )?;
+        if !removed {
+            return Err(OpError::NotFound(format!(
+                "there is no client key {name:?}"
+            )));
+        }
+        self.changed(EventKind::ClientChanged {
+            name: name.to_owned(),
+            change: Change::Removed,
+        })
+    }
+
+    // -- audit and client configuration -------------------------------------
+
+    pub fn audit_log(&self, limit: u32) -> Op<Vec<AuditEntry>> {
+        Ok(self.store.audit_log(limit.clamp(1, 1000))?)
+    }
+
+    // -- settings -----------------------------------------------------------
+
+    pub fn settings(&self) -> Op<Settings> {
+        Ok(match &self.config.public_url {
+            Some(url) => Settings {
+                public_url: Some(url.clone()),
+                public_url_from_config: true,
+            },
+            None => Settings {
+                public_url: self.store.meta(PUBLIC_URL)?,
+                public_url_from_config: false,
+            },
+        })
+    }
+
+    /// Set or clear the address clients use to reach the gateway.
+    pub fn set_public_url(&self, actor: &str, url: Option<&str>) -> Op<Settings> {
+        if self.config.public_url.is_some() {
+            return Err(OpError::Conflict(
+                "public_url is set in the config file and can only be changed there".into(),
+            ));
+        }
+        let url = match url {
+            Some(url) => {
+                BaseUrl::parse(url).map_err(invalid)?;
+                Some(url.trim_end_matches('/').to_owned())
+            }
+            None => None,
+        };
+        self.store.set_setting(
+            Audit {
+                actor,
+                action: "settings.public_url",
+                target: "gateway",
+                detail: serde_json::json!({ "public_url": url }),
+            },
+            PUBLIC_URL,
+            url.as_deref(),
+        )?;
+        self.settings()
+    }
+
+    /// Settings that point a harness at `name` through this gateway.
+    pub fn client_config(&self, name: &str, gateway_url: Option<&str>) -> Op<ClientConfig> {
+        let provider = self.provider(name)?;
+        let gateway_url = match gateway_url {
+            Some(url) => {
+                BaseUrl::parse(url).map_err(invalid)?;
+                url.trim_end_matches('/').to_owned()
+            }
+            None => self
+                .settings()?
+                .public_url
+                .unwrap_or_else(|| format!("http://{}", self.config.listen)),
+        };
+        let model = self
+            .cached_models(name)
+            .and_then(|c| c.models.first().cloned());
+        Ok(clientcfg::build(
+            &provider,
+            &gateway_url,
+            model.as_deref(),
+            self.snapshot().open_access,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn no_provider(name: &str) -> OpError {
+    OpError::NotFound(format!("there is no provider {name:?}"))
+}
+
+fn invalid(e: anyhow::Error) -> OpError {
+    OpError::Invalid(format!("{e:#}"))
+}
+
+/// The origin of every base URL in a description, labelled by surface.
+fn spec_origins(spec: &ProviderSpec) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (kind, surface) in spec.surfaces() {
+        out.push((kind.to_owned(), BaseUrl::parse(&surface.base_url)?.origin()));
+        if let Some(url) = &surface.responses_base_url {
+            out.push((format!("{kind} (responses)"), BaseUrl::parse(url)?.origin()));
+        }
+    }
+    // The balance address is somewhere the key goes too.
+    if let Some(uri) = spec
+        .balance
+        .as_ref()
+        .map(crate::balance::resolve)
+        .transpose()?
+        .and_then(|probe| probe.uri)
+        && let Some(origin) = crate::config::uri_origin(&uri)
+    {
+        out.push(("balance".to_owned(), origin));
+    }
+    Ok(out)
+}
+
+fn unique(origins: &[(String, String)]) -> Vec<String> {
+    origins
+        .iter()
+        .map(|(_, origin)| origin.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The data a provider key's ciphertext is bound to. Changing the provider's
+/// name or the origin list in the database makes the key undecryptable.
+fn key_context(name: &str, origins: &[String]) -> Vec<u8> {
+    format!("provider-key\n{name}\n{}", origins.join("\n")).into_bytes()
+}
+
+fn view_of(row: ProviderRow) -> ProviderView {
+    let key = row.key.map(|key| {
+        let unbound_surfaces = spec_origins(&row.spec)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, origin)| !key.origins.contains(origin))
+            .map(|(surface, _)| surface)
+            .collect();
+        KeyView {
+            hint: key.hint,
+            fingerprint: key.fingerprint,
+            set_at: key.set_at,
+            origins: key.origins,
+            unbound_surfaces,
+        }
+    });
+    ProviderView {
+        name: row.name,
+        source: Source::Stored,
+        template: row.template,
+        enabled: row.enabled,
+        spec: row.spec,
+        has_key: key.is_some(),
+        key,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn client_view(row: &ClientRow) -> ClientView {
+    ClientView {
+        name: row.name.clone(),
+        role: row.role,
+        source: Source::Stored,
+        prefix: row.prefix.clone(),
+        created_at: row.created_at,
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// `GET <tail>` on the provider with its stored credential. Errors are short
+/// descriptions that are safe to show; the body is capped.
+async fn probe(entry: &ProviderEntry, tail: &str) -> Result<(StatusCode, bytes::Bytes), String> {
+    let mut route = route::resolve(&entry.provider, tail, None).map_err(|e| e.to_string())?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    // Only the gateway's own requests get these. A client's request is
+    // forwarded with exactly the headers and query the client sent.
+    if route.kind == route::SurfaceKind::Anthropic {
+        headers.insert(
+            "anthropic-version",
+            http::HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
+        if tail.ends_with("models") {
+            route = route::resolve(&entry.provider, tail, Some(ANTHROPIC_MODELS_PAGE))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    proxy::attach_credential(&mut headers, entry, &route).map_err(|e| e.to_string())?;
+
+    let mut request = Request::new(Body::empty());
+    *request.uri_mut() = route.uri;
+    *request.headers_mut() = headers;
+
+    let exchange = async {
+        let response = entry.clients.main.request(request).await.map_err(|e| {
+            if e.is_connect() {
+                "could not connect to the provider".to_owned()
+            } else {
+                "the connection to the provider failed".to_owned()
+            }
+        })?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), PROBE_BODY_LIMIT)
+            .collect()
+            .await
+            .map_err(|_| "the provider's answer was too large or was cut off".to_owned())?
+            .to_bytes();
+        Ok((status, body))
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| {
+            format!(
+                "the provider did not answer within {} s",
+                PROBE_TIMEOUT.as_secs()
+            )
+        })?
+}
+
+/// Model IDs from an OpenAI-style or Anthropic-style listing: `data[].id`.
+fn parse_models(body: &[u8]) -> Option<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let data = value.get("data")?.as_array()?;
+    let mut models: Vec<String> = data
+        .iter()
+        .filter_map(|m| m.get("id")?.as_str().map(str::to_owned))
+        .collect();
+    if models.is_empty() && !data.is_empty() {
+        return None;
+    }
+    models.sort();
+    models.dedup();
+    Some(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homebase_api::SurfaceSpec;
+
+    fn gateway() -> Arc<Gateway> {
+        Gateway::open(Config::default(), StateLocation::Memory).unwrap()
+    }
+
+    fn openai(url: &str) -> ProviderSpec {
+        ProviderSpec {
+            openai: Some(SurfaceSpec::new(url)),
+            ..ProviderSpec::default()
+        }
+    }
+
+    fn create(gw: &Gateway, name: &str, spec: ProviderSpec) -> Op<ProviderView> {
+        gw.create_provider(
+            "test",
+            CreateProvider {
+                name: name.into(),
+                spec: Some(spec),
+                ..CreateProvider::default()
+            },
+        )
+    }
+
+    #[test]
+    fn parses_model_listings() {
+        assert_eq!(
+            parse_models(br#"{"object":"list","data":[{"id":"b"},{"id":"a"},{"id":"a"}]}"#),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(parse_models(br#"{"data":[]}"#), Some(vec![]));
+        // Z.ai-style failure with HTTP 200.
+        assert_eq!(parse_models(br#"{"code":1001,"success":false}"#), None);
+        assert_eq!(parse_models(br#"{"data":[{"name":"x"}]}"#), None);
+        assert_eq!(parse_models(b"<html>"), None);
+    }
+
+    #[test]
+    fn registers_from_a_template_and_validates_input() {
+        let gw = gateway();
+        let view = gw
+            .create_provider(
+                "test",
+                CreateProvider {
+                    name: "ds".into(),
+                    template: Some("deepseek".into()),
+                    ..CreateProvider::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(view.template.as_deref(), Some("deepseek"));
+        assert!(view.enabled && !view.has_key);
+        assert_eq!(
+            view.spec.anthropic.unwrap().base_url,
+            "https://api.deepseek.com/anthropic"
+        );
+
+        let conflict = create(&gw, "ds", openai("https://x"));
+        assert!(matches!(conflict, Err(OpError::Conflict(_))));
+        for (name, spec) in [
+            ("api", openai("https://x")),
+            ("Bad Name", openai("https://x")),
+            ("ok", openai("ftp://x")),
+            ("ok", openai("https://user:pw@x")),
+            ("ok", ProviderSpec::default()),
+        ] {
+            assert!(
+                matches!(create(&gw, name, spec), Err(OpError::Invalid(_))),
+                "{name} should have been refused"
+            );
+        }
+        let unknown = gw.create_provider(
+            "test",
+            CreateProvider {
+                name: "x".into(),
+                template: Some("nope".into()),
+                ..CreateProvider::default()
+            },
+        );
+        assert!(matches!(unknown, Err(OpError::Invalid(_))));
+        assert_eq!(gw.providers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_key_is_never_returned_and_stays_bound_to_its_origin() {
+        let gw = gateway();
+        create(&gw, "p", openai("https://api.example.com/v1")).unwrap();
+        let secret = "sk-test-0123456789abcdefWXYZ";
+        let view = gw.set_key("test", "p", secret).unwrap();
+
+        let key = view.key.clone().unwrap();
+        assert_eq!(key.hint, "WXYZ");
+        assert_eq!(key.origins, ["https://api.example.com:443"]);
+        assert!(key.unbound_surfaces.is_empty());
+        // Nothing the API can return, and nothing in the audit log, holds it.
+        let everything = format!(
+            "{}{}",
+            serde_json::to_string(&gw.providers().unwrap()).unwrap(),
+            serde_json::to_string(&gw.audit_log(100).unwrap()).unwrap()
+        );
+        assert!(!everything.contains(secret) && !everything.contains("0123456789abcdef"));
+
+        // The proxy has the key, bound to the origin it was entered for.
+        let entry = gw.snapshot().providers["p"].clone();
+        assert_eq!(entry.provider.api_key.as_ref().unwrap().expose(), secret);
+        assert!(
+            entry
+                .key_origins
+                .as_ref()
+                .unwrap()
+                .contains("https://api.example.com:443")
+        );
+
+        // Same origin, different path: still bound.
+        let same = UpdateProvider {
+            spec: Some(openai("https://api.example.com/v2")),
+            enabled: None,
+        };
+        assert!(
+            gw.update_provider("test", "p", same)
+                .unwrap()
+                .key
+                .unwrap()
+                .unbound_surfaces
+                .is_empty()
+        );
+
+        // Pointing the provider somewhere else does not take the key along.
+        let moved = UpdateProvider {
+            spec: Some(openai("https://evil.example.net/v1")),
+            enabled: None,
+        };
+        let view = gw.update_provider("test", "p", moved).unwrap();
+        assert_eq!(view.key.unwrap().unbound_surfaces, ["openai"]);
+        let entry = gw.snapshot().providers["p"].clone();
+        let route = route::resolve(&entry.provider, "v1/models", None).unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(proxy::attach_credential(&mut headers, &entry, &route).is_err());
+        assert!(headers.is_empty());
+
+        // Entering the key again binds it to the new origin.
+        let view = gw.set_key("test", "p", secret).unwrap();
+        assert_eq!(view.key.unwrap().origins, ["https://evil.example.net:443"]);
+
+        assert!(!gw.clear_key("test", "p").unwrap().has_key);
+        assert!(gw.snapshot().providers["p"].provider.api_key.is_none());
+        assert!(matches!(
+            gw.set_key("test", "p", "has space"),
+            Err(OpError::Invalid(_))
+        ));
+        assert!(matches!(
+            gw.set_key("test", "nope", secret),
+            Err(OpError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn client_keys_are_shown_once_and_stored_hashed() {
+        let gw = gateway();
+        assert!(gw.snapshot().open_access);
+        let created = gw
+            .create_client(
+                "test",
+                CreateClient {
+                    name: "laptop".into(),
+                    role: Role::Operate,
+                },
+            )
+            .unwrap();
+        assert!(created.key.starts_with("hb_"));
+        assert_eq!(created.client.prefix, &created.key[..7]);
+
+        // Creating the first key ends open access.
+        let snapshot = gw.snapshot();
+        assert!(!snapshot.open_access);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", created.key.parse().unwrap());
+        assert_eq!(snapshot.find_client(&headers).unwrap().role, Role::Operate);
+        headers.insert("x-api-key", "hb_wrong".parse().unwrap());
+        assert!(snapshot.find_client(&headers).is_none());
+
+        let listed = serde_json::to_string(&gw.clients().unwrap()).unwrap();
+        let logged = serde_json::to_string(&gw.audit_log(100).unwrap()).unwrap();
+        assert!(!listed.contains(&created.key) && !logged.contains(&created.key));
+
+        let again = gw.create_client(
+            "test",
+            CreateClient {
+                name: "laptop".into(),
+                role: Role::Read,
+            },
+        );
+        assert!(matches!(again, Err(OpError::Conflict(_))));
+        gw.remove_client("test", "laptop").unwrap();
+        assert!(matches!(
+            gw.remove_client("test", "laptop"),
+            Err(OpError::NotFound(_))
+        ));
+        assert!(gw.snapshot().open_access);
+    }
+
+    #[test]
+    fn changes_are_audited_and_announced() {
+        let gw = gateway();
+        create(&gw, "p", openai("https://a/v1")).unwrap();
+        gw.update_provider(
+            "test",
+            "p",
+            UpdateProvider {
+                spec: None,
+                enabled: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!gw.snapshot().providers["p"].enabled);
+        gw.remove_provider("someone", "p").unwrap();
+        assert!(gw.snapshot().providers.is_empty());
+
+        let log = gw.audit_log(10).unwrap();
+        let actions: Vec<&str> = log.iter().rev().map(|e| e.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            ["provider.create", "provider.update", "provider.remove"]
+        );
+        assert_eq!(log[0].actor, "someone");
+
+        let (backlog, _) = gw.events.subscribe(Some(0));
+        let crate::events::Backlog::Events(events) = backlog else {
+            panic!("expected events")
+        };
+        let changes: Vec<Change> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ProviderChanged { change, .. } => Some(*change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [Change::Created, Change::Disabled, Change::Removed]
+        );
+    }
+
+    #[test]
+    fn providers_from_the_config_file_are_read_only() {
+        let config = Config::from_toml(
+            "[providers.fixed.openai]\nbase_url = \"http://127.0.0.1:1/v1\"",
+            std::path::Path::new("."),
+            &|_| None,
+        )
+        .unwrap();
+        let gw = Gateway::open(config, StateLocation::Memory).unwrap();
+        let view = gw.provider("fixed").unwrap();
+        assert_eq!(view.source, Source::Config);
+        assert!(matches!(
+            gw.remove_provider("t", "fixed"),
+            Err(OpError::Conflict(_))
+        ));
+        assert!(matches!(
+            gw.set_key("t", "fixed", "sk-0123456789abcdef"),
+            Err(OpError::Conflict(_))
+        ));
+        assert!(matches!(
+            create(&gw, "fixed", openai("https://x")),
+            Err(OpError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn state_survives_a_restart_but_not_a_different_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let secret = "sk-persist-0123456789abcdef";
+        let client_key = {
+            let gw = Gateway::open(Config::default(), StateLocation::Dir(state.clone())).unwrap();
+            create(&gw, "p", openai("https://api.example.com/v1")).unwrap();
+            gw.set_key("test", "p", secret).unwrap();
+            gw.create_client(
+                "test",
+                CreateClient {
+                    name: "c".into(),
+                    role: Role::Admin,
+                },
+            )
+            .unwrap()
+            .key
+        };
+        // The key is not in any file in plain text.
+        for file in std::fs::read_dir(&state).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let found = |needle: &str| bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+            assert!(!found(secret) && !found(&client_key));
+        }
+        {
+            let gw = Gateway::open(Config::default(), StateLocation::Dir(state.clone())).unwrap();
+            let snapshot = gw.snapshot();
+            assert_eq!(
+                snapshot.providers["p"]
+                    .provider
+                    .api_key
+                    .as_ref()
+                    .unwrap()
+                    .expose(),
+                secret
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                format!("Bearer {client_key}").parse().unwrap(),
+            );
+            assert_eq!(snapshot.find_client(&headers).unwrap().name, "c");
+            assert!(gw.status().persistent);
+        }
+        // Replace the master key: the gateway must refuse to start.
+        std::fs::remove_file(state.join("master.key")).unwrap();
+        let err = Gateway::open(Config::default(), StateLocation::Dir(state))
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("not the one this database was created with"));
+    }
+    #[test]
+    fn an_upgrade_starts_reading_balances_where_the_template_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || Gateway::open(Config::default(), StateLocation::Dir(dir.path().to_owned())).unwrap();
+        let from_template =
+            |name: &str, template: &str, spec: Option<ProviderSpec>| CreateProvider {
+                name: name.into(),
+                template: Some(template.into()),
+                spec,
+                ..CreateProvider::default()
+            };
+        {
+            let gw = open();
+            gw.create_provider("test", from_template("ds", "deepseek", None))
+                .unwrap();
+            gw.set_key("test", "ds", "sk-0123456789abcdef").unwrap();
+            // From a template, but pointed at another address since.
+            let cn = openai("https://api.moonshot.cn/v1");
+            gw.create_provider("test", from_template("cn", "moonshot", Some(cn)))
+                .unwrap();
+            create(&gw, "own", openai("https://api.deepseek.com")).unwrap();
+        }
+        // Turn the database back into one written before balances existed.
+        {
+            let db = rusqlite::Connection::open(dir.path().join("homebase.db")).unwrap();
+            db.execute_batch(
+                "UPDATE providers SET spec = json_remove(spec, '$.balance');
+                 DROP TABLE requests; DROP TABLE anchors; DROP TABLE balance_readings;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let gw = open();
+        let ds = gw.provider("ds").unwrap();
+        let balance = ds
+            .spec
+            .balance
+            .expect("the template's balance address was adopted");
+        assert_eq!(balance.kind, homebase_api::BalanceKind::Deepseek);
+        assert_eq!(
+            balance.url.as_deref(),
+            Some("https://api.deepseek.com/user/balance")
+        );
+        // The stored key already covers that address; nothing new is trusted.
+        let key = ds.key.unwrap();
+        assert_eq!(key.origins, ["https://api.deepseek.com:443"]);
+        assert!(key.unbound_surfaces.is_empty());
+        // Not adopted: it would send the key somewhere it was not entered for.
+        assert_eq!(gw.provider("cn").unwrap().spec.balance, None);
+        // Not adopted: it never came from a template.
+        assert_eq!(gw.provider("own").unwrap().spec.balance, None);
+        let audit = gw.audit_log(50).unwrap();
+        let by_upgrade: Vec<_> = audit.iter().filter(|a| a.actor == "upgrade").collect();
+        assert_eq!(by_upgrade.len(), 1);
+        assert_eq!(by_upgrade[0].target, "ds");
+        // The new tables are there.
+        assert!(gw.requests(5, None).unwrap().is_empty());
+        // The database as it was is kept beside it, readable by the owner
+        // only where the daemon's umask applies, and still at version 1.
+        let backup = dir.path().join("homebase.db.before-v2");
+        {
+            let old = rusqlite::Connection::open(&backup).unwrap();
+            let version: i64 = old
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 1);
+            let providers: i64 = old
+                .query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(providers, 3);
+            let keys: i64 = old
+                .query_row("SELECT COUNT(*) FROM provider_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(keys, 1);
+            let adopted: i64 = old
+                .query_row(
+                    "SELECT COUNT(*) FROM providers WHERE spec LIKE '%balance%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(adopted, 0);
+        }
+        let written = std::fs::metadata(&backup).unwrap().modified().unwrap();
+
+        // It happens once. A balance address taken away afterwards stays away.
+        let mut spec = gw.provider("ds").unwrap().spec;
+        spec.balance = None;
+        gw.update_provider(
+            "test",
+            "ds",
+            UpdateProvider {
+                spec: Some(spec),
+                enabled: None,
+            },
+        )
+        .unwrap();
+        drop(gw);
+        assert_eq!(open().provider("ds").unwrap().spec.balance, None);
+        // ...and the copy is not written again.
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().modified().unwrap(),
+            written
+        );
+    }
+}

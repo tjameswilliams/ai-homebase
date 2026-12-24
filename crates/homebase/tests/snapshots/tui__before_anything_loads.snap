@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&Model::new(\"unix:/x.sock\", NOW), 80, 16)"
+---
+" homebase  unix:/x.sock                                              connecting "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status    "
+"┌ Providers ───────────────────────────────────────────────────────────────────┐"
+"│ Loading…                                                                     │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"└──────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                "
+" a add · s set key · t test · c connect · ? all keys · q quit                   "

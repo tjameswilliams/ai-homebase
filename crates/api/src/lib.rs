@@ -1,0 +1,914 @@
+//! Request, response and event types of the homebase admin API (`/api/v1`).
+//!
+//! This crate does no I/O. The daemon, the CLI and every other interface share
+//! these definitions, so they cannot drift apart.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+pub mod money;
+
+pub use money::Decimal;
+
+/// Bumped when the admin API changes incompatibly.
+pub const API_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// Provider description
+// ---------------------------------------------------------------------------
+
+/// Everything about a provider except its credential. The same shape is used
+/// in the config file, in templates, in the database and over the API.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<SurfaceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic: Option<SurfaceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<SurfaceSpec>,
+    /// TCP and TLS connection establishment. Default 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<f64>,
+    /// Request sent until response headers arrive. Default 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_secs: Option<f64>,
+    /// Longest silence allowed mid-stream. Default 300; 0 disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<f64>,
+    /// How to read the prepaid balance, where the provider reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BalanceSpec>,
+    /// Prices for estimating cost from the tokens the gateway counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<PricingSpec>,
+}
+
+impl ProviderSpec {
+    pub fn surfaces(&self) -> impl Iterator<Item = (&'static str, &SurfaceSpec)> {
+        [
+            ("openai", self.openai.as_ref()),
+            ("anthropic", self.anthropic.as_ref()),
+            ("raw", self.raw.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, s)| s.map(|s| (kind, s)))
+    }
+}
+
+/// One API surface of a provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceSpec {
+    pub base_url: String,
+    /// OpenAI surface only: where the Responses format lives, when it is not
+    /// under `base_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_base_url: Option<String>,
+    /// Which header carries the provider key. Defaults by surface kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSpec>,
+    /// Extra path prefixes to forward beyond the surface's own API.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_paths: Vec<String>,
+}
+
+impl SurfaceSpec {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            responses_base_url: None,
+            auth: None,
+            extra_paths: Vec::new(),
+        }
+    }
+}
+
+/// Where a provider reports the account's remaining balance.
+///
+/// The request is a `GET` to `url` with the provider's own key, and `url`
+/// must be at an address the key was entered for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BalanceSpec {
+    pub kind: BalanceKind,
+    /// Required for every kind but `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Which header carries the key. Defaults to `bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSpec>,
+    /// The currency code, when the answer does not name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// `json` only: JSON pointer (RFC 6901) to the amount, e.g. `/data/balance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<String>,
+    /// `json` only: pointer to a figure to subtract from `amount`, for
+    /// providers that report credit bought and credit used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minus: Option<String>,
+    /// `json` only: pointer to the currency code, in place of `currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency_at: Option<String>,
+    /// `json` only: multiply the figure by this, e.g. `0.01` for cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Decimal>,
+}
+
+impl BalanceSpec {
+    pub fn of(kind: BalanceKind, url: impl Into<String>) -> Self {
+        Self {
+            kind,
+            url: Some(url.into()),
+            auth: None,
+            currency: None,
+            amount: None,
+            minus: None,
+            currency_at: None,
+            scale: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BalanceKind {
+    /// `GET /user/balance`: one entry per currency, amounts as strings.
+    Deepseek,
+    /// `GET /v1/users/me/balance`: available, voucher and cash balance.
+    Moonshot,
+    /// `GET /api/v1/credits`: credit bought and credit used.
+    Openrouter,
+    /// Any JSON answer, read with the pointers in the description.
+    Json,
+    /// The provider has no balance to run out: a local server, for example.
+    None,
+}
+
+impl BalanceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BalanceKind::Deepseek => "deepseek",
+            BalanceKind::Moonshot => "moonshot",
+            BalanceKind::Openrouter => "openrouter",
+            BalanceKind::Json => "json",
+            BalanceKind::None => "none",
+        }
+    }
+}
+
+/// Prices per million tokens, by the provider's own model names. The entry
+/// named `*` applies to every model without one of its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingSpec {
+    /// The currency the prices are in, e.g. `USD`.
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, Price>,
+}
+
+impl PricingSpec {
+    /// The price that applies to `model`.
+    pub fn price_of(&self, model: &str) -> Option<&Price> {
+        self.models.get(model).or_else(|| self.models.get("*"))
+    }
+}
+
+/// What one million tokens cost. A missing figure counts as free.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    /// Input tokens that were not read from a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Decimal>,
+    /// Input tokens read from a cache. Defaults to the `input` price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<Decimal>,
+    /// Input tokens written to a cache. Defaults to the `input` price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<Decimal>,
+}
+
+impl Price {
+    /// What `usage` costs at this price, or `None` on overflow.
+    pub fn cost_of(&self, usage: &Usage) -> Option<Decimal> {
+        let input = self.input.unwrap_or(Decimal::ZERO);
+        let parts = [
+            (input, usage.input_tokens),
+            (self.output.unwrap_or(Decimal::ZERO), usage.output_tokens),
+            (self.cache_read.unwrap_or(input), usage.cache_read_tokens),
+            (self.cache_write.unwrap_or(input), usage.cache_write_tokens),
+        ];
+        let mut total = Decimal::ZERO;
+        for (price, tokens) in parts {
+            total = total.checked_add(price.per_million(tokens.unwrap_or(0))?)?;
+        }
+        Some(total)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuthSpec {
+    Named(NamedAuth),
+    Custom {
+        header: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheme: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NamedAuth {
+    Bearer,
+    XApiKey,
+    Both,
+    None,
+}
+
+// ---------------------------------------------------------------------------
+// Roles
+// ---------------------------------------------------------------------------
+
+/// What a client key may do. Each role includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Send inference requests through the gateway. Nothing else.
+    Inference,
+    /// Also read the registry, status, models, events and audit log.
+    Read,
+    /// Also enable, disable and test providers.
+    Operate,
+    /// Also add, change and remove providers, provider keys and client keys.
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Inference => "inference",
+            Role::Read => "read",
+            Role::Operate => "operate",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Role {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "inference" => Ok(Role::Inference),
+            "read" => Ok(Role::Read),
+            "operate" => Ok(Role::Operate),
+            "admin" => Ok(Role::Admin),
+            other => Err(format!(
+                "unknown role {other:?}; expected inference, read, operate or admin"
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------
+
+/// Where a registry entry comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// Declared in the config file; read-only through the API.
+    Config,
+    /// Stored in the gateway's database; managed through the API.
+    Stored,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderView {
+    pub name: String,
+    pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    pub enabled: bool,
+    pub spec: ProviderSpec,
+    /// Whether a provider key is stored. The key itself is never returned.
+    pub has_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyView>,
+    /// Unix seconds; 0 for providers from the config file.
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// What can be known about a stored key without being able to use it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyView {
+    /// The last four characters, or empty for short keys.
+    pub hint: String,
+    /// A keyed fingerprint: equal keys give equal fingerprints on one gateway.
+    pub fingerprint: String,
+    pub set_at: i64,
+    /// The origins (`scheme://host:port`) this key may be sent to.
+    pub origins: Vec<String>,
+    /// Surfaces whose base URL is outside `origins`. The gateway refuses to
+    /// send the key there until it is entered again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbound_surfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProvider {
+    pub name: String,
+    /// Start from a built-in template. `spec`, when also given, replaces the
+    /// template's description entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ProviderSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProvider {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ProviderSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// The only message that carries a provider key, and only towards the gateway.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetKey {
+    pub key: String,
+}
+
+impl fmt::Debug for SetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SetKey { key: [redacted] }")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplateView {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    /// Where a user creates an API key for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_url: Option<String>,
+    pub needs_key: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub spec: ProviderSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelsView {
+    pub provider: String,
+    pub models: Vec<String>,
+    /// Unix seconds at which the provider was asked.
+    pub fetched_at: i64,
+    /// True when this answer came from the gateway's short-lived cache.
+    pub cached: bool,
+}
+
+/// The outcome of probing a provider. Never contains a response body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestResult {
+    pub provider: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Client keys
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientView {
+    pub name: String,
+    pub role: Role,
+    pub source: Source,
+    /// The first characters of the key, to tell keys apart. Empty for keys
+    /// from the config file.
+    pub prefix: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateClient {
+    pub name: String,
+    pub role: Role,
+}
+
+/// Returned once, when a client key is created. The key cannot be read again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreatedClient {
+    pub client: ClientView,
+    pub key: String,
+}
+
+impl fmt::Debug for CreatedClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedClient")
+            .field("client", &self.client)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status, audit, client configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub api_version: u32,
+    pub uptime_secs: u64,
+    pub listen: String,
+    /// True when inference requests need no client key (loopback only, and
+    /// only while no client key exists).
+    pub open_access: bool,
+    pub providers: usize,
+    pub providers_enabled: usize,
+    pub clients: usize,
+    /// Where the key that encrypts provider keys comes from.
+    pub master_key_source: String,
+    /// False when the registry lives in memory and is lost on exit.
+    pub persistent: bool,
+    /// The last event sequence number issued.
+    pub event_seq: u64,
+}
+
+/// Gateway-wide settings that can be changed while it runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The address clients use to reach the gateway, for example the name
+    /// Tailscale Serve gives it. Generated client settings use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    /// True when `public_url` comes from the config file and cannot be
+    /// changed through the API.
+    #[serde(default)]
+    pub public_url_from_config: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub detail: serde_json::Value,
+}
+
+/// Settings for pointing one harness at one provider through the gateway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientConfig {
+    pub provider: String,
+    /// The gateway address the snippets use.
+    pub gateway_url: String,
+    pub snippets: Vec<Snippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snippet {
+    /// `claude-code`, `codex`, `openai` or `curl`.
+    pub harness: String,
+    pub title: String,
+    /// `sh` or `toml`.
+    pub language: String,
+    pub content: String,
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Strictly increasing while the daemon runs; restarts from 1 with it.
+    pub seq: u64,
+    pub ts_ms: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+// Nearly every event is a finished request, so boxing the large variant
+// would cost an allocation per event and save nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum EventKind {
+    ProviderChanged {
+        name: String,
+        change: Change,
+    },
+    ClientChanged {
+        name: String,
+        change: Change,
+    },
+    RequestFinished(RequestSummary),
+    /// A provider's balance was read again, or its estimate was re-anchored.
+    BalanceChanged {
+        provider: String,
+    },
+    /// The subscriber missed events it can no longer be sent. It should
+    /// re-read whatever state it displays.
+    Reset,
+}
+
+impl EventKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            EventKind::ProviderChanged { .. } => "provider_changed",
+            EventKind::ClientChanged { .. } => "client_changed",
+            EventKind::RequestFinished(_) => "request_finished",
+            EventKind::BalanceChanged { .. } => "balance_changed",
+            EventKind::Reset => "reset",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Created,
+    Updated,
+    Removed,
+    Enabled,
+    Disabled,
+    KeySet,
+    KeyCleared,
+}
+
+/// One proxied request, reported when its response stream ends. Carries no
+/// headers, query string or body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestSummary {
+    pub provider: String,
+    pub surface: String,
+    pub client: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub bytes: u64,
+    pub ms: u64,
+    /// False when the client left or the upstream failed mid-stream.
+    pub completed: bool,
+    /// What the provider said the request used. `None` when the answer
+    /// carried no usage the gateway could read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+// ---------------------------------------------------------------------------
+// Usage and balances
+// ---------------------------------------------------------------------------
+
+/// Token counts as the provider reported them, brought to one meaning across
+/// formats: the four counts never overlap, so they can be priced separately.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// The model the provider says answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Input tokens that were neither read from nor written to a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    /// Output tokens, including any spent on reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// The part of `output_tokens` spent on reasoning, where reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// What the provider itself says the request cost, in its own currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Decimal>,
+}
+
+impl Usage {
+    /// True when at least one token count was reported.
+    pub fn has_counts(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+    }
+}
+
+/// One request from the gateway's log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestRecord {
+    pub id: i64,
+    /// Unix seconds at which the response ended.
+    pub ts: i64,
+    #[serde(flatten)]
+    pub summary: RequestSummary,
+}
+
+/// What a usage report is broken down by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageBy {
+    Provider,
+    Model,
+    Client,
+    /// Calendar days in UTC.
+    Day,
+}
+
+impl UsageBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UsageBy::Provider => "provider",
+            UsageBy::Model => "model",
+            UsageBy::Client => "client",
+            UsageBy::Day => "day",
+        }
+    }
+}
+
+impl FromStr for UsageBy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "provider" => Ok(UsageBy::Provider),
+            "model" => Ok(UsageBy::Model),
+            "client" => Ok(UsageBy::Client),
+            "day" => Ok(UsageBy::Day),
+            other => Err(format!(
+                "unknown breakdown {other:?}; expected provider, model, client or day"
+            )),
+        }
+    }
+}
+
+/// An amount of money in one currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Money {
+    pub amount: Decimal,
+    /// A currency code such as `USD`, or a unit such as `credits`.
+    pub currency: String,
+}
+
+/// Counts for one group of requests.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The provider's name for the model; empty when no answer named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// `YYYY-MM-DD`, in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    pub requests: u64,
+    /// Requests the provider refused (HTTP 400 and above) or that ended early.
+    pub failed: u64,
+    /// Requests whose answer carried token counts.
+    pub metered: u64,
+    /// Successful inference requests whose answer carried no usage the
+    /// gateway could read, so nothing is known about what they cost.
+    pub unread: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    /// Response bytes passed back to clients.
+    pub bytes: u64,
+    /// The cost of the metered requests, per currency: what the provider
+    /// reported where it reports cost, and otherwise tokens times the
+    /// provider's configured prices. An estimate, not a bill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cost: Vec<Money>,
+    /// Metered requests left out of `cost` because no price is configured.
+    pub unpriced: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReport {
+    /// The period covered, in Unix seconds: from `since` up to `until`.
+    pub since: i64,
+    pub until: i64,
+    pub by: Vec<UsageBy>,
+    pub rows: Vec<UsageRow>,
+    pub total: UsageRow,
+}
+
+/// Where a balance figure comes from. Shown next to every figure, so an
+/// estimate is never mistaken for what the provider says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceSource {
+    /// Read from the provider's own balance endpoint.
+    ProviderApi,
+    /// A balance the user entered, minus the cost of what the gateway has
+    /// metered since.
+    Estimated,
+    /// The provider has no balance to run out.
+    NotApplicable,
+    /// The provider reports no balance and no starting balance was entered.
+    Unknown,
+}
+
+impl BalanceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BalanceSource::ProviderApi => "provider_api",
+            BalanceSource::Estimated => "estimated",
+            BalanceSource::NotApplicable => "not_applicable",
+            BalanceSource::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceView {
+    pub provider: String,
+    pub source: BalanceSource,
+    /// The balance, one entry per currency. Empty when it is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amounts: Vec<Money>,
+    /// How the provider breaks the balance down, where it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<BalancePart>,
+    /// Unix seconds at which `amounts` was read or worked out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<i64>,
+    /// True when the figure is old, or the latest attempt to read it failed.
+    pub stale: bool,
+    /// Why the latest attempt to read the balance failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// What the provider says about whether the account can be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
+    /// Present when `source` is `estimated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<EstimateView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalancePart {
+    /// For example `granted`, `topped up`, `voucher` or `cash`.
+    pub label: String,
+    #[serde(flatten)]
+    pub money: Money,
+}
+
+/// How an estimated balance was worked out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EstimateView {
+    pub anchor: Anchor,
+    /// The cost of the metered requests since the anchor.
+    pub spent: Decimal,
+    /// Requests through the gateway since the anchor.
+    pub requests: u64,
+    /// Requests since the anchor that the estimate could not cost: their
+    /// answer carried no usage, or no price is configured for the model.
+    pub uncosted: u64,
+    /// Set when the prices cannot be applied, e.g. they are in a different
+    /// currency from the anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A balance the user read off the provider's own site, and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub amount: Decimal,
+    pub currency: String,
+    /// Unix seconds at which the balance was `amount`.
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAnchor {
+    pub amount: Decimal,
+    pub currency: String,
+    /// Defaults to now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// The body of every error the gateway itself produces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ErrorDetail {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_are_ordered_and_round_trip() {
+        assert!(Role::Admin > Role::Operate && Role::Operate > Role::Read);
+        assert!(Role::Read > Role::Inference);
+        for role in [Role::Inference, Role::Read, Role::Operate, Role::Admin] {
+            assert_eq!(role.as_str().parse::<Role>().unwrap(), role);
+            assert_eq!(serde_json::to_string(&role).unwrap(), format!("\"{role}\""));
+        }
+        assert!("root".parse::<Role>().is_err());
+    }
+
+    #[test]
+    fn events_are_tagged_by_type() {
+        let event = Event {
+            seq: 7,
+            ts_ms: 1,
+            kind: EventKind::ProviderChanged {
+                name: "x".into(),
+                change: Change::KeySet,
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "provider_changed");
+        assert_eq!(json["change"], "key_set");
+        assert_eq!(json["seq"], 7);
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+
+        let reset = Event {
+            seq: 8,
+            ts_ms: 2,
+            kind: EventKind::Reset,
+        };
+        let json = serde_json::to_string(&reset).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), reset);
+    }
+
+    #[test]
+    fn secrets_do_not_appear_in_debug_output() {
+        let set = SetKey {
+            key: "sk-very-secret".into(),
+        };
+        assert!(!format!("{set:?}").contains("very-secret"));
+    }
+
+    #[test]
+    fn auth_spec_accepts_names_and_custom_headers() {
+        let named: AuthSpec = serde_json::from_str("\"x-api-key\"").unwrap();
+        assert_eq!(named, AuthSpec::Named(NamedAuth::XApiKey));
+        let custom: AuthSpec = serde_json::from_str(r#"{"header":"xi-api-key"}"#).unwrap();
+        assert_eq!(
+            custom,
+            AuthSpec::Custom {
+                header: "xi-api-key".into(),
+                scheme: None
+            }
+        );
+    }
+}

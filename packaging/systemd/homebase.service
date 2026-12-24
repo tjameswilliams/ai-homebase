@@ -1,0 +1,68 @@
+# Installed by `homebase service install`. Local changes belong in a drop-in:
+#   systemctl edit homebase.service
+
+[Unit]
+Description=homebase inference gateway
+# Deliberately not Requires= or BindsTo=: a tailscaled restart must not kill
+# streams that are in flight.
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/homebase serve --config /etc/homebase/homebase.toml
+# Optional KEY=value lines for providers declared in the config file.
+EnvironmentFile=-/etc/homebase/env
+WatchdogSec=30s
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=30s
+# In-flight streams get two minutes to finish on stop.
+TimeoutStopSec=150s
+KillMode=mixed
+
+User=homebase
+Group=homebase
+UMask=0077
+StateDirectory=homebase
+StateDirectoryMode=0700
+RuntimeDirectory=homebase
+RuntimeDirectoryMode=0750
+LoadCredentialEncrypted=homebase-master-key:/etc/credstore.encrypted/homebase-master-key
+
+# --- sandbox ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# AF_NETLINK is for the C library's name resolution.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# A forward proxy must reach loopback, the LAN and the internet, so there is
+# no PrivateNetwork= and no IPAddressDeny= here.
+
+# Stay alive when GPU workloads exhaust memory.
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

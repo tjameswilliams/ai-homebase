@@ -1,0 +1,1184 @@
+mod doctor;
+mod ledger_cli;
+mod tailnet_cli;
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Args, Parser, Subcommand};
+use homebase::gateway::{Gateway, StateLocation};
+use homebase::{Config, lifecycle, paths, server, service};
+use homebase_api::{
+    AuthSpec, CreateClient, CreateProvider, EventKind, ProviderSpec, ProviderView, Role, Source,
+    SurfaceSpec, UpdateProvider,
+};
+use homebase_client::{Client, Endpoint};
+
+#[derive(Parser)]
+#[command(
+    name = "homebase",
+    version,
+    about = "A passthrough gateway for inference providers",
+    after_help = "With no command, homebase runs the gateway (the same as `homebase serve`).\n\
+                  Client commands talk to a running gateway over its admin socket, or over\n\
+                  HTTP when --url (or HOMEBASE_URL) is set, with the key in HOMEBASE_TOKEN."
+)]
+struct Cli {
+    /// Config file [default: ./homebase.toml if it exists]
+    #[arg(
+        long,
+        short,
+        global = true,
+        env = "HOMEBASE_CONFIG",
+        value_name = "PATH"
+    )]
+    config: Option<PathBuf>,
+    /// Admin socket of the gateway [env: HOMEBASE_SOCKET]
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// Reach the gateway over HTTP(S) instead of the socket
+    #[arg(long, global = true, env = "HOMEBASE_URL", value_name = "URL")]
+    url: Option<String>,
+    /// Print JSON instead of text
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+// Parsed once per run; the size of a variant does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Cmd {
+    /// Run the gateway
+    Serve(ServeArgs),
+    /// Validate the config file and exit
+    Check,
+    /// Show the running gateway's status
+    Status,
+    /// Manage providers
+    #[command(subcommand)]
+    Provider(ProviderCmd),
+    /// List the built-in provider templates
+    Templates,
+    /// Manage the keys clients use to call the gateway
+    #[command(subcommand)]
+    Client(ClientCmd),
+    /// Print settings that point a harness at a provider through the gateway
+    Connect {
+        provider: String,
+        /// Only this harness: claude-code, codex, openai or curl
+        #[arg(long)]
+        harness: Option<String>,
+        /// The address clients use to reach the gateway
+        #[arg(long, value_name = "URL")]
+        gateway_url: Option<String>,
+    },
+    /// Show what went through the gateway: requests, tokens and estimated cost
+    Usage(ledger_cli::UsageArgs),
+    /// Show each provider's prepaid balance, or enter a starting balance
+    Balance {
+        #[command(subcommand)]
+        command: Option<ledger_cli::BalanceCmd>,
+    },
+    /// Follow the live event feed
+    Events,
+    /// Show the audit log, newest first
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Install the gateway as a service that starts with the computer
+    #[command(subcommand)]
+    Service(ServiceCmd),
+    /// Make the gateway reachable from your tailnet with Tailscale Serve
+    #[command(subcommand)]
+    Tailnet(TailnetCmd),
+    /// Manage the gateway from a full-screen terminal interface
+    Tui,
+    /// Check this installation for problems
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum TailnetCmd {
+    /// Show whether the gateway is reachable from the tailnet, and where
+    Status,
+    /// Forward an HTTPS port on this machine's tailnet name to the gateway
+    Setup(TailnetArgs),
+    /// Stop forwarding
+    Remove(TailnetArgs),
+}
+
+#[derive(Args)]
+struct TailnetArgs {
+    /// HTTPS port on the tailnet name [default: the gateway's own port]
+    #[arg(long, value_name = "PORT")]
+    https_port: Option<u16>,
+    /// Show what would be done without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Do not wait for the new address to answer
+    #[arg(long)]
+    no_check: bool,
+}
+
+#[derive(Args, Default)]
+struct ServeArgs {
+    /// Where the registry database lives
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+    /// Address to listen on, overriding the config file
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<std::net::SocketAddr>,
+}
+
+#[derive(Subcommand)]
+enum ProviderCmd {
+    /// List providers
+    List,
+    /// Show one provider
+    Show { name: String },
+    /// Register a provider from a template or from base URLs
+    Add {
+        name: String,
+        /// Start from a built-in template (see `homebase templates`)
+        #[arg(long)]
+        template: Option<String>,
+        #[command(flatten)]
+        spec: SpecArgs,
+        /// Register it switched off
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Change a provider's URLs, timeouts or balance address
+    Update {
+        name: String,
+        #[command(flatten)]
+        spec: SpecArgs,
+    },
+    /// Store the provider's API key (prompted, or read from standard input)
+    SetKey { name: String },
+    /// Delete the stored API key
+    ClearKey { name: String },
+    /// Switch a provider on
+    Enable { name: String },
+    /// Switch a provider off without removing it
+    Disable { name: String },
+    /// Remove a provider and its key
+    Remove { name: String },
+    /// List the models the provider offers
+    Models {
+        name: String,
+        /// Ask the provider again instead of using the cached list
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Check that a provider answers (all providers when no name is given)
+    Test { name: Option<String> },
+    /// Show or set the prices used to estimate what a provider's usage costs
+    Price(ledger_cli::PriceArgs),
+}
+
+#[derive(Args, Default)]
+struct SpecArgs {
+    /// Base URL of the OpenAI-compatible API, e.g. https://api.example.com/v1
+    #[arg(long, value_name = "URL")]
+    openai_url: Option<String>,
+    /// Base URL of the Responses format, when it differs from --openai-url
+    #[arg(long, value_name = "URL")]
+    responses_url: Option<String>,
+    /// Base URL of the Anthropic-compatible API (clients append /v1/messages)
+    #[arg(long, value_name = "URL")]
+    anthropic_url: Option<String>,
+    /// Base URL of a service with its own API; every path under it is forwarded
+    #[arg(long, value_name = "URL")]
+    raw_url: Option<String>,
+    /// Header that carries the key on the raw surface, e.g. xi-api-key
+    #[arg(long, value_name = "HEADER")]
+    raw_auth_header: Option<String>,
+    /// Longest wait for a connection
+    #[arg(long, value_name = "SECONDS")]
+    connect_timeout: Option<f64>,
+    /// Longest wait for the first byte; raise it for providers that load models on demand
+    #[arg(long, value_name = "SECONDS")]
+    first_byte_timeout: Option<f64>,
+    /// Longest silence mid-stream; 0 disables it
+    #[arg(long, value_name = "SECONDS")]
+    idle_timeout: Option<f64>,
+    #[command(flatten)]
+    balance: ledger_cli::BalanceArgs,
+}
+
+impl SpecArgs {
+    fn is_empty(&self) -> bool {
+        self.openai_url.is_none()
+            && self.responses_url.is_none()
+            && self.anthropic_url.is_none()
+            && self.raw_url.is_none()
+            && self.raw_auth_header.is_none()
+            && self.connect_timeout.is_none()
+            && self.first_byte_timeout.is_none()
+            && self.idle_timeout.is_none()
+            && self.balance.is_empty()
+    }
+
+    /// Lay these options over an existing description.
+    fn apply(self, mut spec: ProviderSpec) -> Result<ProviderSpec> {
+        fn set_base(slot: &mut Option<SurfaceSpec>, url: Option<String>) {
+            if let Some(url) = url {
+                match slot {
+                    Some(surface) => surface.base_url = url,
+                    None => *slot = Some(SurfaceSpec::new(url)),
+                }
+            }
+        }
+        set_base(&mut spec.openai, self.openai_url);
+        set_base(&mut spec.anthropic, self.anthropic_url);
+        set_base(&mut spec.raw, self.raw_url);
+        if let Some(url) = self.responses_url {
+            spec.openai
+                .as_mut()
+                .ok_or_else(|| anyhow!("--responses-url needs --openai-url"))?
+                .responses_base_url = Some(url);
+        }
+        if let Some(header) = self.raw_auth_header {
+            spec.raw
+                .as_mut()
+                .ok_or_else(|| anyhow!("--raw-auth-header needs --raw-url"))?
+                .auth = Some(AuthSpec::Custom {
+                header,
+                scheme: None,
+            });
+        }
+        spec.connect_timeout_secs = self.connect_timeout.or(spec.connect_timeout_secs);
+        spec.first_byte_timeout_secs = self.first_byte_timeout.or(spec.first_byte_timeout_secs);
+        spec.idle_timeout_secs = self.idle_timeout.or(spec.idle_timeout_secs);
+        self.balance.apply(&mut spec)?;
+        Ok(spec)
+    }
+}
+
+#[derive(Subcommand)]
+enum ClientCmd {
+    /// List client keys (the keys themselves are never shown again)
+    List,
+    /// Create a client key and print it once
+    Add {
+        name: String,
+        /// inference, read, operate or admin
+        #[arg(long, default_value = "inference")]
+        role: Role,
+    },
+    /// Revoke a client key
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Print the service definition without installing it
+    Print(ServiceArgs),
+    /// Install and start the service
+    Install(ServiceArgs),
+    /// Stop and remove the service, leaving the registry and keys in place
+    Uninstall(ServiceArgs),
+}
+
+#[derive(Args)]
+struct ServiceArgs {
+    /// macOS: start at boot (a LaunchDaemon, needs sudo) instead of at login
+    #[arg(long)]
+    system: bool,
+    /// Show what would be done without changing anything
+    #[arg(long)]
+    dry_run: bool,
+}
+
+// ---------------------------------------------------------------------------
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The config file to use, if any: the one named, else `./homebase.toml`.
+fn config_path(cli: &Cli) -> Option<PathBuf> {
+    cli.config.clone().or_else(|| {
+        let local = PathBuf::from("homebase.toml");
+        local.exists().then_some(local)
+    })
+}
+
+/// The config file a client command reads its settings from: the same as the
+/// daemon's, else the one a system install wrote.
+fn settings_path(cli: &Cli) -> Option<PathBuf> {
+    config_path(cli).or_else(|| {
+        let system = PathBuf::from(service::SYSTEM_CONFIG);
+        system.exists().then_some(system)
+    })
+}
+
+fn connect(cli: &Cli) -> Result<Client> {
+    let endpoint = match &cli.url {
+        Some(url) => Endpoint::Http {
+            base: url.clone(),
+            token: env("HOMEBASE_TOKEN"),
+        },
+        None => {
+            let settings = match settings_path(cli) {
+                Some(path) => Config::load_settings(&path)?,
+                None => Config::default(),
+            };
+            Endpoint::Unix(paths::client_socket(cli.socket.clone(), &settings, &env)?)
+        }
+    };
+    Ok(Client::new(endpoint)?)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("shutdown requested; letting in-flight streams finish");
+    lifecycle::stopping();
+}
+
+async fn serve(cli: &Cli, args: &ServeArgs) -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("HOMEBASE_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        // No colour codes in a log file or the journal.
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+    // Everything the daemon creates (database, socket, key file) is private
+    // to its user, whatever umask it was started with.
+    // SAFETY: umask only changes this process's file-creation mask.
+    unsafe { libc::umask(0o077) };
+
+    let mut config = match config_path(cli) {
+        Some(path) => Config::load(&path)?,
+        None => Config::default(),
+    };
+    if let Some(listen) = args.listen {
+        config.listen = listen;
+    }
+    let state_dir = paths::state_dir(args.state_dir.clone(), &config, &env)?;
+    let socket_path = paths::daemon_socket(cli.socket.clone(), &config, &state_dir, &env);
+    let listen = config.listen;
+
+    let gateway = Gateway::open(config, StateLocation::Dir(state_dir.clone()))?;
+    let admin_socket = server::bind_admin_socket(&socket_path)?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    let listen = listener.local_addr()?;
+
+    let status = gateway.status();
+    tracing::info!(
+        %listen,
+        admin_socket = %socket_path.display(),
+        state_dir = %state_dir.display(),
+        providers = status.providers,
+        client_keys = status.clients,
+        master_key = %status.master_key_source,
+        "homebase is serving"
+    );
+    if status.open_access {
+        tracing::warn!(
+            "no client key exists, so loopback requests need none; create one with: homebase client add <name>"
+        );
+    }
+    lifecycle::ready(listen);
+
+    let result = server::serve(listener, Some(admin_socket), gateway, shutdown_signal()).await;
+    let _ = std::fs::remove_file(&socket_path);
+    result
+}
+
+fn check(cli: &Cli) -> Result<()> {
+    let Some(path) = config_path(cli) else {
+        println!("no config file (the gateway runs on defaults and its database)");
+        return Ok(());
+    };
+    let config = Config::load(&path)?;
+    println!(
+        "{}: ok ({} provider(s), {} client key(s), listen {})",
+        path.display(),
+        config.providers.len(),
+        config.clients.len(),
+        config.listen
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// Print rows as aligned columns under a header.
+fn table(header: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = header.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut out = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                out.push_str(cell);
+            } else {
+                out.push_str(&format!("{cell:<width$}  ", width = widths[i]));
+            }
+        }
+        println!("{}", out.trim_end());
+    };
+    line(header.to_vec());
+    for row in rows {
+        line(row.iter().map(String::as_str).collect());
+    }
+}
+
+fn key_summary(p: &ProviderView) -> String {
+    match (&p.key, p.has_key) {
+        (Some(key), _) if !key.unbound_surfaces.is_empty() => "re-enter (URL moved)".to_owned(),
+        (Some(key), _) if key.hint.is_empty() => "set".to_owned(),
+        (Some(key), _) => format!("...{}", key.hint),
+        (None, true) => "from config".to_owned(),
+        (None, false) => "none".to_owned(),
+    }
+}
+
+fn surfaces(spec: &ProviderSpec) -> String {
+    spec.surfaces()
+        .map(|(kind, _)| kind)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn show_provider(p: &ProviderView) {
+    println!("{}", p.name);
+    println!(
+        "  state:    {}",
+        if p.enabled { "enabled" } else { "disabled" }
+    );
+    println!(
+        "  source:   {}",
+        match (p.source, &p.template) {
+            (Source::Config, _) => "config file (read-only here)".to_owned(),
+            (Source::Stored, Some(t)) => format!("registry, from template {t}"),
+            (Source::Stored, None) => "registry".to_owned(),
+        }
+    );
+    for (kind, surface) in p.spec.surfaces() {
+        println!("  {kind}: {}", surface.base_url);
+        if let Some(url) = &surface.responses_base_url {
+            println!("    responses: {url}");
+        }
+        if !surface.extra_paths.is_empty() {
+            println!("    extra paths: {}", surface.extra_paths.join(", "));
+        }
+    }
+    let timeout = |v: Option<f64>, default: &str| match v {
+        Some(v) => format!("{v} s"),
+        None => format!("{default} (default)"),
+    };
+    println!(
+        "  timeouts: connect {}, first byte {}, idle {}",
+        timeout(p.spec.connect_timeout_secs, "10 s"),
+        timeout(p.spec.first_byte_timeout_secs, "300 s"),
+        timeout(p.spec.idle_timeout_secs, "300 s"),
+    );
+    match &p.key {
+        Some(key) => {
+            println!(
+                "  key:      {} (fingerprint {})",
+                if key.hint.is_empty() {
+                    "set".to_owned()
+                } else {
+                    format!("ends in {}", key.hint)
+                },
+                key.fingerprint
+            );
+            println!("    may be sent to: {}", key.origins.join(", "));
+            if !key.unbound_surfaces.is_empty() {
+                println!(
+                    "    NOT sent to: {} (its URL moved to another address after the key was entered; run `homebase provider set-key {}` to allow it)",
+                    key.unbound_surfaces.join(", "),
+                    p.name
+                );
+            }
+        }
+        None if p.has_key => println!("  key:      from the config file"),
+        None => println!("  key:      none"),
+    }
+    match &p.spec.balance {
+        Some(balance) => match &balance.url {
+            Some(url) => println!("  balance:  read from {url} ({})", balance.kind.as_str()),
+            None => println!("  balance:  none to run out of"),
+        },
+        None => println!("  balance:  not reported by the provider (see `homebase balance`)"),
+    }
+    if let Some(pricing) = &p.spec.pricing {
+        println!(
+            "  prices:   {} model(s), in {} (see `homebase provider price {}`)",
+            pricing.models.len(),
+            pricing.currency,
+            p.name
+        );
+    }
+}
+
+/// A Unix timestamp as `YYYY-MM-DD HH:MM:SSZ`.
+fn when(ts: i64) -> String {
+    // Days-from-civil arithmetic, so no date library is needed for one format.
+    let (days, secs) = (ts.div_euclid(86_400), ts.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Read a secret without echoing it, or from standard input when piped.
+fn read_secret(prompt: &str) -> Result<String> {
+    let secret = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt).context("reading the key")?
+    } else {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading the key from standard input")?;
+        text
+    };
+    let secret = secret.trim().to_owned();
+    if secret.is_empty() {
+        bail!("no key was entered");
+    }
+    Ok(secret)
+}
+
+// ---------------------------------------------------------------------------
+// Client commands
+// ---------------------------------------------------------------------------
+
+async fn provider(cli: &Cli, command: ProviderCmd) -> Result<()> {
+    let client = connect(cli)?;
+    let show = |p: &ProviderView| {
+        if cli.json {
+            print_json(p)
+        } else {
+            show_provider(p);
+            Ok(())
+        }
+    };
+    let set_enabled = |enabled: bool| UpdateProvider {
+        spec: None,
+        enabled: Some(enabled),
+    };
+    match command {
+        ProviderCmd::List => {
+            let providers = client.providers().await?;
+            if cli.json {
+                return print_json(&providers);
+            }
+            if providers.is_empty() {
+                println!(
+                    "No providers yet. Add one with: homebase provider add <name> --template <id>"
+                );
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = providers
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.name.clone(),
+                        if p.enabled { "enabled" } else { "disabled" }.to_owned(),
+                        surfaces(&p.spec),
+                        key_summary(p),
+                        match p.source {
+                            Source::Config => "config",
+                            Source::Stored => "registry",
+                        }
+                        .to_owned(),
+                    ]
+                })
+                .collect();
+            table(&["NAME", "STATE", "SURFACES", "KEY", "SOURCE"], &rows);
+        }
+        ProviderCmd::Show { name } => show(&client.provider(&name).await?)?,
+        ProviderCmd::Add {
+            name,
+            template,
+            spec,
+            disabled,
+        } => {
+            if template.is_none() && spec.is_empty() {
+                bail!(
+                    "give --template, or at least one of --openai-url, --anthropic-url, --raw-url"
+                );
+            }
+            // Options given with a template adjust the template's description.
+            let spec = if spec.is_empty() {
+                None
+            } else {
+                let base = match &template {
+                    None => ProviderSpec::default(),
+                    Some(id) => {
+                        client
+                            .templates()
+                            .await?
+                            .into_iter()
+                            .find(|t| &t.id == id)
+                            .ok_or_else(|| anyhow!("there is no template {id:?}"))?
+                            .spec
+                    }
+                };
+                Some(spec.apply(base)?)
+            };
+            let created = client
+                .create_provider(&CreateProvider {
+                    name: name.clone(),
+                    template,
+                    spec,
+                    enabled: disabled.then_some(false),
+                })
+                .await?;
+            show(&created)?;
+            if !cli.json {
+                println!(
+                    "\nIf this provider needs a key, store it with: homebase provider set-key {name}"
+                );
+            }
+        }
+        ProviderCmd::Update { name, spec } => {
+            if spec.is_empty() {
+                bail!("nothing to change; see `homebase provider update --help`");
+            }
+            let current = client.provider(&name).await?;
+            let spec = spec.apply(current.spec)?;
+            let request = UpdateProvider {
+                spec: Some(spec),
+                enabled: None,
+            };
+            show(&client.update_provider(&name, &request).await?)?;
+        }
+        ProviderCmd::SetKey { name } => {
+            // Fail before prompting if the provider does not exist.
+            client.provider(&name).await?;
+            let key = read_secret(&format!("API key for {name} (input is hidden): "))?;
+            let updated = client.set_key(&name, &key).await?;
+            drop(key);
+            show(&updated)?;
+        }
+        ProviderCmd::ClearKey { name } => show(&client.clear_key(&name).await?)?,
+        ProviderCmd::Enable { name } => {
+            show(&client.update_provider(&name, &set_enabled(true)).await?)?
+        }
+        ProviderCmd::Disable { name } => {
+            show(&client.update_provider(&name, &set_enabled(false)).await?)?
+        }
+        ProviderCmd::Remove { name } => {
+            client.remove_provider(&name).await?;
+            if !cli.json {
+                println!("removed {name}");
+            }
+        }
+        ProviderCmd::Models { name, refresh } => {
+            let models = client.models(&name, refresh).await?;
+            if cli.json {
+                return print_json(&models);
+            }
+            for model in &models.models {
+                println!("{model}");
+            }
+            eprintln!(
+                "{} model(s) from {name}, {} {}",
+                models.models.len(),
+                if models.cached {
+                    "cached at"
+                } else {
+                    "fetched at"
+                },
+                when(models.fetched_at)
+            );
+        }
+        ProviderCmd::Price(args) => return ledger_cli::price(cli, args).await,
+        ProviderCmd::Test { name } => {
+            let names = match name {
+                Some(name) => vec![name],
+                None => client
+                    .providers()
+                    .await?
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect(),
+            };
+            let mut results = Vec::new();
+            for name in names {
+                results.push(client.test(&name).await?);
+            }
+            if cli.json {
+                return print_json(&results);
+            }
+            let rows: Vec<Vec<String>> = results
+                .iter()
+                .map(|r| {
+                    vec![
+                        r.provider.clone(),
+                        if r.ok { "ok" } else { "FAILED" }.to_owned(),
+                        r.status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        format!("{} ms", r.latency_ms),
+                        match (&r.error, r.models) {
+                            (Some(error), _) => error.clone(),
+                            (None, Some(n)) => format!("{n} model(s)"),
+                            (None, None) => String::new(),
+                        },
+                    ]
+                })
+                .collect();
+            table(&["PROVIDER", "RESULT", "HTTP", "TIME", "DETAIL"], &rows);
+            if results.iter().any(|r| !r.ok) {
+                bail!("at least one provider failed its test");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
+    let client = connect(cli)?;
+    match command {
+        ClientCmd::List => {
+            let clients = client.clients().await?;
+            if cli.json {
+                return print_json(&clients);
+            }
+            if clients.is_empty() {
+                println!("No client keys. Create one with: homebase client add <name>");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = clients
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.name.clone(),
+                        c.role.to_string(),
+                        if c.prefix.is_empty() {
+                            "(config)".to_owned()
+                        } else {
+                            format!("{}...", c.prefix)
+                        },
+                        if c.created_at == 0 {
+                            "-".to_owned()
+                        } else {
+                            when(c.created_at)
+                        },
+                    ]
+                })
+                .collect();
+            table(&["NAME", "ROLE", "KEY", "CREATED"], &rows);
+        }
+        ClientCmd::Add { name, role } => {
+            let created = client.create_client(&CreateClient { name, role }).await?;
+            if cli.json {
+                return print_json(&created);
+            }
+            // The key goes to standard output alone, so it can be captured;
+            // everything else goes to standard error.
+            eprintln!(
+                "Created client key {:?} with the {} role. It is shown once:\n",
+                created.client.name, created.client.role
+            );
+            println!("{}", created.key);
+            eprintln!(
+                "\nGive it to a client as HOMEBASE_CLIENT_KEY, or wherever it asks for an API key."
+            );
+        }
+        ClientCmd::Remove { name } => {
+            client.remove_client(&name).await?;
+            if !cli.json {
+                println!("removed {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn status(cli: &Cli) -> Result<()> {
+    let client = connect(cli)?;
+    let status = client.status().await?;
+    if cli.json {
+        return print_json(&status);
+    }
+    println!(
+        "homebase {} (admin API v{})",
+        status.version, status.api_version
+    );
+    println!("  reached at:   {}", client.endpoint());
+    println!("  listening on: {}", status.listen);
+    println!("  up for:       {} s", status.uptime_secs);
+    println!(
+        "  providers:    {} ({} enabled)",
+        status.providers, status.providers_enabled
+    );
+    println!("  client keys:  {}", status.clients);
+    println!(
+        "  inference:    {}",
+        if status.open_access {
+            "open on loopback (no client key exists)"
+        } else if status.clients == 0 {
+            "REFUSED: no client key exists and the listener is not loopback-only"
+        } else {
+            "needs a client key"
+        }
+    );
+    println!("  master key:   {}", status.master_key_source);
+    if !status.persistent {
+        println!("  registry:     in memory (lost on exit)");
+    }
+    Ok(())
+}
+
+async fn follow_events(cli: &Cli) -> Result<()> {
+    let mut events = connect(cli)?.events(None).await?;
+    eprintln!("following events; press Ctrl-C to stop");
+    while let Some(event) = events.next().await {
+        let event = event?;
+        if cli.json {
+            println!("{}", serde_json::to_string(&event)?);
+        } else {
+            let text = match &event.kind {
+                EventKind::ProviderChanged { name, change } => {
+                    format!("provider {name}: {change:?}")
+                }
+                EventKind::ClientChanged { name, change } => {
+                    format!("client key {name}: {change:?}")
+                }
+                EventKind::RequestFinished(r) => {
+                    format!(
+                        "{} {}{} -> {} ({} bytes, {} ms{}) client={}",
+                        r.method,
+                        r.provider,
+                        r.path,
+                        r.status,
+                        r.bytes,
+                        r.ms,
+                        if r.completed { "" } else { ", cut short" },
+                        r.client
+                    ) + &match r.usage.as_ref().map(homebase_app_state::format::usage) {
+                        Some(usage) if !usage.is_empty() => format!(" [{usage}]"),
+                        _ => String::new(),
+                    }
+                }
+                EventKind::BalanceChanged { provider } => format!("balance of {provider} updated"),
+                EventKind::Reset => "events were missed; state may have changed".to_owned(),
+            };
+            println!("{:>6}  {text}", event.seq);
+        }
+        std::io::stdout().flush().ok();
+    }
+    Ok(())
+}
+
+async fn run(mut cli: Cli) -> Result<()> {
+    let command = cli
+        .command
+        .take()
+        .unwrap_or(Cmd::Serve(ServeArgs::default()));
+    let cli = &cli;
+    if !matches!(command, Cmd::Serve(_)) {
+        // A command whose output is piped into `head` should end quietly when
+        // the reader goes away. The daemon keeps Rust's default (ignore), so
+        // a client that disconnects mid-stream cannot kill it.
+        // SAFETY: setting a signal disposition before any output is written.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match command {
+        Cmd::Serve(args) => serve(cli, &args).await,
+        Cmd::Check => check(cli),
+        Cmd::Service(command) => service_command(cli, &command),
+        Cmd::Tui => homebase::tui::run(connect(cli)?).await,
+        Cmd::Doctor => doctor::run(cli).await,
+        Cmd::Tailnet(command) => tailnet_cli::run(cli, &command).await,
+        Cmd::Provider(command) => provider(cli, command).await,
+        Cmd::Client(command) => client_keys(cli, command).await,
+        Cmd::Status => status(cli).await,
+        Cmd::Events => follow_events(cli).await,
+        Cmd::Usage(args) => ledger_cli::usage(cli, args).await,
+        Cmd::Balance { command } => ledger_cli::balance(cli, command).await,
+        Cmd::Templates => {
+            let templates = connect(cli)?.templates().await?;
+            if cli.json {
+                return print_json(&templates);
+            }
+            let rows: Vec<Vec<String>> = templates
+                .iter()
+                .map(|t| {
+                    vec![
+                        t.id.clone(),
+                        t.display_name.clone(),
+                        surfaces(&t.spec),
+                        t.docs_url.clone().unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            table(&["ID", "NAME", "SURFACES", "DOCS"], &rows);
+            Ok(())
+        }
+        Cmd::Connect {
+            provider,
+            harness,
+            gateway_url,
+        } => {
+            let mut config = connect(cli)?
+                .client_config(&provider, gateway_url.as_deref())
+                .await?;
+            if let Some(harness) = &harness {
+                config.snippets.retain(|s| &s.harness == harness);
+                if config.snippets.is_empty() {
+                    bail!(
+                        "{provider} has no settings for {harness:?}: it lacks the API surface that harness speaks"
+                    );
+                }
+            }
+            if cli.json {
+                return print_json(&config);
+            }
+            for snippet in &config.snippets {
+                println!("# {}\n{}", snippet.title, snippet.content);
+            }
+            for note in &config.notes {
+                eprintln!("note: {note}");
+            }
+            Ok(())
+        }
+        Cmd::Audit { limit } => {
+            let entries = connect(cli)?.audit(limit).await?;
+            if cli.json {
+                return print_json(&entries);
+            }
+            let rows: Vec<Vec<String>> = entries
+                .iter()
+                .map(|e| {
+                    vec![
+                        when(e.ts),
+                        e.actor.clone(),
+                        e.action.clone(),
+                        e.target.clone(),
+                        if e.detail.is_null() {
+                            String::new()
+                        } else {
+                            e.detail.to_string()
+                        },
+                    ]
+                })
+                .collect();
+            table(&["WHEN", "WHO", "ACTION", "TARGET", "DETAIL"], &rows);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service installation
+// ---------------------------------------------------------------------------
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The first word starting with a digit in a command's output: the version,
+/// for the tools asked here (`systemd 255 (...)`, `1.104.6`).
+fn tool_version(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+fn systemd_version() -> Option<u32> {
+    tool_version("systemctl", &["--version"])?.parse().ok()
+}
+
+fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
+    let exe = std::env::current_exe().context("finding this program's own path")?;
+    let (args, action) = match command {
+        ServiceCmd::Print(args) => (args, "print"),
+        ServiceCmd::Install(args) => (args, "install"),
+        ServiceCmd::Uninstall(args) => (args, "uninstall"),
+    };
+    let mut out = std::io::stdout();
+
+    if cfg!(target_os = "linux") {
+        if action == "print" {
+            print!(
+                "{}",
+                service::systemd_unit(systemd_version().is_none_or(|v| v >= 250))
+            );
+            return Ok(());
+        }
+        if !args.dry_run && !is_root() {
+            bail!(
+                "installing a system service needs root; run: sudo homebase service {action}\n(add --dry-run to see what it would do)"
+            );
+        }
+        let plan = if action == "install" {
+            service::systemd_install(&service::SystemdFacts {
+                exe,
+                systemd_version: systemd_version(),
+                has_systemd_creds: tool_version("systemd-creds", &["--version"]).is_some(),
+                credential_exists: Path::new(service::ENCRYPTED_CREDENTIAL).exists(),
+                plain_key_exists: Path::new(service::PLAIN_KEY_FILE).exists(),
+            })?
+        } else {
+            service::systemd_uninstall()
+        };
+        return service::execute(&plan, args.dry_run, &mut out);
+    }
+
+    if cfg!(target_os = "macos") {
+        if args.system && !args.dry_run && !is_root() && action != "print" {
+            bail!("a boot-time service needs root; run: sudo homebase service {action} --system");
+        }
+        let run_as = env("SUDO_USER").or_else(|| env("USER"));
+        let home = match (&run_as, args.system) {
+            (Some(user), true) => PathBuf::from(format!("/Users/{user}")),
+            _ => env("HOME").map(PathBuf::from).context("HOME is not set")?,
+        };
+        let facts = service::LaunchdFacts {
+            exe,
+            config: config_path(cli).map(|p| std::path::absolute(&p).unwrap_or(p)),
+            home,
+            // SAFETY: getuid has no preconditions and cannot fail.
+            uid: unsafe { libc::getuid() },
+            system: args.system,
+            run_as,
+        };
+        let plan = match action {
+            "uninstall" => service::launchd_uninstall(&facts),
+            _ => service::launchd_install(&facts)?,
+        };
+        if action == "print" {
+            for step in &plan.steps {
+                if let service::Step::WriteFile { contents, .. } = step {
+                    print!("{contents}");
+                }
+            }
+            return Ok(());
+        }
+        return service::execute(&plan, args.dry_run, &mut out);
+    }
+
+    bail!("service installation is supported on Linux (systemd) and macOS (launchd)")
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            let text = format!("{e:#}");
+            if text.contains("could not reach the gateway") && text.contains("ermission denied") {
+                eprintln!(
+                    "hint: the admin socket is open to root and the homebase group; use sudo, or run: sudo usermod -aG homebase \"$USER\" and log in again"
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn formats_timestamps() {
+        assert_eq!(when(0), "1970-01-01 00:00:00Z");
+        assert_eq!(when(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(when(1_798_070_400), "2026-12-24 00:00:00Z");
+    }
+
+    #[test]
+    fn url_options_lay_over_an_existing_description() {
+        let args = SpecArgs {
+            openai_url: Some("https://new/v1".into()),
+            responses_url: Some("https://new/r".into()),
+            first_byte_timeout: Some(1200.0),
+            ..SpecArgs::default()
+        };
+        let existing = ProviderSpec {
+            openai: Some(SurfaceSpec {
+                extra_paths: vec!["files".into()],
+                ..SurfaceSpec::new("https://old/v1")
+            }),
+            anthropic: Some(SurfaceSpec::new("https://old/anthropic")),
+            idle_timeout_secs: Some(60.0),
+            ..ProviderSpec::default()
+        };
+        let spec = args.apply(existing).unwrap();
+        let openai = spec.openai.unwrap();
+        assert_eq!(openai.base_url, "https://new/v1");
+        assert_eq!(openai.responses_base_url.as_deref(), Some("https://new/r"));
+        assert_eq!(openai.extra_paths, ["files"]);
+        assert_eq!(spec.anthropic.unwrap().base_url, "https://old/anthropic");
+        assert_eq!(spec.first_byte_timeout_secs, Some(1200.0));
+        assert_eq!(spec.idle_timeout_secs, Some(60.0));
+
+        let orphan = SpecArgs {
+            responses_url: Some("https://x".into()),
+            ..SpecArgs::default()
+        };
+        assert!(orphan.apply(ProviderSpec::default()).is_err());
+    }
+}

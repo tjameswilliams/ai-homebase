@@ -1,0 +1,16 @@
+display_name = "Z.ai"
+docs_url = "https://docs.z.ai"
+needs_key = true
+notes = [
+    "Each format lives under a different base path.",
+    "Z.ai issues separate keys for standard, coding-plan and team use. Whether a standard key works on the Responses and Anthropic bases has not been verified.",
+    "Some failures come back as HTTP 200 with success=false in the body.",
+]
+
+[spec.openai]
+base_url = "https://api.z.ai/api/paas/v4"
+responses_base_url = "https://api.z.ai/api/v1"
+
+[spec.anthropic]
+base_url = "https://api.z.ai/api/anthropic"
+auth = "both"

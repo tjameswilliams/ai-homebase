@@ -1,0 +1,34 @@
+//! homebase: a self-hosted passthrough gateway for inference providers.
+//!
+//! The data plane routes `/<provider>/...` to a registered provider, swaps the
+//! caller's gateway key for the provider's key, and forwards request and
+//! response bodies as untouched byte streams. The registry behind it lives in
+//! a small database and is managed through the admin API (`/api/v1`).
+
+pub mod admin;
+pub mod balance;
+mod body;
+mod clientcfg;
+pub mod config;
+pub mod crypto;
+pub mod events;
+pub mod gateway;
+mod ledger;
+pub mod lifecycle;
+pub mod paths;
+mod proxy;
+pub mod route;
+pub mod secret;
+pub mod server;
+pub mod service;
+mod store;
+pub mod tailnet;
+pub mod templates;
+pub mod tui;
+mod unified;
+mod upstream;
+mod usage;
+
+pub use config::Config;
+pub use gateway::{Gateway, StateLocation};
+pub use server::serve;

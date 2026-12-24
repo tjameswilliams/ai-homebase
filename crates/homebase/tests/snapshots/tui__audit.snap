@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&model, 100, 16)"
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                        "
+"┌ Audit log (latest 3) · UTC ──────────────────────────────────────────────────────────────────────┐"
+"│  When             Who            What                 On             Detail                      │"
+"│> 2026-12-24 00:52 local-socket   client.create        macbook        {"role":"inference"}        │"
+"│  2026-12-24 00:50 ci             provider.disable     openai                                     │"
+"│  2026-12-22 00:58 local-socket   provider.key.set     deepseek       {"fingerprint":"a1b2c3d4"}  │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"┌ Entry 3 ─────────────────────────────────────────────────────────────────────────────────────────┐"
+"│ 6m ago · local-socket · client.create · macbook                                                  │"
+"│ {"role":"inference"}                                                                             │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                                    "
+" up/down move · tab next view · r reload · ? all keys · q quit                                      "

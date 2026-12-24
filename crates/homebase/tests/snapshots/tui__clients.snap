@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&model, 90, 16)"
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                           live "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status              "
+"┌ Client keys (2) ───────────────────────────────────────────────────────────────────────┐"
+"│  Name                                    Role       Key starts     Kept in   Created   │"
+"│> ci                                      read       hb_52ab…       config    40d ago   │"
+"│  macbook                                 inference  hb_c0de…       registry  3h ago    │"
+"│                                                                                        │"
+"│                                                                                        │"
+"│                                                                                        │"
+"│                                                                                        │"
+"│                                                                                        │"
+"│                                                                                        │"
+"│                                                                                        │"
+"└────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                          "
+" a new key · d remove · tab next view · ? all keys · q quit                               "

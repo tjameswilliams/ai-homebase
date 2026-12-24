@@ -1,0 +1,142 @@
+# homebase example configuration.
+#
+# This file is optional. Without it the gateway listens on 127.0.0.1:8787 and
+# providers are registered with `homebase provider add`. Use it to change the
+# gateway's own settings, or to declare providers and client keys in a file
+# instead: entries declared here are read-only through the API.
+#
+# The file never contains a key: each secret is named by an environment
+# variable (`*_env`) or a file path (`*_file`).
+#
+# Clients reach a provider at  http://<listen>/<provider-name>/...
+#   OpenAI-style clients:      base URL  http://127.0.0.1:8787/<name>/v1
+#   Anthropic-style clients:   base URL  http://127.0.0.1:8787/<name>
+# and authenticate with a gateway client key, never with a provider key.
+
+listen = "127.0.0.1:8787"
+
+# Where the registry database lives. Defaults to the service's state directory
+# under systemd, else a per-user directory.
+# state_dir = "/var/lib/homebase"
+
+# The local socket the CLI uses. Whoever can open it is an administrator.
+# admin_socket = "/run/homebase/homebase.sock"
+
+# The address clients use to reach the gateway, for the settings that
+# `homebase connect` prints (for example a Tailscale Serve name).
+# public_url = "https://gateway.example.ts.net"
+
+# How long the request log behind `homebase usage` is kept. It holds one line
+# per request (time, provider, client, path, status, model, token counts) and
+# never a prompt, an answer or a key. 0 keeps it for ever.
+# request_log_days = 90
+
+# Keys the gateway accepts from callers, as "Authorization: Bearer <key>" or
+# "x-api-key: <key>". Keys can also be created with `homebase client add`.
+# While no key exists at all, inference is open on loopback and refused on any
+# other listen address.
+[[clients]]
+name = "laptop"
+key_env = "HOMEBASE_CLIENT_KEY"        # at least 16 characters
+# role = "inference"                   # or "read", "operate", "admin"
+
+# The providers below match the built-in templates (`homebase templates`), so
+# `homebase provider add openai --template openai` registers the same thing.
+
+# --- OpenAI ------------------------------------------------------------------
+# Serves Chat Completions and Responses (including WebSocket mode). It has no
+# Anthropic-compatible endpoint.
+[providers.openai]
+api_key_env = "OPENAI_API_KEY"
+[providers.openai.openai]
+base_url = "https://api.openai.com/v1"
+
+# --- Anthropic ---------------------------------------------------------------
+[providers.anthropic]
+api_key_env = "ANTHROPIC_API_KEY"
+[providers.anthropic.anthropic]
+base_url = "https://api.anthropic.com"   # clients append /v1/messages
+
+# --- DeepSeek ----------------------------------------------------------------
+[providers.deepseek]
+api_key_env = "DEEPSEEK_API_KEY"
+[providers.deepseek.openai]
+base_url = "https://api.deepseek.com"    # no /v1 in DeepSeek's documented base
+[providers.deepseek.anthropic]
+base_url = "https://api.deepseek.com/anthropic"
+# Where the prepaid balance is read, with the provider's own key. It must be
+# at an address the key is already sent to.
+[providers.deepseek.balance]
+kind = "deepseek"
+url = "https://api.deepseek.com/user/balance"
+# Prices per million tokens, used to estimate what metered requests cost.
+# THESE FIGURES ARE PLACEHOLDERS: copy the provider's current price list.
+# "*" applies to every model without an entry of its own.
+[providers.deepseek.pricing]
+currency = "USD"
+[providers.deepseek.pricing.models."*"]
+input = "1.00"
+output = "2.00"
+cache_read = "0.10"                      # defaults to the input price
+
+# --- Moonshot (Kimi) ---------------------------------------------------------
+[providers.moonshot]
+api_key_env = "MOONSHOT_API_KEY"
+[providers.moonshot.openai]
+base_url = "https://api.moonshot.ai/v1"
+[providers.moonshot.anthropic]
+base_url = "https://api.moonshot.ai/anthropic"
+auth = "bearer"                          # Moonshot documents Bearer here
+
+# --- Z.ai --------------------------------------------------------------------
+# Each format lives under a different base path. Whether a standard
+# (non-coding-plan) key is accepted on the Responses and Anthropic bases is
+# implied by Z.ai's docs but was not verified with a real key.
+[providers.zai]
+api_key_env = "ZAI_API_KEY"
+[providers.zai.openai]
+base_url = "https://api.z.ai/api/paas/v4"
+responses_base_url = "https://api.z.ai/api/v1"
+[providers.zai.anthropic]
+base_url = "https://api.z.ai/api/anthropic"
+auth = "both"                            # sets Authorization and x-api-key
+
+# --- A local OpenAI-compatible server ----------------------------------------
+# Any model switcher or inference server that speaks the OpenAI API: no key,
+# and a long first-byte timeout because it may load a model on demand.
+[providers.local]
+first_byte_timeout_secs = 1200
+[providers.local.openai]
+base_url = "http://127.0.0.1:8100/v1"
+[providers.local.balance]
+kind = "none"                            # nothing to run out of
+
+# --- A provider with its own API shape ---------------------------------------
+# A raw surface forwards every path under the base URL, and can send the key in
+# any header.
+# [providers.voice]
+# api_key_env = "VOICE_API_KEY"
+# [providers.voice.raw]
+# base_url = "https://api.example.com"
+# auth = { header = "xi-api-key" }
+
+# Per-provider settings (all optional):
+#   connect_timeout_secs     = 10    TCP + TLS connection
+#   first_byte_timeout_secs  = 300   request sent -> response headers
+#   idle_timeout_secs        = 300   longest silence mid-stream; 0 disables
+# Balance (optional): [providers.<name>.balance]
+#   kind = "deepseek" | "moonshot" | "openrouter"   with  url = "https://..."
+#   kind = "none"                                    no balance to run out of
+#   kind = "json"   any JSON answer, read by JSON pointer:
+#     url         = "https://api.example.com/v1/credit"
+#     amount      = "/data/remaining"     where the figure is
+#     minus       = "/data/used"          optional: a figure to subtract
+#     currency    = "USD"                 or  currency_at = "/data/currency"
+#     scale       = "0.01"                optional: e.g. the figure is in cents
+#     auth        = "bearer"              as for a surface; default bearer
+#   Without this section the balance is "not known" until a starting balance
+#   is entered with `homebase balance set <name> <amount> <currency>`.
+# Per-surface settings (all optional):
+#   auth        = "bearer" | "x-api-key" | "both" | "none"
+#                 | { header = "name", scheme = "Token" }
+#   extra_paths = ["files"]          allow more path prefixes than the API's own

@@ -1,0 +1,15 @@
+display_name = "OpenRouter"
+docs_url = "https://openrouter.ai/docs"
+key_url = "https://openrouter.ai/settings/keys"
+needs_key = true
+notes = [
+    "Every answer carries what the request cost, so usage is costed without a price list.",
+    "On an organisation account the balance can only be read with a key an organisation admin created.",
+]
+
+[spec.openai]
+base_url = "https://openrouter.ai/api/v1"
+
+[spec.balance]
+kind = "openrouter"
+url = "https://openrouter.ai/api/v1/credits"

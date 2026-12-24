@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&model, 100, 16)"
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                        "
+"┌ Activity since this session connected (5) · UTC ─────────────────────────────────────────────────┐"
+"│  Time     Provider     Client       Request                     Status        Size      Took     │"
+"│> 00:51:13 deepseek     macbook      POST /anthropic/v1/messages 429           22.0 kB   1.6 s    │"
+"│  00:50:43              macbook      client key created                                           │"
+"│  00:50:13 openai                    provider disabled                                            │"
+"│  00:49:43 gpu-box      macbook      POST /v1/audio/speech       200 cut short 3.5 kB    620 ms   │"
+"│  00:49:13 deepseek     macbook      POST /v1/chat/completions   200           880 B     310 ms   │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                                    "
+" up/down move · tab next view · r reload · ? all keys · q quit                                      "

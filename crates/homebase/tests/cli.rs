@@ -1,0 +1,872 @@
+//! The real binary, end to end: start the daemon, manage it with the CLI over
+//! its admin socket, stop it, start it again and find everything still there.
+
+mod common;
+
+use std::io::Write;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use common::{UPSTREAM_KEY, spawn_mock};
+
+const BIN: &str = env!("CARGO_BIN_EXE_homebase");
+
+struct Daemon {
+    child: Child,
+    dir: PathBuf,
+    port: u16,
+}
+
+impl Daemon {
+    fn socket(dir: &Path) -> PathBuf {
+        dir.join("h.sock")
+    }
+
+    fn start(dir: &Path, port: u16, env: &[(&str, &str)]) -> Self {
+        let mut command = base_command(dir);
+        command
+            .args(["serve", "--state-dir"])
+            .arg(dir.join("state"))
+            .args(["--listen", &format!("127.0.0.1:{port}"), "--socket"])
+            .arg(Self::socket(dir))
+            .stderr(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("daemon.log"))
+                    .unwrap(),
+            ));
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let child = command.spawn().unwrap();
+        let daemon = Self {
+            child,
+            dir: dir.to_owned(),
+            port,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(Self::socket(dir)).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not start:\n{}",
+                daemon.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        daemon
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default()
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Ask the daemon to stop, as a service manager would, and wait for it.
+    fn stop(mut self) -> std::process::ExitStatus {
+        // SAFETY: sending a signal to a child process this test started.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon did not stop:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The binary, isolated from this machine's own homebase settings.
+fn base_command(dir: &Path) -> Command {
+    let mut command = Command::new(BIN);
+    command.current_dir(dir).stdin(Stdio::null());
+    for name in [
+        "HOMEBASE_CONFIG",
+        "HOMEBASE_SOCKET",
+        "HOMEBASE_URL",
+        "HOMEBASE_TOKEN",
+        "HOMEBASE_MASTER_KEY_FILE",
+        "NOTIFY_SOCKET",
+        "WATCHDOG_USEC",
+        "CREDENTIALS_DIRECTORY",
+        "STATE_DIRECTORY",
+        "RUNTIME_DIRECTORY",
+    ] {
+        command.env_remove(name);
+    }
+    command.env("HOMEBASE_STATE_DIR", dir.join("state"));
+    command
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    base_command(dir)
+        .arg("--socket")
+        .arg(Daemon::socket(dir))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn cli_with_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = base_command(dir)
+        .arg("--socket")
+        .arg(Daemon::socket(dir))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn ok(output: Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "command failed\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_manages_a_daemon_whose_state_survives_a_restart() {
+    let mock = spawn_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &[]);
+
+    // A fresh gateway: nothing registered, state created private.
+    assert!(ok(cli(dir, &["provider", "list"])).contains("No providers yet"));
+    assert_eq!(mode(&dir.join("state")), 0o700);
+    assert_eq!(mode(&dir.join("state/master.key")), 0o600);
+    assert_eq!(mode(&dir.join("state/homebase.db")), 0o600);
+    let status: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["status", "--json"]))).unwrap();
+    assert_eq!(status["open_access"], true);
+    assert_eq!(status["persistent"], true);
+    assert!(
+        status["master_key_source"]
+            .as_str()
+            .unwrap()
+            .starts_with("key file")
+    );
+
+    // Register a provider and give it a key on standard input.
+    let base = format!("http://{}/m", mock.addr);
+    let added = ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "m",
+            "--openai-url",
+            &base,
+            "--first-byte-timeout",
+            "45",
+        ],
+    ));
+    assert!(added.contains(&base) && added.contains("first byte 45 s"));
+    let keyed = cli_with_stdin(
+        dir,
+        &["provider", "set-key", "m"],
+        &format!("{UPSTREAM_KEY}\n"),
+    );
+    let shown = ok(keyed);
+    assert!(shown.contains("ends in leak") && shown.contains("fingerprint"));
+    assert!(!shown.contains(UPSTREAM_KEY));
+
+    // There is no way to pass a key on the command line.
+    let flag = cli(
+        dir,
+        &[
+            "provider",
+            "set-key",
+            "m",
+            "--key",
+            "sk-on-the-command-line",
+        ],
+    );
+    assert!(!flag.status.success());
+
+    let listed = ok(cli(dir, &["provider", "list"]));
+    assert!(listed.contains("NAME") && listed.contains("...leak") && listed.contains("registry"));
+    assert_eq!(
+        ok(cli(dir, &["provider", "models", "m"])),
+        "model-a\nmodel-b\n"
+    );
+    assert!(ok(cli(dir, &["provider", "test"])).contains("2 model(s)"));
+    assert!(ok(cli(dir, &["templates"])).contains("deepseek"));
+
+    // A template plus an override, then removal.
+    ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "ds",
+            "--template",
+            "deepseek",
+            "--idle-timeout",
+            "0",
+            "--disabled",
+        ],
+    ));
+    let ds: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["provider", "show", "ds", "--json"]))).unwrap();
+    assert_eq!(ds["template"], "deepseek");
+    assert_eq!(ds["enabled"], false);
+    assert_eq!(ds["spec"]["idle_timeout_secs"], 0.0);
+    assert_eq!(
+        ds["spec"]["anthropic"]["base_url"],
+        "https://api.deepseek.com/anthropic"
+    );
+    assert!(ok(cli(dir, &["provider", "remove", "ds"])).contains("removed ds"));
+
+    // A client key is printed once, alone on standard output.
+    let created = cli(dir, &["client", "add", "laptop", "--role", "admin"]);
+    let client_key = ok(created).trim().to_owned();
+    assert!(client_key.starts_with("hb_") && client_key.len() == 51);
+    let clients = ok(cli(dir, &["client", "list"]));
+    assert!(clients.contains("laptop") && clients.contains("admin"));
+    assert!(clients.contains(&client_key[..7]) && !clients.contains(&client_key));
+
+    // The same CLI works over HTTP with that key, and not without it.
+    let over_http = |token: Option<&str>| {
+        let mut command = base_command(dir);
+        command.args(["--url", &daemon.url(), "provider", "list"]);
+        if let Some(token) = token {
+            command.env("HOMEBASE_TOKEN", token);
+        }
+        command.output().unwrap()
+    };
+    assert!(ok(over_http(Some(&client_key))).contains("...leak"));
+    let refused = over_http(None);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("needs a client key"));
+
+    // Generated settings and a real request through the gateway.
+    let connect = ok(cli(
+        dir,
+        &[
+            "connect",
+            "m",
+            "--harness",
+            "curl",
+            "--gateway-url",
+            &daemon.url(),
+        ],
+    ));
+    assert!(connect.contains(&format!("{}/m/v1/models", daemon.url())));
+    let http = reqwest::Client::new();
+    let models_url = format!("{}/m/v1/models", daemon.url());
+    assert_eq!(http.get(&models_url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(&models_url)
+            .bearer_auth(&client_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let audit = ok(cli(dir, &["audit"]));
+    assert!(audit.contains("provider.set_key") && audit.contains("local-socket"));
+    assert!(!audit.contains(UPSTREAM_KEY) && !audit.contains(&client_key));
+
+    let doctor = cli(dir, &["doctor"]);
+    let report = ok(doctor);
+    assert!(report.contains("[ ok ] provider m: answered"), "{report}");
+    assert!(report.contains("0 failure(s)"), "{report}");
+
+    // The key is not on disk in plain text anywhere in the state directory.
+    for entry in std::fs::read_dir(dir.join("state")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            for secret in [UPSTREAM_KEY, client_key.as_str()] {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "{} contains a key in plain text",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    // Stop it the way a service manager does. It exits cleanly and removes
+    // its socket; the CLI then says the gateway is unreachable.
+    let port = daemon.port;
+    assert!(daemon.stop().success());
+    assert!(!Daemon::socket(dir).exists());
+    let down = cli(dir, &["status"]);
+    assert!(!down.status.success());
+    assert!(String::from_utf8_lossy(&down.stderr).contains("could not reach the gateway"));
+    assert!(!cli(dir, &["doctor"]).status.success());
+
+    // Start again on the same state: provider, key and client key are back.
+    let daemon = Daemon::start(dir, port, &[]);
+    assert!(ok(cli(dir, &["provider", "list"])).contains("...leak"));
+    let resp = http
+        .get(&models_url)
+        .bearer_auth(&client_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let listing: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(listing["data"][0]["id"], "model-b");
+    assert!(!daemon.log().contains(UPSTREAM_KEY) && !daemon.log().contains(&client_key));
+
+    // A second daemon on the same socket refuses to start.
+    let second = base_command(dir)
+        .args(["serve", "--state-dir"])
+        .arg(dir.join("state2"))
+        .args(["--listen", "127.0.0.1:0", "--socket"])
+        .arg(Daemon::socket(dir))
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already serving"));
+    assert!(daemon.stop().success());
+}
+
+#[test]
+fn the_daemon_reports_readiness_and_answers_the_watchdog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let notify_path = dir.join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let recv = || {
+        let mut buf = [0u8; 256];
+        let n = notify.recv(&mut buf).expect("no notification arrived");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+
+    let daemon = Daemon::start(
+        dir,
+        free_port(),
+        &[
+            ("NOTIFY_SOCKET", notify_path.to_str().unwrap()),
+            // 400 ms, so pings are due every 200 ms.
+            ("WATCHDOG_USEC", "400000"),
+        ],
+    );
+    assert_eq!(recv(), "READY=1");
+    let started = Instant::now();
+    assert_eq!(recv(), "WATCHDOG=1");
+    assert_eq!(recv(), "WATCHDOG=1");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "pings were late: {:?}",
+        started.elapsed()
+    );
+
+    let child = daemon.stop();
+    assert!(child.success());
+    let mut saw_stopping = false;
+    notify
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut buf = [0u8; 256];
+    while let Ok(n) = notify.recv(&mut buf) {
+        saw_stopping |= &buf[..n] == b"STOPPING=1";
+    }
+    assert!(
+        saw_stopping,
+        "the daemon did not announce that it was stopping"
+    );
+}
+
+#[test]
+fn a_dry_run_install_changes_nothing_and_never_prints_a_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = base_command(tmp.path())
+        .args(["service", "install", "--dry-run"])
+        .output()
+        .unwrap();
+    let text = ok(output);
+    assert!(
+        text.lines().filter(|l| l.starts_with("would ")).count() >= 3,
+        "{text}"
+    );
+    assert!(!text.lines().any(|l| l.starts_with("-> ")));
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("Library/LaunchAgents/homebase.gateway.plist"));
+        assert!(text.contains("launchctl bootstrap gui/"));
+    } else {
+        assert!(text.contains("/etc/systemd/system/homebase.service"));
+        assert!(text.contains("systemctl restart homebase.service"));
+    }
+    // No 64-character hexadecimal run: a generated master key is never shown
+    // by a dry run.
+    let longest_hex = text
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    assert!(longest_hex < 64);
+
+    // Without --dry-run and without root, a system install refuses to start.
+    if cfg!(target_os = "linux") {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let refused = base_command(tmp.path())
+                .args(["service", "install"])
+                .output()
+                .unwrap();
+            assert!(!refused.status.success());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_launchd_job_is_a_valid_property_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plist = ok(base_command(tmp.path())
+        .args(["service", "print"])
+        .output()
+        .unwrap());
+    let path = tmp.path().join("job.plist");
+    std::fs::write(&path, &plist).unwrap();
+    let lint = Command::new("plutil")
+        .arg("-lint")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lint.stdout)
+    );
+    assert!(plist.contains("<string>serve</string>"));
+    assert!(plist.contains("<key>KeepAlive</key>"));
+}
+
+/// A stand-in `tailscale` command: answers the two queries from files and
+/// records every change it is asked to make.
+fn fake_tailscale(dir: &Path, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let status = serde_json::json!({
+        "Version": version,
+        "BackendState": "Running",
+        "CertDomains": ["box.example.ts.net"],
+        "Self": { "DNSName": "box.example.ts.net." },
+    });
+    std::fs::write(dir.join("ts-status.json"), status.to_string()).unwrap();
+    // Port 443 already belongs to another application.
+    let busy = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8300"}}}}}"#;
+    std::fs::write(dir.join("ts-serve.json"), busy).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+D="{dir}"
+case "$*" in
+  "status --json") cat "$D/ts-status.json" ;;
+  "serve status --json") cat "$D/ts-serve.json" ;;
+  "serve --bg --https="*)
+    echo "$*" >> "$D/ts-calls"
+    port=$(echo "$3" | cut -d= -f2)
+    printf '{{"TCP":{{"443":{{"HTTPS":true}},"%s":{{"HTTPS":true}}}},"Web":{{"box.example.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:8300"}}}}}},"box.example.ts.net:%s":{{"Handlers":{{"/":{{"Proxy":"%s"}}}}}}}}}}' "$port" "$port" "$4" > "$D/ts-serve.json" ;;
+  "serve --https="*" off")
+    echo "$*" >> "$D/ts-calls"
+    printf '%s' '{busy}' > "$D/ts-serve.json" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+        dir = dir.display(),
+        busy = busy,
+    );
+    let path = bin.join("tailscale");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn tailnet_setup_forwards_serve_to_the_gateway_and_refuses_when_unsafe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let port = free_port();
+    let daemon = Daemon::start(dir, port, &[]);
+    let bin = fake_tailscale(dir, "1.104.6-t3b273a64c");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let tailnet = |args: &[&str]| {
+        base_command(dir)
+            .env("PATH", &path)
+            .arg("--socket")
+            .arg(Daemon::socket(dir))
+            .arg("tailnet")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let calls = || std::fs::read_to_string(dir.join("ts-calls")).unwrap_or_default();
+    let stderr = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let port_text = port.to_string();
+    let url = format!("https://box.example.ts.net:{port}");
+
+    // With no client key the tailnet would have nothing to authenticate with.
+    let refused = tailnet(&["setup", "--no-check"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("no client key exists"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(calls(), "");
+    assert!(ok(tailnet(&["status"])).contains("Exposed:    no"));
+
+    ok(cli(dir, &["client", "add", "laptop"]));
+
+    // A dry run changes nothing.
+    let dry = ok(tailnet(&["setup", "--dry-run"]));
+    assert!(dry.contains(&format!(
+        "would run: {}/tailscale serve --bg --https={port} http://127.0.0.1:{port}",
+        bin.display()
+    )));
+    assert_eq!(calls(), "");
+
+    // A port in use by something else is left alone.
+    let taken = tailnet(&["setup", "--https-port", "443", "--no-check"]);
+    assert!(!taken.status.success());
+    assert!(stderr(&taken).contains("already uses HTTPS port 443"));
+    assert_eq!(calls(), "");
+
+    // The real thing: one Serve command, and the gateway learns its address.
+    let done = ok(tailnet(&["setup", "--no-check"]));
+    assert!(done.contains(&url), "{done}");
+    assert_eq!(
+        calls(),
+        format!("serve --bg --https={port} http://127.0.0.1:{port}\n")
+    );
+    let status = ok(tailnet(&["status"]));
+    assert!(status.contains(&format!("Exposed:    {url}")), "{status}");
+    assert!(
+        status.contains(&format!("Clients are told: {url}")),
+        "{status}"
+    );
+
+    // Running it again is harmless.
+    let again = ok(tailnet(&["setup", "--no-check"]));
+    assert!(again.contains("already forwards"));
+    assert_eq!(calls().lines().count(), 1);
+
+    // Remove undoes both halves.
+    let removed = ok(tailnet(&["remove"]));
+    assert!(removed.contains("no longer reaches the gateway"));
+    assert_eq!(
+        calls().lines().last().unwrap(),
+        format!("serve --https={port_text} off")
+    );
+    let status = ok(tailnet(&["status"]));
+    assert!(status.contains("Exposed:    no"));
+    assert!(status.contains("(this machine only)"));
+    assert!(!tailnet(&["remove"]).status.success());
+
+    // An old Tailscale is refused before anything is changed.
+    fake_tailscale(dir, "1.102.4");
+    let old = tailnet(&["setup", "--no-check"]);
+    assert!(!old.status.success());
+    assert!(stderr(&old).contains("older than 1.104.4"));
+    assert_eq!(calls().lines().count(), 2);
+    assert!(daemon.stop().success());
+}
+
+fn fails(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "command succeeded\nstdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The line of a printed table that starts with `name`.
+fn row<'a>(table: &'a str, name: &str) -> &'a str {
+    table
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name))
+        .unwrap_or_else(|| panic!("no row {name:?} in:\n{table}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_balances_and_prices_from_the_command_line() {
+    let mock = spawn_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &[]);
+    let base = format!("http://{}/metered", mock.addr);
+    let balance_url = format!("http://{}/m/balance", mock.addr);
+
+    // Nothing yet.
+    assert!(ok(cli(dir, &["usage"])).contains("None went through the gateway"));
+    assert!(ok(cli(dir, &["balance"])).contains("No providers yet"));
+    assert!(ok(cli(dir, &["usage", "--requests"])).contains("The request log is empty"));
+
+    // A provider that reports its balance, and one that does not.
+    let added = ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "m",
+            "--openai-url",
+            &base,
+            "--balance",
+            "deepseek",
+            "--balance-url",
+            &balance_url,
+        ],
+    ));
+    assert!(
+        added.contains(&format!("balance:  read from {balance_url} (deepseek)")),
+        "{added}"
+    );
+    ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "other",
+            "--raw-url",
+            "https://other.example",
+        ],
+    ));
+    assert!(
+        ok(cli(dir, &["provider", "show", "other"]))
+            .contains("balance:  not reported by the provider")
+    );
+    // Without a key nothing is asked, and the command says why and fails.
+    let refused = cli(dir, &["balance", "refresh", "m"]);
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("no key is stored"));
+    assert!(fails(refused).contains("could not be read"));
+    ok(cli_with_stdin(
+        dir,
+        &["provider", "set-key", "m"],
+        &format!("{UPSTREAM_KEY}\n"),
+    ));
+
+    let refreshed = ok(cli(dir, &["balance", "refresh"]));
+    assert!(row(&refreshed, "m").contains("7.50 USD"), "{refreshed}");
+    assert!(
+        row(&refreshed, "m").contains("from provider"),
+        "{refreshed}"
+    );
+    assert!(!refreshed.contains("other"), "{refreshed}");
+    let listed = ok(cli(dir, &["balance"]));
+    assert!(row(&listed, "m").contains("7.50 USD"), "{listed}");
+    assert!(row(&listed, "other").contains("not known"), "{listed}");
+    assert!(
+        fails(cli(dir, &["balance", "refresh", "other"]))
+            .contains("has no balance address to read")
+    );
+
+    // A starting balance makes an estimate, and is labelled as one.
+    let set = ok(cli(dir, &["balance", "set", "other", "25", "usd"]));
+    assert!(row(&set, "other").contains("~25.00 USD est."), "{set}");
+    assert!(row(&set, "other").contains("estimate"), "{set}");
+    assert!(
+        fails(cli(dir, &["balance", "set", "m", "5", "USD"]))
+            .contains("has its own balance setting")
+    );
+    assert!(fails(cli(dir, &["balance", "set", "other", "lots", "USD"])).contains("invalid value"));
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["balance", "--json"]))).unwrap();
+    assert_eq!(json[0]["provider"], "m");
+    assert_eq!(json[0]["source"], "provider_api");
+    assert_eq!(json[0]["amounts"][0]["amount"], "7.5");
+    assert_eq!(json[1]["source"], "estimated");
+    assert_eq!(json[1]["estimate"]["anchor"]["amount"], "25");
+    let cleared = ok(cli(dir, &["balance", "clear", "other"]));
+    assert!(row(&cleared, "other").contains("not known"), "{cleared}");
+    assert!(fails(cli(dir, &["balance", "clear", "other"])).contains("has no starting balance"));
+
+    // Two metered requests.
+    let http = reqwest::Client::new();
+    for _ in 0..2 {
+        let answer = http
+            .post(format!("{}/m/v1/chat/completions", daemon.url()))
+            .json(&serde_json::json!({"model": "model-a"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+        answer.bytes().await.unwrap();
+    }
+    let mut usage = String::new();
+    for _ in 0..200 {
+        usage = ok(cli(dir, &["usage"]));
+        if usage.contains("TOTAL") && row(&usage, "TOTAL").split_whitespace().nth(1) == Some("2") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cells: Vec<&str> = row(&usage, "m").split_whitespace().collect();
+    // Provider, model, requests, failed, input, cached, output, cost.
+    assert_eq!(
+        cells,
+        ["m", "model-a", "2", "0", "400", "2.0k", "680", "-"],
+        "{usage}"
+    );
+    assert!(
+        usage.contains("2 request(s) have no price configured"),
+        "{usage}"
+    );
+
+    // Prices: per million tokens, kept exactly, and applied to what is logged.
+    let priced = ok(cli(
+        dir,
+        &[
+            "provider",
+            "price",
+            "m",
+            "model-a",
+            "--input",
+            "1000",
+            "--output",
+            "2000",
+            "--cache-read",
+            "100",
+        ],
+    ));
+    assert!(priced.contains("in USD per million tokens"), "{priced}");
+    let cells: Vec<&str> = row(&priced, "model-a").split_whitespace().collect();
+    assert_eq!(cells, ["model-a", "1000", "2000", "100", "-"]);
+    // A later change keeps what it does not mention.
+    let priced = ok(cli(
+        dir,
+        &[
+            "provider",
+            "price",
+            "m",
+            "model-a",
+            "--cache-write",
+            "1250.5",
+        ],
+    ));
+    let cells: Vec<&str> = row(&priced, "model-a").split_whitespace().collect();
+    assert_eq!(cells, ["model-a", "1000", "2000", "100", "1250.5"]);
+    assert!(ok(cli(dir, &["provider", "show", "m"])).contains("prices:   1 model(s), in USD"));
+    assert!(
+        fails(cli(dir, &["provider", "price", "m", "--input", "1"])).contains("name the model")
+    );
+    assert!(
+        fails(cli(dir, &["provider", "price", "m", "gone", "--remove"])).contains("no price for")
+    );
+
+    let usage = ok(cli(dir, &["usage", "--by", "provider"]));
+    // Each request: (200 x 1000 + 340 x 2000 + 1000 x 100) / 1,000,000 = 0.98.
+    let cells: Vec<&str> = row(&usage, "m").split_whitespace().collect();
+    assert_eq!(
+        cells,
+        ["m", "2", "0", "400", "2.0k", "680", "1.96", "USD"],
+        "{usage}"
+    );
+    assert!(!usage.contains("no price configured"), "{usage}");
+    assert!(usage.contains("It is an estimate, not a bill"), "{usage}");
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["usage", "--by", "model,client", "--json"]))).unwrap();
+    assert_eq!(json["rows"][0]["model"], "model-a");
+    assert_eq!(json["rows"][0]["client"], "-");
+    assert_eq!(json["total"]["cost"][0]["amount"], "1.96");
+    assert_eq!(json["total"]["cache_read_tokens"], 2000);
+
+    // Periods and filters.
+    assert!(ok(cli(dir, &["usage", "--provider", "other"])).contains("None went through"));
+    assert!(
+        ok(cli(
+            dir,
+            &["usage", "--since", "2020-01-01", "--until", "2020-02-01"]
+        ))
+        .contains("None went through")
+    );
+    assert!(
+        row(
+            &ok(cli(dir, &["usage", "--since", "today", "--by", "day"])),
+            "TOTAL"
+        )
+        .contains("1.96 USD")
+    );
+    assert!(fails(cli(dir, &["usage", "--since", "yesterday"])).contains("is not a time"));
+    assert!(fails(cli(dir, &["usage", "--by", "colour"])).contains("invalid value"));
+
+    // The log itself.
+    let log = ok(cli(dir, &["usage", "--requests", "1"]));
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert!(log.contains("POST /v1/chat/completions"), "{log}");
+    assert!(
+        log.contains("model-a") && log.contains("200 in, 340 out, 1.0k cached"),
+        "{log}"
+    );
+
+    // The estimate for a provider with a starting balance uses those prices.
+    ok(cli(dir, &["provider", "update", "m", "--no-balance"]));
+    assert!(row(&ok(cli(dir, &["balance"])), "m").contains("not known"));
+    let estimated = ok(cli(
+        dir,
+        &["balance", "set", "m", "10", "USD", "--at", "1h"],
+    ));
+    assert!(
+        row(&estimated, "m").contains("~8.04 USD est."),
+        "{estimated}"
+    );
+    assert!(
+        row(&estimated, "m").contains("less 1.96 metered over 2 request(s)"),
+        "{estimated}"
+    );
+
+    // All of it is still there after a restart: the log is written out on
+    // the way down.
+    let port = daemon.port;
+    assert!(daemon.stop().success());
+    let daemon = Daemon::start(dir, port, &[]);
+    let cells_after = ok(cli(dir, &["usage", "--by", "provider"]));
+    assert!(row(&cells_after, "m").contains("1.96 USD"), "{cells_after}");
+    assert!(row(&ok(cli(dir, &["balance"])), "m").contains("~8.04 USD est."));
+    assert!(!daemon.log().contains(UPSTREAM_KEY));
+    assert!(daemon.stop().success());
+}

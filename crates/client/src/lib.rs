@@ -1,0 +1,549 @@
+//! A typed client for the homebase admin API.
+//!
+//! It reaches the daemon over its admin unix socket (no key needed; file
+//! permissions decide who may connect) or over HTTP(S) with a client key.
+
+use std::path::PathBuf;
+
+use bytes::{Bytes, BytesMut};
+use homebase_api::{
+    AuditEntry, BalanceView, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
+    ErrorBody, Event, ModelsView, ProviderView, RequestRecord, SetAnchor, SetKey, Settings, Status,
+    TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
+};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+type HttpClient = hyper_util::client::legacy::Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The gateway answered with an error of its own.
+    #[error("{message}")]
+    Api {
+        status: StatusCode,
+        kind: String,
+        message: String,
+    },
+    #[error("could not reach the gateway at {endpoint}: {reason}")]
+    Connect { endpoint: String, reason: String },
+    #[error("the connection to the gateway failed: {0}")]
+    Transport(String),
+    #[error("the gateway sent something unexpected: {0}")]
+    Protocol(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    /// The daemon's admin socket.
+    Unix(PathBuf),
+    /// `http://host:port` or `https://host`, with a client key.
+    Http { base: String, token: Option<String> },
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Unix(path) => write!(f, "{}", path.display()),
+            Endpoint::Http { base, .. } => f.write_str(base),
+        }
+    }
+}
+
+pub struct Client {
+    endpoint: Endpoint,
+    http: Option<HttpClient>,
+}
+
+impl Client {
+    pub fn new(endpoint: Endpoint) -> Result<Self> {
+        let http = match &endpoint {
+            Endpoint::Unix(_) => None,
+            Endpoint::Http { .. } => {
+                let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| Error::Transport(e.to_string()))?
+                .with_native_roots()
+                .map_err(|e| Error::Transport(e.to_string()))?
+                .with_no_client_auth();
+                let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(tls)
+                    .https_or_http()
+                    .enable_http1()
+                    .build();
+                Some(
+                    hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                        .build(connector),
+                )
+            }
+        };
+        Ok(Self { endpoint, http })
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        accept: &'static str,
+        last_event_id: Option<u64>,
+    ) -> Result<Response<Incoming>> {
+        self.send_raw(
+            method,
+            &format!("/api/v1{path}"),
+            body,
+            accept,
+            last_event_id,
+        )
+        .await
+    }
+
+    /// Send a request to a path given in full.
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        accept: &'static str,
+        last_event_id: Option<u64>,
+    ) -> Result<Response<Incoming>> {
+        let mut builder = Request::builder().method(method).header("accept", accept);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        if let Some(id) = last_event_id {
+            builder = builder.header("last-event-id", id);
+        }
+        let body = Full::new(Bytes::from(body.unwrap_or_default()));
+        let connect_error = |reason: String| Error::Connect {
+            endpoint: self.endpoint.to_string(),
+            reason,
+        };
+
+        match &self.endpoint {
+            Endpoint::Unix(socket) => {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .map_err(|e| connect_error(e.to_string()))?;
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                        .await
+                        .map_err(|e| connect_error(e.to_string()))?;
+                tokio::spawn(connection);
+                let request = builder
+                    .uri(path)
+                    .header("host", "localhost")
+                    .body(body)
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                sender
+                    .send_request(request)
+                    .await
+                    .map_err(|e| Error::Transport(e.to_string()))
+            }
+            Endpoint::Http { base, token } => {
+                if let Some(token) = token {
+                    builder = builder.header("authorization", format!("Bearer {token}"));
+                }
+                let request = builder
+                    .uri(format!("{}{path}", base.trim_end_matches('/')))
+                    .body(body)
+                    .map_err(|e| Error::Protocol(format!("invalid gateway URL: {e}")))?;
+                let http = self.http.as_ref().expect("built with the endpoint");
+                http.request(request).await.map_err(|e| {
+                    if e.is_connect() {
+                        connect_error(e.to_string())
+                    } else {
+                        Error::Transport(e.to_string())
+                    }
+                })
+            }
+        }
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Option<T>> {
+        let response = self
+            .send(method, path, body, "application/json", None)
+            .await?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(api_error(status, &bytes));
+        }
+        if status == StatusCode::NO_CONTENT || bytes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| Error::Protocol(e.to_string()))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.call(Method::GET, path, None).await?.ok_or_else(empty)
+    }
+
+    async fn with_body<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let body = serde_json::to_vec(body).map_err(|e| Error::Protocol(e.to_string()))?;
+        self.call(method, path, Some(body)).await?.ok_or_else(empty)
+    }
+
+    // -- the API ------------------------------------------------------------
+
+    pub async fn status(&self) -> Result<Status> {
+        self.get("/status").await
+    }
+
+    pub async fn templates(&self) -> Result<Vec<TemplateView>> {
+        self.get("/templates").await
+    }
+
+    pub async fn providers(&self) -> Result<Vec<ProviderView>> {
+        self.get("/providers").await
+    }
+
+    pub async fn provider(&self, name: &str) -> Result<ProviderView> {
+        self.get(&format!("/providers/{name}")).await
+    }
+
+    pub async fn create_provider(&self, req: &CreateProvider) -> Result<ProviderView> {
+        self.with_body(Method::POST, "/providers", req).await
+    }
+
+    pub async fn update_provider(&self, name: &str, req: &UpdateProvider) -> Result<ProviderView> {
+        self.with_body(Method::PATCH, &format!("/providers/{name}"), req)
+            .await
+    }
+
+    pub async fn remove_provider(&self, name: &str) -> Result<()> {
+        self.call::<serde_json::Value>(Method::DELETE, &format!("/providers/{name}"), None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Store a provider key. This is the only call that sends one.
+    pub async fn set_key(&self, name: &str, key: &str) -> Result<ProviderView> {
+        let req = SetKey {
+            key: key.to_owned(),
+        };
+        self.with_body(Method::PUT, &format!("/providers/{name}/key"), &req)
+            .await
+    }
+
+    pub async fn clear_key(&self, name: &str) -> Result<ProviderView> {
+        self.call(Method::DELETE, &format!("/providers/{name}/key"), None)
+            .await?
+            .ok_or_else(empty)
+    }
+
+    pub async fn models(&self, name: &str, refresh: bool) -> Result<ModelsView> {
+        self.get(&format!("/providers/{name}/models?refresh={refresh}"))
+            .await
+    }
+
+    /// The balance of every provider, each labelled with where it came from.
+    pub async fn balances(&self) -> Result<Vec<BalanceView>> {
+        self.get("/balances").await
+    }
+
+    pub async fn balance(&self, name: &str) -> Result<BalanceView> {
+        self.get(&format!("/providers/{name}/balance")).await
+    }
+
+    /// Ask the provider for its balance now.
+    pub async fn refresh_balance(&self, name: &str) -> Result<BalanceView> {
+        self.call(
+            Method::POST,
+            &format!("/providers/{name}/balance/refresh"),
+            None,
+        )
+        .await?
+        .ok_or_else(empty)
+    }
+
+    /// Record a balance read off the provider's own site, to estimate from.
+    pub async fn set_anchor(&self, name: &str, anchor: &SetAnchor) -> Result<BalanceView> {
+        self.with_body(
+            Method::PUT,
+            &format!("/providers/{name}/balance/anchor"),
+            anchor,
+        )
+        .await
+    }
+
+    pub async fn clear_anchor(&self, name: &str) -> Result<BalanceView> {
+        self.call(
+            Method::DELETE,
+            &format!("/providers/{name}/balance/anchor"),
+            None,
+        )
+        .await?
+        .ok_or_else(empty)
+    }
+
+    /// Totals for the requests from `since` up to `until` (Unix seconds).
+    pub async fn usage(
+        &self,
+        since: i64,
+        until: i64,
+        provider: Option<&str>,
+        by: &[UsageBy],
+    ) -> Result<UsageReport> {
+        let by: Vec<&str> = by.iter().map(|b| b.as_str()).collect();
+        let mut path = format!("/usage?since={since}&until={until}&by={}", by.join(","));
+        if let Some(provider) = provider {
+            path.push_str("&provider=");
+            path.push_str(provider);
+        }
+        self.get(&path).await
+    }
+
+    /// The most recent requests in the gateway's log, newest first.
+    pub async fn requests(&self, limit: u32, provider: Option<&str>) -> Result<Vec<RequestRecord>> {
+        let mut path = format!("/requests?limit={limit}");
+        if let Some(provider) = provider {
+            path.push_str("&provider=");
+            path.push_str(provider);
+        }
+        self.get(&path).await
+    }
+
+    pub async fn test(&self, name: &str) -> Result<TestResult> {
+        self.call(Method::POST, &format!("/providers/{name}/test"), None)
+            .await?
+            .ok_or_else(empty)
+    }
+
+    pub async fn client_config(
+        &self,
+        name: &str,
+        gateway_url: Option<&str>,
+    ) -> Result<ClientConfig> {
+        let query = gateway_url
+            .map(|url| format!("?gateway_url={}", encode_query(url)))
+            .unwrap_or_default();
+        self.get(&format!("/providers/{name}/client-config{query}"))
+            .await
+    }
+
+    pub async fn clients(&self) -> Result<Vec<ClientView>> {
+        self.get("/clients").await
+    }
+
+    pub async fn create_client(&self, req: &CreateClient) -> Result<CreatedClient> {
+        self.with_body(Method::POST, "/clients", req).await
+    }
+
+    pub async fn remove_client(&self, name: &str) -> Result<()> {
+        self.call::<serde_json::Value>(Method::DELETE, &format!("/clients/{name}"), None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn settings(&self) -> Result<Settings> {
+        self.get("/settings").await
+    }
+
+    /// Set (or with `None`, clear) the address clients use to reach the gateway.
+    pub async fn set_public_url(&self, url: Option<&str>) -> Result<Settings> {
+        let body = Settings {
+            public_url: url.map(str::to_owned),
+            public_url_from_config: false,
+        };
+        self.with_body(Method::PUT, "/settings", &body).await
+    }
+
+    /// True when the gateway answers its health check. Needs no key.
+    pub async fn healthy(&self) -> bool {
+        match self
+            .send_raw(Method::GET, "/healthz", None, "*/*", None)
+            .await
+        {
+            Ok(response) => response.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
+        self.get(&format!("/audit?limit={limit}")).await
+    }
+
+    /// Subscribe to the event feed. Pass the sequence number of the last event
+    /// seen to be sent what was missed since.
+    pub async fn events(&self, last_seen: Option<u64>) -> Result<EventStream> {
+        let response = self
+            .send(Method::GET, "/events", None, "text/event-stream", last_seen)
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| Error::Transport(e.to_string()))?
+                .to_bytes();
+            return Err(api_error(status, &bytes));
+        }
+        Ok(EventStream {
+            body: response.into_body(),
+            buffer: BytesMut::new(),
+        })
+    }
+}
+
+fn empty() -> Error {
+    Error::Protocol("an empty response where a body was expected".into())
+}
+
+fn api_error(status: StatusCode, body: &[u8]) -> Error {
+    match serde_json::from_slice::<ErrorBody>(body) {
+        Ok(parsed) => Error::Api {
+            status,
+            kind: parsed.error.kind,
+            message: parsed.error.message,
+        },
+        Err(_) => Error::Api {
+            status,
+            kind: "unknown".into(),
+            message: format!("the gateway answered HTTP {}", status.as_u16()),
+        },
+    }
+}
+
+/// Percent-encode a query-string value.
+fn encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// The live event feed, decoded from Server-Sent Events.
+pub struct EventStream {
+    body: Incoming,
+    buffer: BytesMut,
+}
+
+impl EventStream {
+    /// The next event, or `None` when the gateway closes the feed.
+    pub async fn next(&mut self) -> Option<Result<Event>> {
+        loop {
+            while let Some(end) = find_blank_line(&self.buffer) {
+                let block = self.buffer.split_to(end);
+                if let Some(event) = parse_block(&block) {
+                    return Some(event);
+                }
+            }
+            match self.body.frame().await {
+                None => return None,
+                Some(Err(e)) => return Some(Err(Error::Transport(e.to_string()))),
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        self.buffer.extend_from_slice(data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The index just past the first blank line (`\n\n`) in `buffer`.
+fn find_blank_line(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(2).position(|w| w == b"\n\n").map(|i| i + 2)
+}
+
+/// One SSE block: the `data:` lines joined, parsed as an [`Event`]. Comment
+/// blocks (keep-alives) yield nothing.
+fn parse_block(block: &[u8]) -> Option<Result<Event>> {
+    let text = std::str::from_utf8(block).ok()?;
+    let data: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+        .collect();
+    if data.is_empty() {
+        return None;
+    }
+    Some(serde_json::from_str(&data.join("\n")).map_err(|e| Error::Protocol(e.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use homebase_api::EventKind;
+
+    #[test]
+    fn decodes_sse_blocks_and_skips_keep_alives() {
+        assert!(parse_block(b":\n\n").is_none());
+        let block = b"id: 3\nevent: reset\ndata: {\"seq\":3,\"ts_ms\":0,\"type\":\"reset\"}\n\n";
+        let event = parse_block(block).unwrap().unwrap();
+        assert_eq!(event.seq, 3);
+        assert_eq!(event.kind, EventKind::Reset);
+        assert!(parse_block(b"data: not json\n\n").unwrap().is_err());
+
+        assert_eq!(find_blank_line(b"a\n\nb"), Some(3));
+        assert_eq!(find_blank_line(b"a\nb"), None);
+    }
+
+    #[test]
+    fn query_values_are_encoded() {
+        assert_eq!(
+            encode_query("https://gw.example:8443/a b"),
+            "https%3A%2F%2Fgw.example%3A8443%2Fa%20b"
+        );
+    }
+
+    #[test]
+    fn gateway_errors_keep_their_type_and_message() {
+        let body = br#"{"error":{"type":"conflict","message":"already exists"}}"#;
+        let Error::Api {
+            status,
+            kind,
+            message,
+        } = api_error(StatusCode::CONFLICT, body)
+        else {
+            panic!("expected an API error")
+        };
+        assert_eq!(
+            (status, kind.as_str(), message.as_str()),
+            (StatusCode::CONFLICT, "conflict", "already exists")
+        );
+        assert!(matches!(
+            api_error(StatusCode::BAD_GATEWAY, b"<html>"),
+            Error::Api { .. }
+        ));
+    }
+}

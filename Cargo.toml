@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/api", "crates/app-state", "crates/client", "crates/homebase"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
