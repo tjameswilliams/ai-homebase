@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=homebase
+GenericName=Inference gateway
+Comment=Manage a homebase gateway: providers, keys, usage and approvals
+Exec=homebase-desktop
+Icon=homebase-desktop
+Terminal=false
+Categories=Network;
+Keywords=inference;gateway;proxy;api;
+StartupWMClass=homebase-desktop

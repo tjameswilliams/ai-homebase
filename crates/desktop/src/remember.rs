@@ -85,7 +85,16 @@ impl Keychain {
     const SERVICE: &str = "homebase-desktop";
 
     fn entry(url: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(Self::SERVICE, url).map_err(|e| e.to_string())
+        keyring::Entry::new(Self::SERVICE, url).map_err(|error| {
+            // The library reaches for the system's store once, and says only
+            // that it has none when that failed; this is why it failed.
+            match (&error, keyring::Entry::store_status()) {
+                (keyring::Error::NoDefaultStore, Err(why)) => {
+                    format!("this system's keychain could not be reached ({why})")
+                }
+                _ => error.to_string(),
+            }
+        })
     }
 }
 

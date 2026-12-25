@@ -55,12 +55,33 @@ $LINUX_INTEL
   def install
     bin.install "homebase"
     doc.install "README.md", "homebase.example.toml"
+    # The desktop window: an app on macOS, with its command beside the
+    # gateway's; a command with a desktop entry on Linux.
+    on_macos do
+      prefix.install "Homebase.app"
+      bin.install_symlink prefix/"Homebase.app/Contents/MacOS/homebase-desktop"
+    end
+    on_linux do
+      bin.install "homebase-desktop"
+      (share/"applications").install "homebase-desktop.desktop"
+      (share/"icons/hicolor/scalable/apps").install "homebase-desktop.svg"
+    end
   end
 
   def caveats
     install_service = "homebase service install                  # starts at login"
+    window = <<~EOS
+      The desktop window:
+        homebase-desktop
+      or as an app, which can be kept in the Dock once it is open:
+        open #{opt_prefix}/Homebase.app
+    EOS
     on_linux do
       install_service = "sudo #{opt_bin}/homebase service install  # starts at boot"
+      window = <<~EOS
+        The desktop window, which needs X11 or Wayland and OpenGL:
+          homebase-desktop
+      EOS
     end
     <<~EOS
       Try it in a terminal:
@@ -71,6 +92,8 @@ $LINUX_INTEL
       Run the same command after each upgrade, to restart the gateway on the
       new version.
 
+      #{window.chomp}
+
       Guide: $REPO#quick-start
     EOS
   end
@@ -79,6 +102,8 @@ $LINUX_INTEL
     assert_match version.to_s, shell_output("#{bin}/homebase --version")
     # Needs no running gateway: the launchd job or systemd unit it would install.
     assert_match "serve", shell_output("#{bin}/homebase service print")
+    # Needs no screen: it answers before it opens a window.
+    assert_match version.to_s, shell_output("#{bin}/homebase-desktop --version")
   end
 end
 EOF

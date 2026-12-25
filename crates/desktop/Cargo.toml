@@ -9,6 +9,29 @@ license = "MIT OR Apache-2.0"
 name = "homebase-desktop"
 path = "src/main.rs"
 
+# A package of its own, so that a server gets the gateway without a window
+# program. The libraries the window is drawn with are loaded when it starts,
+# which is why they are named here and not found by $auto.
+[package.metadata.deb]
+maintainer = "Tim Williams <tjameswilliams@users.noreply.github.com>"
+copyright = "2026 The homebase authors"
+section = "net"
+priority = "optional"
+extended-description = """\
+A window with the views and actions of the homebase terminal interface: \
+providers and their keys, balances, usage, client keys, activity, the audit \
+log and the changes waiting for approval. It manages a gateway on this \
+machine or, with a client key, one elsewhere."""
+depends = "$auto, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxcb1"
+suggests = "homebase, gnome-keyring | kwalletmanager"
+assets = [
+    ["target/release/homebase-desktop", "usr/bin/", "755"],
+    ["../../packaging/linux/homebase-desktop.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/icon/homebase.svg", "usr/share/icons/hicolor/scalable/apps/homebase-desktop.svg", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/homebase-desktop.png", "644"],
+    ["../../README.md", "usr/share/doc/homebase-desktop/", "644"],
+]
+
 [features]
 # Lets the tests render a picture of every view for a person to look at:
 #   cargo test -p homebase-desktop --features pictures -- --ignored pictures

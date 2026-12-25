@@ -43,7 +43,7 @@ Version 0.1. It runs on Linux and macOS.
 
 | Works and is tested | Planned |
 |---|---|
-| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop window in the release packages |
+| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | |
 | Provider registry, encrypted key store, client keys with roles | |
 | Usage metering, request log, prepaid balances | |
 | Command line, full-screen terminal interface, admin API | |
@@ -51,7 +51,7 @@ Version 0.1. It runs on Linux and macOS.
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
-| Desktop window with the views and actions of the terminal interface, built from source | |
+| Desktop window with the views and actions of the terminal interface, in the packages of releases after 0.4.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -115,19 +115,29 @@ sudo apt install homebase
 The repository's signing key has the fingerprint
 `CE59 A5EB 6C71 D621 009F  2193 1CF5 ED1B 2A3B 4F2C`.
 
-Both install the `homebase` command and nothing else: no service is started
+Both install the `homebase` command and start nothing: no service runs
 until you [ask for one](#running-as-a-service). `brew upgrade` and
 `apt upgrade` bring new versions.
 
+The [desktop window](#desktop-window) comes with releases after 0.4.0.
+Homebrew installs it with the gateway, as the `homebase-desktop` command
+and, on macOS, as `Homebase.app`. With apt it is a package of its own, so
+that a server gets the gateway without a window program:
+
+```bash
+sudo apt install homebase-desktop
+```
+
 **Anything else**: each
-[release](https://github.com/tjameswilliams/ai-homebase/releases) has the
-binary as a tarball for macOS and Linux (glibc 2.35 or later), on Intel and
-Arm. Or build it, with Rust 1.90 or later and a C compiler:
+[release](https://github.com/tjameswilliams/ai-homebase/releases) has both
+programs as a tarball for macOS and Linux (glibc 2.35 or later), on Intel
+and Arm. Or build them, with Rust 1.90 or later and a C compiler:
 
 ```bash
 git clone https://github.com/tjameswilliams/ai-homebase
 cd ai-homebase
 cargo install --locked --path crates/homebase   # installs the `homebase` command
+cargo install --locked --path crates/desktop    # installs `homebase-desktop`
 ```
 
 ## Quick start
@@ -479,8 +489,14 @@ The interface needs a window of at least 70 x 16.
 ## Desktop window
 
 ```bash
-cargo run --release -p homebase-desktop       # from a checkout of this repository
+homebase-desktop                              # installed with a release after 0.4.0
+cargo run --release -p homebase-desktop       # or from a checkout of this repository
 ```
+
+On macOS, Homebrew also installs it as `Homebase.app`, which
+`open "$(brew --prefix homebase)/Homebase.app"` starts and the Dock can
+keep; the release tarballs for macOS hold the same app. On Linux,
+`apt install homebase-desktop` adds it to the applications menu.
 
 A window with the views of the terminal interface: providers with their
 keys' last characters, balances and checks, usage by provider and model for
@@ -572,23 +588,30 @@ refuses is said at the bottom of the window.
 
 What to know before relying on it:
 
-- It is not in the release tarballs, the Debian package or the Homebrew
-  formula yet: build it from source, with `cargo install --path
-  crates/desktop` to keep it.
-- It was written and tried on macOS. On Linux it builds and its tests pass
-  in CI, but it has not been run there; it needs X11 or Wayland and OpenGL
-  libraries when it runs, and nothing extra to build.
-- A key kept in the macOS keychain belongs to the program that put it
-  there. A build from source is not signed, so after rebuilding macOS may
-  ask for your login password before it hands the key over; the form waits
-  for that. Keeping a key was tried against the real macOS keychain with a
-  made-up key, and not against a Linux keyring.
-- The tests drive the program's own window code against a running gateway,
-  without a window on a screen: they click and type through the tree a
-  screen reader gets, with a stand-in for the keychain. The program itself
-  was started against a real gateway and stayed up through a change, and
-  started with no gateway to find, but nobody has yet clicked through the
-  window on a screen.
+- The Mac app is signed ad hoc and not notarized: no Apple developer
+  account stands behind it. A copy that Homebrew installed, or that `tar`
+  unpacked in a terminal, opens normally. One that came through a browser
+  and Finder may be stopped by Gatekeeper until you allow it in System
+  Settings, under Privacy & Security.
+- A key kept in the macOS keychain belongs to the exact program that put it
+  there. Every release, and every build from source, is a different program
+  to macOS, so after an upgrade it may ask for your login password before
+  it hands the key over; the form waits for that.
+- On Linux the window needs X11 or Wayland and OpenGL; the Debian package
+  depends on the libraries for both. It was run under X11 with software
+  rendering on Ubuntu 24.04 (arm64), installed from its package, and
+  clicked and typed through there: the connect form, a check, switching a
+  provider off, the add dialog. It has not been run under Wayland, and not
+  on a Linux desktop a person sits at.
+- Keeping a key was tried with a made-up key against the real macOS
+  keychain and against GNOME Keyring on Ubuntu, not against KWallet. A
+  Linux session without a keyring service cannot keep one, and the form
+  says so.
+- The automated tests drive the program's own window code against a
+  running gateway without a window on a screen: they click and type through
+  the tree a screen reader gets, with a stand-in for the keychain. On
+  macOS the packaged app was opened and stayed up, but nobody has yet
+  clicked through the window there.
 
 ## Who may call it
 
@@ -995,7 +1018,7 @@ refuses.
 | `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
-| `packaging/` | the systemd unit, as generated by `service install`; the Debian package scripts, the apt repository builder and the Homebrew formula generator |
+| `packaging/` | the systemd unit, as generated by `service install`; the release build script, the Debian package scripts, the apt repository builder and the Homebrew formula generator; the window's icon, its Mac app bundle script and its Linux desktop entry |
 
 ## Contributing
 
@@ -1012,8 +1035,10 @@ Never put a real provider key in an issue, a test or a log excerpt.
 
 ## Releasing
 
-Set the new version in `crates/homebase/Cargo.toml`, run `cargo check` so
-that `Cargo.lock` follows, commit, then tag and push:
+Set the new version in every `crates/*/Cargo.toml`, in the `version` line
+and in the lines that name the other `homebase-*` crates (they are released
+together, and the build refuses a gateway and a window that differ). Run
+`cargo check` so that `Cargo.lock` follows, commit, then tag and push:
 
 ```bash
 git tag v0.2.0
@@ -1021,7 +1046,10 @@ git push origin main v0.2.0
 ```
 
 The [release workflow](.github/workflows/release.yml) builds the four
-targets with [`packaging/build-release.sh`](packaging/build-release.sh),
+targets with [`packaging/build-release.sh`](packaging/build-release.sh):
+for each, a tarball with the gateway and the desktop window (on macOS as
+`Homebase.app`, made by [`packaging/macos/bundle.sh`](packaging/macos/bundle.sh)),
+and on Linux the `homebase` and `homebase-desktop` Debian packages. It
 publishes a GitHub release, and writes the formula to
 [the tap](https://github.com/tjameswilliams/homebrew-tap). The
 [apt workflow](.github/workflows/apt-repo.yml) then rebuilds the apt

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build a signed apt repository from a directory of .deb files.
+# Build a signed apt repository from a directory of .deb files: the
+# homebase and homebase-desktop packages of each release.
 #
 # Usage: packaging/apt/build-repo.sh <deb-dir> <out-dir>
 #

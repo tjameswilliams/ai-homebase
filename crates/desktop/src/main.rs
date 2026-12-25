@@ -47,9 +47,17 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("could not start: {e}"))?;
     let _inside = runtime.enter();
 
+    // Drawn from packaging/icon/homebase.svg; shown where the system has no
+    // icon of its own for the program, as in the Dock for a bare binary.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .map_err(|e| format!("the window's icon could not be read: {e}"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("homebase")
+            // The name of the desktop entry the Linux packages install, so
+            // that the window is filed under it.
+            .with_app_id("homebase-desktop")
+            .with_icon(icon)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([760.0, 440.0]),
         ..Default::default()

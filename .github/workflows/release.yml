@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag v<version> builds every target, publishes a GitHub release
-# with the tarballs and the Debian packages, and updates the Homebrew tap.
+# with the tarballs and the Debian packages (the gateway's and the desktop
+# window's), and updates the Homebrew tap.
 # The apt repository is rebuilt by apt-repo.yml when this workflow finishes.
 #
 # Started by hand (Actions -> Release -> Run workflow) it only builds, and

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The homebase icon: a home plate, which is also a house, with a way
+     through it. The other sizes are drawn from this file by render.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b4a6f"/>
+      <stop offset="1" stop-color="#16263b"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#ground)"/>
+  <path d="M512 262 L744 452 V730 a24 24 0 0 1 -24 24 H304 a24 24 0 0 1 -24 -24 V452 Z"
+        fill="#f4f7fb" stroke="#f4f7fb" stroke-width="28" stroke-linejoin="round"/>
+  <path d="M402 520 H598 M540 452 L610 520 L540 588" fill="none" stroke="#1f3a5a"
+        stroke-width="44" stroke-linecap="round" stroke-linejoin="round" transform="translate(6 62)"/>
+</svg>
