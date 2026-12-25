@@ -3,7 +3,7 @@ source: crates/homebase/tests/tui.rs
 expression: screen
 ---
 " homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
-" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                        "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals          "
 "┌ Providers (4) ───────────────────────────────────────────────────────────────────────────────────┐"
 "│  Name                                              On  Key      Balance          Check      Reqs │"
 "│> deepseek                                          on  ...9f3c  12.34 USD        ok 412 ms  2    │"

@@ -971,3 +971,166 @@ fn editing_a_provider_keeps_its_balance_address_and_prices() {
     assert_eq!(spec.pricing, with_extras.spec.pricing);
     assert!(spec.openai.as_ref().unwrap().responses_base_url.is_some());
 }
+
+fn change(id: &str, state: homebase_api::PendingState, asked: i64) -> homebase_api::PendingChange {
+    use homebase_api::{Detail, PendingState};
+    homebase_api::PendingChange {
+        id: id.to_owned(),
+        action: "provider.remove".into(),
+        target: "deepseek".into(),
+        summary: format!("Remove the provider \"{id}\""),
+        details: vec![Detail {
+            label: "Stored key".into(),
+            value: "removed with it".into(),
+        }],
+        requested_by: "client:agent".into(),
+        requested_at: asked,
+        expires_at: asked + 86_400,
+        state,
+        approve_url: (state == PendingState::Pending)
+            .then(|| format!("https://gateway.example.ts.net/ui/approve/{id}")),
+        decided_at: (state != PendingState::Pending).then_some(asked + 60),
+        decided_by: (state != PendingState::Pending).then(|| "passkey:phone".to_owned()),
+        note: None,
+    }
+}
+
+#[test]
+fn a_change_kept_for_approval_is_shown_where_it_can_be_approved() {
+    use homebase_api::PendingState::{Approved, Denied, Pending};
+    let mut model = model_with(&["deepseek", "openai"]);
+    assert_eq!(Tab::ALL.len(), 7);
+    assert_eq!(Tab::ALL[6], Tab::Approvals);
+
+    // Waiting changes come first, newest first, then what was decided.
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Pending(vec![
+            change("old-approved", Approved, NOW - 5000),
+            change("older-waiting", Pending, NOW - 900),
+            change("ran-out", Pending, NOW - 90_000),
+            change("newer-waiting", Pending, NOW - 30),
+        ])),
+    );
+    let order: Vec<&str> = model.pending.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        order,
+        ["newer-waiting", "older-waiting", "old-approved", "ran-out"]
+    );
+    // One whose day ran out is not waiting, whatever the gateway said when
+    // it was loaded.
+    assert_eq!(model.waiting(), 2);
+    assert_eq!(
+        model.change_state(&model.pending[3]),
+        homebase_api::PendingState::Expired
+    );
+
+    // Removing a provider is confirmed, sent, and comes back held: the
+    // model goes to the change, which is not made.
+    act(&mut model, Action::Remove);
+    let commands = act(&mut model, Action::Confirm);
+    assert!(matches!(&commands[..], [Command::RemoveProvider(name)] if name == "deepseek"));
+    let commands = update(
+        &mut model,
+        Msg::Done(Outcome::Held(change("held-now", Pending, NOW))),
+    );
+    assert!(commands.iter().any(|c| matches!(c, Command::LoadPending)));
+    assert_eq!(model.tab, Tab::Approvals);
+    assert_eq!(model.selected_change().unwrap().id, "held-now");
+    assert_eq!(model.providers.len(), 2, "nothing was removed");
+    assert_eq!(model.waiting(), 3);
+    let notice = model.notice.as_ref().unwrap();
+    assert_eq!(notice.kind, NoticeKind::Info);
+    assert!(
+        notice.text.contains("waits for approval"),
+        "{}",
+        notice.text
+    );
+
+    // A dialog that was open for the request is closed, not left hanging.
+    model.modal = Some(Modal::Help);
+    update(
+        &mut model,
+        Msg::Done(Outcome::Held(change("held-now", Pending, NOW))),
+    );
+    assert!(model.modal.is_none());
+    assert_eq!(model.waiting(), 3, "the same change is not listed twice");
+
+    // A reload keeps the reader on the same change as rows move.
+    act(&mut model, Action::Down);
+    assert_eq!(model.selected_change().unwrap().id, "newer-waiting");
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Pending(vec![
+            change("held-now", Approved, NOW),
+            change("newer-waiting", Pending, NOW - 30),
+            change("another", Pending, NOW - 10),
+        ])),
+    );
+    assert_eq!(model.selected_change().unwrap().id, "newer-waiting");
+    assert_eq!(model.selected.approval, 1);
+
+    // The feed says approvals changed: the list is fetched again.
+    let commands = update(
+        &mut model,
+        Msg::Event(Event {
+            seq: 9,
+            ts_ms: 0,
+            kind: EventKind::ApprovalsChanged,
+        }),
+    );
+    assert!(commands.iter().any(|c| matches!(c, Command::LoadPending)));
+    assert!(commands.iter().any(|c| matches!(c, Command::LoadStatus)));
+
+    // While something waits, the list is refreshed each minute, so a change
+    // approved or expired elsewhere does not stay "waiting" here.
+    update(&mut model, Msg::Link(Link::Live));
+    let at = NOW + 60 - NOW % 60;
+    let commands = update(&mut model, Msg::Tick(at));
+    assert!(commands.iter().any(|c| matches!(c, Command::LoadPending)));
+    let commands = update(&mut model, Msg::Tick(at + 1));
+    assert!(!commands.iter().any(|c| matches!(c, Command::LoadPending)));
+
+    // Taking a waiting change back is asked about first.
+    assert!(act(&mut model, Action::Remove).is_empty());
+    assert_eq!(model.input_mode(), InputMode::Confirm);
+    assert!(act(&mut model, Action::Cancel).is_empty());
+    assert!(model.modal.is_none());
+    act(&mut model, Action::Remove);
+    let commands = act(&mut model, Action::Confirm);
+    assert!(matches!(&commands[..], [Command::WithdrawPending(id)] if id == "newer-waiting"));
+    update(
+        &mut model,
+        Msg::Done(Outcome::Withdrawn(change(
+            "newer-waiting",
+            Denied,
+            NOW - 30,
+        ))),
+    );
+    assert_eq!(model.waiting(), 1);
+    assert!(
+        model
+            .notice
+            .as_ref()
+            .unwrap()
+            .text
+            .starts_with("taken back")
+    );
+    // It moved down among the decided ones; the selection stayed on it.
+    assert_eq!(model.selected_change().unwrap().id, "newer-waiting");
+
+    // A change that is not waiting cannot be taken back, and nothing in
+    // this view adds, edits or approves.
+    assert!(act(&mut model, Action::Remove).is_empty());
+    assert!(model.modal.is_none());
+    for action in [Action::Add, Action::Edit, Action::SetKey, Action::Confirm] {
+        assert!(act(&mut model, action).is_empty());
+        assert!(model.modal.is_none());
+    }
+
+    // With nothing waiting, the minute's refresh is not asked for.
+    update(&mut model, Msg::Loaded(Loaded::Pending(Vec::new())));
+    assert_eq!(model.selected.approval, 0);
+    let commands = update(&mut model, Msg::Tick(at + 60));
+    assert!(!commands.iter().any(|c| matches!(c, Command::LoadPending)));
+}

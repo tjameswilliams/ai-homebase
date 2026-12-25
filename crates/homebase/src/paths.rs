@@ -8,6 +8,8 @@ use crate::config::Config;
 
 /// The admin socket of a system-wide install (`RuntimeDirectory=homebase`).
 pub const SYSTEM_SOCKET: &str = "/run/homebase/homebase.sock";
+/// The state directory of a system-wide install (`StateDirectory=homebase`).
+pub const SYSTEM_STATE_DIR: &str = "/var/lib/homebase";
 const SOCKET_NAME: &str = "homebase.sock";
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;

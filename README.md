@@ -45,7 +45,7 @@ Version 0.1. It runs on Linux and macOS.
 |---|---|
 | Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop app |
 | Provider registry, encrypted key store, client keys with roles | Status web page |
-| Usage metering, request log, prepaid balances | A view of waiting approvals in the terminal interface |
+| Usage metering, request log, prepaid balances | |
 | Command line, full-screen terminal interface, admin API | |
 | MCP server, so agents can read balances and usage and manage providers | |
 | Service installation (systemd, launchd), Tailscale Serve setup | |
@@ -449,14 +449,21 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 | 3 Client keys | names, roles and the first characters of each key | `a` create (the key is shown once), `d` remove |
 | 4 Activity | requests as they finish (with token counts in a wide window), and changes, since the interface was opened | |
 | 5 Audit log | who changed what, with the selected entry in full | |
-| 6 Status | version, uptime, addresses, open access, key storage | |
+| 6 Status | version, uptime, addresses, open access, key storage, whether approvals are on | |
+| 7 Approvals | changes waiting for a passkey, each with the page to approve it on, and what became of earlier ones | `d` take back a waiting change |
 
 In the Providers list an estimated balance is marked `~`, an old reading
 `old`, and the detail pane spells out where the figure comes from.
 
-`tab` or `1`-`6` switches view, `?` lists every key, `q` quits. Changes made
+`tab` or `1`-`7` switches view, `?` lists every key, `q` quits. Changes made
 elsewhere (the CLI, another terminal, the API) appear by themselves, because
 the interface follows the gateway's event feed.
+
+Once a passkey is enrolled, a change that has to wait for one is not made:
+the interface goes to the Approvals view and shows the address to open in a
+browser. The tab counts what is waiting, as in `7 Approvals (2)`, and a
+change approved or denied elsewhere moves down the list by itself. Nothing
+is approved from the terminal.
 
 A provider key typed or pasted into the key dialog is never drawn: the
 dialog shows only how many characters it holds. Removing a provider, a
@@ -527,9 +534,9 @@ interface, the admin API, the admin socket or an agent over MCP.
 | Enrolling or removing a passkey | The address clients are told to use |
 
 A change that waits is not made. The command line prints what was asked for
-and the page to approve it on, and exits with status 3; the admin API
-answers `202` with the same; an agent is told it is not done and to tell
-you. The page shows what would change, who asked and when. Approving asks
+and the page to approve it on, and exits with status 3; the terminal
+interface shows the same in its Approvals view; the admin API answers `202`
+with the same; an agent is told it is not done and to tell you. The page shows what would change, who asked and when. Approving asks
 for the passkey; the gateway checks the answer itself, for that one change,
 and only then makes it. A new `admin` client key is shown on that page, once,
 to whoever approved it. A change nobody approves in a day is given up.
@@ -540,13 +547,27 @@ homebase pending withdraw <id>   # take one back
 homebase passkey list
 homebase passkey add laptop      # waits for an existing passkey, then gives a link
 homebase passkey remove phone    # waits too; removing the last turns approvals off
+homebase passkey reset           # every passkey is lost: remove them all
 ```
 
 Enrol a second passkey on another device. If every passkey is lost, nothing
-that waits can be approved, and the way back is on the machine itself, as
-whoever owns the database: stop the gateway, run
-`sqlite3 homebase.db 'DELETE FROM passkeys'` in the state directory, and
-start it again.
+that waits can be approved, a passkey's own removal included. The way back
+is `homebase passkey reset`, on the machine the gateway runs on:
+
+```bash
+sudo homebase passkey reset      # a system install on Linux
+homebase passkey reset           # a gateway that runs as you
+```
+
+It does not ask the gateway, which could only answer that the change has to
+wait. It writes to the gateway's database, so it works for whoever may write
+that file and for nobody else: not for a client key, and not for a program
+that can only open the admin socket. It removes every passkey, gives up the
+changes that were waiting, and leaves a line in the audit log. The gateway
+need not be stopped. Approvals are off afterwards, until a passkey is
+enrolled again, at the old address or a new one. It asks before doing
+anything; `--yes` skips the question, and `--state-dir` names the folder
+when the gateway keeps its state somewhere unusual.
 
 What this does and does not protect:
 
@@ -554,9 +575,10 @@ What this does and does not protect:
   socket, from making these changes alone. It does not stop the changes in
   the right-hand column: such a program can still switch providers off or
   create a client key that spends money.
-- It does not stop a program that can write the database. On a Linux system
-  install that takes root or the `homebase` user. On an install that runs as
-  you, a program running as you can do it.
+- It does not stop a program that can write the database, which is also
+  what `homebase passkey reset` takes. On a Linux system install that is
+  root or the `homebase` user. On an install that runs as you, a program
+  running as you can do it.
 - A passkey answers only to the address it was enrolled at, so a page
   somewhere else cannot obtain an approval, and an answer cannot be used for
   another change or a second time.
@@ -565,8 +587,9 @@ What this does and does not protect:
   enrolling, then approving a moved address, a replaced key and an `admin`
   client key. It has not yet been tried from a phone, or at a tailnet
   HTTPS address.
-- The terminal interface says when a change is waiting and counts them on
-  its Status view; it has no list of them yet. Use `homebase pending list`.
+- `homebase passkey reset` is tested against a running gateway's database
+  as the user who owns it. Running it with `sudo` on a system install has
+  not been tried.
 
 ## Where keys live
 

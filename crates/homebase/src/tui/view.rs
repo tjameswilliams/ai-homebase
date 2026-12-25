@@ -1,6 +1,9 @@
 //! Draws the model. It reads the model and decides nothing.
 
-use homebase_api::{BalanceSource, ClientConfig, EventKind, ProviderView, Role, UsageRow};
+use homebase_api::{
+    BalanceSource, ClientConfig, EventKind, PendingChange, PendingState, ProviderView, Role,
+    UsageRow,
+};
 use homebase_app_state::{
     FieldKind, Form, Link, Loadable, Modal, Model, ModelsState, NoticeKind, SecretText, Tab,
     TestState, format,
@@ -57,17 +60,7 @@ pub fn draw(frame: &mut Frame, model: &Model) {
     .areas(area);
 
     header(frame, head, model);
-    let titles = Tab::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| format!("{} {}", i + 1, tab.title()));
-    frame.render_widget(
-        Tabs::new(titles)
-            .select(model.tab.index())
-            .highlight_style(bold().add_modifier(Modifier::REVERSED))
-            .divider(" "),
-        tabs,
-    );
+    frame.render_widget(tab_bar(model, tabs.width), tabs);
     match model.tab {
         Tab::Providers => providers(frame, body, model),
         Tab::Usage => usage(frame, body, model),
@@ -75,6 +68,7 @@ pub fn draw(frame: &mut Frame, model: &Model) {
         Tab::Activity => activity(frame, body, model),
         Tab::Audit => audit(frame, body, model),
         Tab::Status => status(frame, body, model),
+        Tab::Approvals => approvals(frame, body, model),
     }
     if let Some(note) = &model.notice {
         let style = match note.kind {
@@ -90,6 +84,49 @@ pub fn draw(frame: &mut Frame, model: &Model) {
     if let Some(modal) = &model.modal {
         draw_modal(frame, area, model, modal);
     }
+}
+
+/// The views by number, as roomy as the window allows: whole titles, then
+/// short ones, then short ones with less space between them.
+fn tab_bar(model: &Model, width: u16) -> Tabs<'static> {
+    let waiting = model.waiting();
+    let titles = |short: bool| -> Vec<String> {
+        Tab::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let title = if short {
+                    tab.short_title()
+                } else {
+                    tab.title()
+                };
+                match tab {
+                    // Something to do: say so wherever the reader is.
+                    Tab::Approvals if waiting > 0 => format!("{} {title} ({waiting})", i + 1),
+                    _ => format!("{} {title}", i + 1),
+                }
+            })
+            .collect()
+    };
+    let layouts = [(false, " ", " "), (true, " ", " "), (true, "", "  ")];
+    let last = (true, "", " ");
+    let (short, padding, divider) = layouts
+        .into_iter()
+        .find(|(short, padding, divider)| {
+            let titles = titles(*short);
+            let used: usize = titles
+                .iter()
+                .map(|title| title.chars().count() + 2 * padding.len())
+                .sum::<usize>()
+                + divider.len() * (titles.len() - 1);
+            used <= usize::from(width)
+        })
+        .unwrap_or(last);
+    Tabs::new(titles(short))
+        .select(model.tab.index())
+        .highlight_style(bold().add_modifier(Modifier::REVERSED))
+        .padding(padding, padding)
+        .divider(divider)
 }
 
 fn header(frame: &mut Frame, area: Rect, model: &Model) {
@@ -231,6 +268,17 @@ impl Sheet {
                 Span::styled(format!("{label:<LABEL$}"), dim()),
                 Span::styled(part, style),
             ]));
+        }
+    }
+
+    /// A label of any length: beside its value where it fits the label
+    /// column, above it where it does not.
+    fn pair(&mut self, label: &str, value: &str) {
+        if label.chars().count() < LABEL {
+            self.row(label, value);
+        } else {
+            self.lines.push(Line::styled(label.to_owned(), dim()));
+            self.row("", value);
         }
     }
 
@@ -1172,7 +1220,7 @@ fn status(frame: &mut Frame, area: Rect, model: &Model) {
         sheet.styled(
             "Approvals",
             format!(
-                "{} waiting for a passkey: see `homebase pending list`",
+                "{} waiting for a passkey: see the Approvals view (7)",
                 match approvals.pending {
                     1 => "1 change is".to_owned(),
                     n => format!("{n} changes are"),
@@ -1203,6 +1251,140 @@ fn status(frame: &mut Frame, area: Rect, model: &Model) {
         );
     }
     sheet.draw(frame, area, "Status");
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+fn change_state(state: PendingState) -> (&'static str, Style) {
+    match state {
+        PendingState::Pending => ("waiting", warn()),
+        PendingState::Approved => ("approved", good()),
+        PendingState::Denied => ("denied", dim()),
+        PendingState::Expired => ("expired", dim()),
+        PendingState::Failed => ("failed", bad()),
+    }
+}
+
+fn approvals(frame: &mut Frame, area: Rect, model: &Model) {
+    if model.pending.is_empty() {
+        let text = match model.status.as_ref().map(|status| &status.approvals) {
+            None => "Loading…",
+            Some(approvals) if !approvals.enforced => {
+                "Approvals are off: no passkey is enrolled, so every change is applied at once. To have sensitive changes wait for one, run `homebase passkey add <name>` on the machine the gateway runs on."
+            }
+            Some(_) => {
+                "Nothing is waiting. A change to where a provider sends requests, a replaced or deleted key, a removed provider, a new admin client key or a passkey change appears here, with the page to approve it on."
+            }
+        };
+        return message(frame, area, "Approvals", text);
+    }
+    let wanted = model.pending.len() as u16 + 3;
+    let [list, detail] = Layout::vertical([
+        Constraint::Length(wanted.min(area.height / 2).max(4)),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let rows = model.pending.iter().map(|change| {
+        let (state, style) = change_state(model.change_state(change));
+        Row::new([
+            Cell::from(state).style(style),
+            Cell::from(change.summary.clone()),
+            Cell::from(change.requested_by.clone()),
+            Cell::from(format::ago(model.now, change.requested_at)),
+        ])
+    });
+    let waiting = model.waiting();
+    table(
+        frame,
+        list,
+        format!("Approvals ({waiting} waiting)"),
+        &["State", "Change", "Asked for by", "When"],
+        &[
+            Constraint::Length(9),
+            Constraint::Fill(1),
+            Constraint::Length(18),
+            Constraint::Length(9),
+        ],
+        rows,
+        model.selected.approval,
+    );
+    if let Some(change) = model.selected_change() {
+        // Under the list at any width, so that the link stays on one line
+        // wherever the window allows it.
+        let mut sheet = Sheet::new(detail);
+        change_detail(&mut sheet, model, change);
+        sheet.draw(frame, detail, "The change");
+    }
+}
+
+fn change_detail(sheet: &mut Sheet, model: &Model, change: &PendingChange) {
+    sheet.text(&change.summary, bold());
+    for detail in &change.details {
+        sheet.pair(&detail.label, &detail.value);
+    }
+    sheet.row(
+        "Asked for by",
+        format!(
+            "{} · {}",
+            change.requested_by,
+            format::ago(model.now, change.requested_at)
+        ),
+    );
+    let by = change.decided_by.as_deref().unwrap_or("someone");
+    let when = change
+        .decided_at
+        .map(|at| format!(" · {}", format::ago(model.now, at)))
+        .unwrap_or_default();
+    match model.change_state(change) {
+        PendingState::Pending => {
+            let left = (change.expires_at - model.now).max(0) as u64;
+            sheet.row("Waits", format!("for another {}", format::span(left)));
+            sheet.gap();
+            match &change.approve_url {
+                Some(url) => {
+                    sheet.text(
+                        "Not made yet. Approve it with a passkey, in a browser, at:",
+                        warn(),
+                    );
+                    sheet.text(url, bold());
+                }
+                None => sheet.text(
+                    "Not made yet, and no passkey is enrolled to approve it with. Ask for it again and it is made at once.",
+                    warn(),
+                ),
+            }
+        }
+        PendingState::Approved => {
+            sheet.styled(
+                "Outcome",
+                format!("approved by {by}{when}, and made"),
+                good(),
+            );
+        }
+        PendingState::Denied => {
+            sheet.row(
+                "Outcome",
+                format!("denied by {by}{when}; nothing was changed"),
+            );
+        }
+        PendingState::Expired => sheet.row(
+            "Outcome",
+            "nobody approved it within a day; nothing was changed",
+        ),
+        PendingState::Failed => {
+            sheet.row("Outcome", format!("approved by {by}{when}"));
+            sheet.styled(
+                "",
+                format!(
+                    "but it could not be made: {}",
+                    change.note.as_deref().unwrap_or("see the gateway's log")
+                ),
+                bad(),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

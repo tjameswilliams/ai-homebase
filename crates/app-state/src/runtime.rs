@@ -23,6 +23,17 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// What a change that was not made came to: kept for approval, or failed.
+fn not_made(what: String, error: Error) -> Outcome {
+    match error {
+        Error::ApprovalNeeded(change) => Outcome::Held(*change),
+        error => Outcome::Failed {
+            what,
+            error: error.to_string(),
+        },
+    }
+}
+
 fn forbidden(error: &Error) -> bool {
     matches!(
         error,
@@ -151,12 +162,19 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
             Err(e) => failed("balances", e),
         }
     };
+    let pending = || async {
+        match client.pending(true).await {
+            Ok(pending) => Loaded::Pending(pending),
+            // A gateway from before approvals existed has nothing waiting.
+            Err(Error::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                Loaded::Pending(Vec::new())
+            }
+            Err(e) => failed("the changes waiting for approval", e),
+        }
+    };
     let saved = |result: Result<_, Error>, name: &str, what: &'static str| match result {
         Ok(provider) => Outcome::ProviderSaved { provider, what },
-        Err(e) => Outcome::Failed {
-            what: name.to_owned(),
-            error: e.to_string(),
-        },
+        Err(e) => not_made(name.to_owned(), e),
     };
 
     match command {
@@ -173,12 +191,14 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
             });
             loaded(clients().await);
             loaded(audit().await);
+            loaded(pending().await);
             loaded(balances().await);
         }
         Command::LoadStatus => loaded(status().await),
         Command::LoadProviders => loaded(providers().await),
         Command::LoadClients => loaded(clients().await),
         Command::LoadAudit => loaded(audit().await),
+        Command::LoadPending => loaded(pending().await),
         Command::LoadBalances => loaded(balances().await),
         Command::LoadUsage { period, since } => {
             let by = [UsageBy::Provider, UsageBy::Model];
@@ -244,10 +264,7 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
         }
         Command::RemoveProvider(name) => done(match client.remove_provider(&name).await {
             Ok(()) => Outcome::ProviderRemoved(name),
-            Err(e) => Outcome::Failed {
-                what: name,
-                error: e.to_string(),
-            },
+            Err(e) => not_made(name, e),
         }),
         Command::Test(provider) => {
             let result = client.test(&provider).await.map_err(|e| e.to_string());
@@ -272,15 +289,16 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
         }
         Command::CreateClient(request) => done(match client.create_client(&request).await {
             Ok(created) => Outcome::ClientCreated(created),
-            Err(e) => Outcome::Failed {
-                what: format!("client key {}", request.name),
-                error: e.to_string(),
-            },
+            Err(e) => not_made(format!("client key {}", request.name), e),
         }),
         Command::RemoveClient(name) => done(match client.remove_client(&name).await {
             Ok(()) => Outcome::ClientRemoved(name),
+            Err(e) => not_made(format!("client key {name}"), e),
+        }),
+        Command::WithdrawPending(id) => done(match client.withdraw_pending(&id).await {
+            Ok(change) => Outcome::Withdrawn(change),
             Err(e) => Outcome::Failed {
-                what: format!("client key {name}"),
+                what: "taking the change back".into(),
                 error: e.to_string(),
             },
         }),

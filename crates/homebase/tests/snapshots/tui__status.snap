@@ -3,7 +3,7 @@ source: crates/homebase/tests/tui.rs
 expression: "render(&model, 100, 24)"
 ---
 " homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
-" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                        "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals          "
 "┌ Status ──────────────────────────────────────────────────────────────────────────────────────────┐"
 "│ Gateway      homebase 0.1.0 · admin API v1                                                       │"
 "│ Reached at   unix:/run/homebase/homebase.sock                                                    │"

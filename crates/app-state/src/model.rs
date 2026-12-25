@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use homebase_api::{
-    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, ProviderSpec,
-    ProviderView, Role, Settings, Status, TemplateView, TestResult, UsageReport,
+    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, PendingChange,
+    PendingState, ProviderSpec, ProviderView, Role, Settings, Status, TemplateView, TestResult,
+    UsageReport,
 };
 
 /// How many events the activity view keeps.
@@ -19,16 +20,19 @@ pub enum Tab {
     Activity,
     Audit,
     Status,
+    /// Changes waiting for a passkey, and what became of earlier ones.
+    Approvals,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Providers,
         Tab::Usage,
         Tab::Clients,
         Tab::Activity,
         Tab::Audit,
         Tab::Status,
+        Tab::Approvals,
     ];
 
     pub fn title(self) -> &'static str {
@@ -39,6 +43,16 @@ impl Tab {
             Tab::Activity => "Activity",
             Tab::Audit => "Audit log",
             Tab::Status => "Status",
+            Tab::Approvals => "Approvals",
+        }
+    }
+
+    /// The title for a window too narrow for [`Tab::title`].
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Tab::Clients => "Keys",
+            Tab::Audit => "Audit",
+            other => other.title(),
         }
     }
 
@@ -265,6 +279,8 @@ pub enum Confirmed {
     RemoveProvider(String),
     ClearKey(String),
     RemoveClient(String),
+    /// Take back the waiting change with this id.
+    WithdrawPending(String),
 }
 
 /// A dialog in front of the tabs. It takes all input while it is open.
@@ -321,6 +337,7 @@ pub struct Selections {
     pub activity: usize,
     pub audit: usize,
     pub usage: usize,
+    pub approval: usize,
 }
 
 #[derive(Debug)]
@@ -334,6 +351,9 @@ pub struct Model {
     pub templates: Vec<TemplateView>,
     pub clients: Loadable<Vec<ClientView>>,
     pub audit: Vec<AuditEntry>,
+    /// Changes kept for approval: the waiting ones first, then the decided
+    /// ones, each newest first.
+    pub pending: Vec<PendingChange>,
     /// Newest first.
     pub activity: VecDeque<Event>,
     pub stats: BTreeMap<String, ProviderStats>,
@@ -372,6 +392,7 @@ impl Model {
             templates: Vec::new(),
             clients: Loadable::Loading,
             audit: Vec::new(),
+            pending: Vec::new(),
             activity: VecDeque::new(),
             stats: BTreeMap::new(),
             tests: BTreeMap::new(),
@@ -415,6 +436,52 @@ impl Model {
         self.client_list().get(self.selected.client)
     }
 
+    pub fn selected_change(&self) -> Option<&PendingChange> {
+        self.pending.get(self.selected.approval)
+    }
+
+    /// Where a change stands now: one whose time ran out since it was
+    /// loaded has expired, whatever the gateway said then.
+    pub fn change_state(&self, change: &PendingChange) -> PendingState {
+        match change.state {
+            PendingState::Pending if change.expires_at <= self.now => PendingState::Expired,
+            state => state,
+        }
+    }
+
+    /// How many changes are waiting for approval.
+    pub fn waiting(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|change| self.change_state(change) == PendingState::Pending)
+            .count()
+    }
+
+    /// Add one change to the list, or replace it there with what it is now.
+    pub(crate) fn put_change(&mut self, change: PendingChange) {
+        let mut pending = self.pending.clone();
+        pending.retain(|held| held.id != change.id);
+        pending.push(change);
+        self.set_pending(pending);
+    }
+
+    /// Take a fresh list of changes, keeping the reader on the same one.
+    pub(crate) fn set_pending(&mut self, mut pending: Vec<PendingChange>) {
+        let selected = self.selected_change().map(|change| change.id.clone());
+        let now = self.now;
+        // Waiting first; within each group, newest first.
+        pending.sort_by_key(|change| {
+            let decided = change.state != PendingState::Pending || change.expires_at <= now;
+            (decided, std::cmp::Reverse(change.requested_at))
+        });
+        self.pending = pending;
+        if let Some(index) =
+            selected.and_then(|id| self.pending.iter().position(|change| change.id == id))
+        {
+            self.selected.approval = index;
+        }
+    }
+
     pub fn input_mode(&self) -> InputMode {
         match &self.modal {
             None => InputMode::Normal,
@@ -434,6 +501,7 @@ impl Model {
             Tab::Activity => self.activity.len(),
             Tab::Audit => self.audit.len(),
             Tab::Status => 0,
+            Tab::Approvals => self.pending.len(),
         }
     }
 
@@ -445,6 +513,7 @@ impl Model {
             Tab::Activity => Some(&mut self.selected.activity),
             Tab::Audit => Some(&mut self.selected.audit),
             Tab::Status => None,
+            Tab::Approvals => Some(&mut self.selected.approval),
         }
     }
 

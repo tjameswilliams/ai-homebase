@@ -47,7 +47,7 @@ fn normal(code: KeyCode) -> Option<Action> {
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Tab => Action::NextTab,
         KeyCode::BackTab => Action::PrevTab,
-        KeyCode::Char(c @ '1'..='6') => Action::GoTab(Tab::ALL[c as usize - '1' as usize]),
+        KeyCode::Char(c @ '1'..='7') => Action::GoTab(Tab::ALL[c as usize - '1' as usize]),
         KeyCode::Up | KeyCode::Char('k') => Action::Up,
         KeyCode::Down | KeyCode::Char('j') => Action::Down,
         KeyCode::Left | KeyCode::Char('h') => Action::Left,
@@ -109,6 +109,9 @@ pub fn hints(model: &Model, width: u16) -> &'static str {
                 "p other period · up/down move · tab next view · r reload · ? all keys · q quit"
             }
             Tab::Clients => "a new key · d remove · tab next view · ? all keys · q quit",
+            Tab::Approvals => {
+                "d take back · up/down move · tab next view · r reload · ? all keys · q quit"
+            }
             _ => "up/down move · tab next view · r reload · ? all keys · q quit",
         },
     }
@@ -116,12 +119,13 @@ pub fn hints(model: &Model, width: u16) -> &'static str {
 
 /// Everything, for the help dialog: (keys, what they do).
 pub const HELP: &[(&str, &str)] = &[
-    ("tab / shift-tab, 1-6", "switch view"),
+    ("tab / shift-tab, 1-7", "switch view"),
     ("up/down, j/k, pgup/pgdn", "move through the list"),
     ("g / G", "first / last row"),
     ("r", "reload everything"),
     ("T", "test every enabled provider"),
     ("p", "usage: today, 24 hours, 7 or 30 days"),
+    ("q / ctrl-c", "quit"),
     ("", ""),
     ("Providers", ""),
     ("a", "add a provider"),
@@ -136,9 +140,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("c / enter", "settings for Claude Code, Codex, ..."),
     ("d", "remove it"),
     ("", ""),
-    ("Client keys", ""),
-    ("a", "create a key; it is shown once"),
-    ("d", "remove a key"),
-    ("", ""),
-    ("q / ctrl-c", "quit"),
+    ("Client keys, Approvals", ""),
+    ("a", "create a client key; it is shown once"),
+    ("d", "remove a key / take back a waiting change"),
 ];

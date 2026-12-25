@@ -38,13 +38,15 @@ use crate::upstream::{ClientPair, Upstreams};
 
 mod approval;
 
-pub use approval::Applied;
 use approval::Operation;
 pub(crate) use approval::page_nonce;
+pub use approval::{Applied, PasskeyReset, reset_passkeys};
 
 /// How long a provider's model list is reused before asking again.
 /// The `meta` key of the stored public URL.
 const PUBLIC_URL: &str = "public_url";
+/// The registry's file in the state directory.
+const DATABASE: &str = "homebase.db";
 const MODELS_TTL: Duration = Duration::from_secs(300);
 /// Budget for a model listing or a provider test.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -172,7 +174,7 @@ impl Gateway {
             StateLocation::Dir(dir) => {
                 create_private_dir(&dir)
                     .with_context(|| format!("creating the state directory {}", dir.display()))?;
-                let store = Store::open(&dir.join("homebase.db"))?;
+                let store = Store::open(&dir.join(DATABASE))?;
                 let provider = crypto::default_provider(&dir, &|name| std::env::var(name).ok());
                 (store, provider, true)
             }

@@ -1,6 +1,8 @@
 //! A mock provider and helpers that start the gateway in front of it.
 #![allow(dead_code)]
 
+pub mod passkey;
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -114,8 +116,17 @@ pub async fn spawn_with_socket(config: Config) -> Running {
     spawn(config, true).await
 }
 
+/// Start a gateway that keeps its registry in `state`, with an admin socket.
+pub async fn spawn_in(config: Config, state: &std::path::Path) -> Running {
+    spawn_at(config, StateLocation::Dir(state.to_owned()), true).await
+}
+
 async fn spawn(config: Config, with_socket: bool) -> Running {
-    let gateway = Gateway::open(config, StateLocation::Memory).unwrap();
+    spawn_at(config, StateLocation::Memory, with_socket).await
+}
+
+async fn spawn_at(config: Config, state: StateLocation, with_socket: bool) -> Running {
+    let gateway = Gateway::open(config, state).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (dir, socket, admin) = if with_socket {

@@ -323,6 +323,21 @@ enum PasskeyCmd {
     },
     /// Remove a passkey, by its name or the start of its id
     Remove { which: String },
+    /// Remove every passkey when all are lost, turning approvals off
+    ///
+    /// This does not go through the gateway, which would ask for a passkey:
+    /// it writes to the gateway's database, so it has to be run on the
+    /// gateway's machine by someone who may write that file. Changes waiting
+    /// for a passkey are given up. For a system install on Linux:
+    /// sudo homebase passkey reset
+    Reset {
+        /// Where the gateway's database lives [default: as for `serve`]
+        #[arg(long, value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+        /// Do not ask before removing them
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -973,7 +988,92 @@ async fn pending(cli: &Cli, command: PendingCmd) -> Result<()> {
     Ok(())
 }
 
+/// Remove every passkey by writing to the gateway's database.
+fn reset_passkeys(cli: &Cli, state_dir: Option<PathBuf>, yes: bool) -> Result<()> {
+    // A folder named on the command line needs no config file, which the
+    // gateway's own user may not even be able to read.
+    let config = match settings_path(cli) {
+        Some(path) if state_dir.is_none() => Config::load(&path)?,
+        _ => Config::default(),
+    };
+    let chosen = state_dir.is_some() || env("HOMEBASE_STATE_DIR").is_some();
+    let mut dir = paths::state_dir(state_dir, &config, &env)?;
+    let system = Path::new(paths::SYSTEM_STATE_DIR);
+    if !chosen && !dir.join("homebase.db").is_file() {
+        if system.join("homebase.db").is_file() {
+            dir = system.to_owned();
+        } else if system.is_dir() {
+            // A system install, whose state only its own user can see into.
+            bail!(
+                "there is no gateway database in {}. This machine has a system install, whose database in {} only root and the gateway's own user can open; run: sudo homebase passkey reset",
+                dir.display(),
+                system.display()
+            );
+        }
+    }
+    if !dir.join("homebase.db").is_file() {
+        bail!(
+            "there is no gateway database in {}; say where the gateway keeps its state with --state-dir",
+            dir.display()
+        );
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("this removes every passkey; pass --yes to do it without being asked");
+        }
+        eprint!(
+            "This removes every passkey of the gateway that keeps its state in\n  {}\n\
+             and gives up the changes waiting for one. Sensitive changes are then applied\n\
+             without approval, until a passkey is enrolled again.\n\nType reset to go on: ",
+            dir.display()
+        );
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "reset" {
+            bail!("nothing was changed");
+        }
+    }
+    let by = env("SUDO_USER").or_else(|| env("USER"));
+    let reset = homebase::gateway::reset_passkeys(&dir, by.as_deref())?;
+    if cli.json {
+        return print_json(&serde_json::json!({
+            "state_dir": dir,
+            "removed": reset.removed,
+            "withdrawn": reset.withdrawn,
+        }));
+    }
+    if reset.removed.is_empty() {
+        println!("No passkey was enrolled in {}.", dir.display());
+    } else {
+        println!(
+            "Removed {} from {}.",
+            match reset.removed.as_slice() {
+                [one] => format!("the passkey {one}"),
+                many => format!("{} passkeys ({})", many.len(), many.join(", ")),
+            },
+            dir.display()
+        );
+    }
+    match reset.withdrawn {
+        0 => {}
+        1 => println!("One change that was waiting for approval was given up."),
+        n => println!("{n} changes that were waiting for approval were given up."),
+    }
+    if !reset.removed.is_empty() {
+        println!(
+            "Approvals are off: every change is applied at once. Enrol a passkey again with: homebase passkey add <name>"
+        );
+    }
+    Ok(())
+}
+
 async fn passkeys(cli: &Cli, command: PasskeyCmd) -> Result<()> {
+    // The one passkey command that does not go through the gateway.
+    let command = match command {
+        PasskeyCmd::Reset { state_dir, yes } => return reset_passkeys(cli, state_dir, yes),
+        other => other,
+    };
     let client = connect(cli)?;
     match command {
         PasskeyCmd::List => {
@@ -1029,6 +1129,7 @@ async fn passkeys(cli: &Cli, command: PasskeyCmd) -> Result<()> {
                 println!("removed {which}");
             }
         }
+        PasskeyCmd::Reset { .. } => unreachable!("handled before connecting"),
     }
     Ok(())
 }

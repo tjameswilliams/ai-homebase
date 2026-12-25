@@ -259,6 +259,18 @@ pub struct PendingRow {
     pub note: Option<String>,
 }
 
+/// What [`Store::reset_passkeys`] took away.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PasskeyReset {
+    /// The names of the passkeys that were removed.
+    pub removed: Vec<String>,
+    /// How many waiting changes were given up.
+    pub withdrawn: usize,
+}
+
+/// The schema version that introduced passkeys and pending changes.
+const PASSKEYS_SINCE: i64 = 4;
+
 const PENDING_COLUMNS: &str = "id, action, target, summary, details, actor, created_at, expires_at,
      state, nonce, payload, decided_at, decided_by, note";
 
@@ -299,6 +311,59 @@ impl Store {
 
     pub fn in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?, None)
+    }
+
+    /// Remove every passkey from the database at `path` and give up the
+    /// changes that were waiting for one, without a gateway: the way back
+    /// when every passkey is lost. It neither creates nor upgrades a
+    /// database, and one from before passkeys existed is left untouched.
+    ///
+    /// A running gateway reads passkeys from the database each time, so it
+    /// sees the reset at once.
+    pub fn reset_passkeys(path: &Path, actor: &str, forget: &[&str]) -> Result<PasskeyReset> {
+        let mut conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("opening the database {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .with_context(|| format!("reading the database {}", path.display()))?;
+        if version > SCHEMA_VERSION {
+            return Err(anyhow!(
+                "the database has schema version {version}, but this build understands version {SCHEMA_VERSION}; use a newer homebase"
+            ));
+        }
+        if version < PASSKEYS_SINCE {
+            return Ok(PasskeyReset::default());
+        }
+        let tx = conn.transaction()?;
+        let removed: Vec<String> = tx
+            .prepare("SELECT name FROM passkeys ORDER BY added_at, name")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM passkeys", [])?;
+        let at = now();
+        let withdrawn = tx.execute(
+            "UPDATE pending_changes
+             SET state = 'denied', decided_at = ?1, decided_by = ?2,
+                 note = 'the passkeys were reset', nonce = x'', payload = x''
+             WHERE state = 'pending'",
+            params![at, actor],
+        )?;
+        for key in forget {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
+        if !removed.is_empty() || withdrawn > 0 {
+            let detail = serde_json::json!({ "removed": removed, "withdrawn": withdrawn });
+            tx.execute(
+                "INSERT INTO audit (ts, actor, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![at, actor, "passkey.reset", "", detail.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(PasskeyReset { removed, withdrawn })
     }
 
     /// Where a copy of the database is left before its schema is upgraded
@@ -1238,6 +1303,102 @@ mod tests {
         assert!(store.pending("ancient").unwrap().is_none());
         assert_eq!(store.expire_pending(at, at - 30 * 86_400).unwrap(), 0);
         assert_eq!(store.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_reset_removes_every_passkey_and_gives_up_what_waited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        // It does not make a database where there is none.
+        assert!(Store::reset_passkeys(&path, "passkey reset", &["approval_origin"]).is_err());
+        assert!(!path.exists());
+
+        let store = Store::open(&path).unwrap();
+        for (id, name, added_at) in [("aa", "phone", 5), ("bb", "laptop", 6)] {
+            let row = PasskeyRow {
+                id: id.into(),
+                name: name.into(),
+                credential: "{}".into(),
+                added_at,
+                used_at: None,
+            };
+            store
+                .insert_passkey(audit("passkey.add", name), &row)
+                .unwrap();
+        }
+        store
+            .set_meta("approval_origin", "https://gw.example")
+            .unwrap();
+        store.set_meta("public_url", "https://gw.example").unwrap();
+        let far = now() + 3600;
+        for id in ["one", "two", "done"] {
+            store
+                .insert_pending(audit("approval.request", id), &waiting(id, now(), far))
+                .unwrap();
+        }
+        store
+            .decide_pending(
+                audit("approval.approve", "done"),
+                "done",
+                "approved",
+                "passkey:phone",
+                None,
+            )
+            .unwrap();
+        let lines = store.audit_log(100).unwrap().len();
+
+        // While the gateway has the database open.
+        let reset =
+            Store::reset_passkeys(&path, "passkey reset by root", &["approval_origin"]).unwrap();
+        assert_eq!(reset.removed, ["phone", "laptop"]);
+        assert_eq!(reset.withdrawn, 2);
+        assert!(store.passkeys().unwrap().is_empty());
+        assert_eq!(store.pending_count().unwrap(), 0);
+        assert_eq!(store.meta("approval_origin").unwrap(), None);
+        assert_eq!(
+            store.meta("public_url").unwrap().as_deref(),
+            Some("https://gw.example")
+        );
+        let one = store.pending("one").unwrap().unwrap();
+        assert_eq!(one.state, "denied");
+        assert_eq!(one.decided_by.as_deref(), Some("passkey reset by root"));
+        assert!(one.payload.is_empty() && one.nonce.is_empty());
+        // What was decided before stays as it was decided.
+        let done = store.pending("done").unwrap().unwrap();
+        assert_eq!(
+            (done.state.as_str(), done.decided_by.as_deref()),
+            ("approved", Some("passkey:phone"))
+        );
+        let log = store.audit_log(100).unwrap();
+        assert_eq!(log.len(), lines + 1);
+        assert_eq!(log[0].action, "passkey.reset");
+        assert_eq!(log[0].actor, "passkey reset by root");
+        assert_eq!(
+            log[0].detail,
+            serde_json::json!({"removed": ["phone", "laptop"], "withdrawn": 2})
+        );
+
+        // A second reset finds nothing and writes nothing.
+        let again = Store::reset_passkeys(&path, "passkey reset", &["approval_origin"]).unwrap();
+        assert_eq!(again, PasskeyReset::default());
+        assert_eq!(store.audit_log(100).unwrap().len(), lines + 1);
+        drop(store);
+
+        // A database from before passkeys is left alone, and one from a
+        // newer build is refused.
+        let raw = Connection::open(&path).unwrap();
+        raw.pragma_update(None, "user_version", 3).unwrap();
+        assert_eq!(
+            Store::reset_passkeys(&path, "passkey reset", &[]).unwrap(),
+            PasskeyReset::default()
+        );
+        raw.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let refused = Store::reset_passkeys(&path, "passkey reset", &[]).unwrap_err();
+        assert!(
+            refused.to_string().contains("use a newer homebase"),
+            "{refused}"
+        );
     }
 
     #[test]

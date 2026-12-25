@@ -27,10 +27,12 @@ use webauthn_rs::prelude::{
     Webauthn, WebauthnBuilder,
 };
 
-use super::{Gateway, Op, OpError, PUBLIC_URL, invalid, spec_origins, unique};
+use super::{DATABASE, Gateway, Op, OpError, PUBLIC_URL, invalid, spec_origins, unique};
 use crate::config::validate_name;
 use crate::crypto;
-use crate::store::{Audit, PasskeyRow, PendingRow, now};
+use crate::store::{Audit, PasskeyRow, PendingRow, Store, now};
+
+pub use crate::store::PasskeyReset;
 
 /// How long a change waits for approval before it is given up on.
 const PENDING_TTL: i64 = 24 * 3600;
@@ -125,6 +127,41 @@ fn passkey_origin(address: &str) -> anyhow::Result<String> {
         ),
     }
     Ok(url.origin().ascii_serialization())
+}
+
+/// Remove every passkey of the gateway whose state is in `state_dir`, by
+/// writing to its database directly: the way back when every passkey is
+/// lost. Nothing but the right to write that file is asked for, which is
+/// what the gateway's own user has and a client key or the admin socket
+/// does not give.
+pub fn reset_passkeys(
+    state_dir: &std::path::Path,
+    by: Option<&str>,
+) -> anyhow::Result<PasskeyReset> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = state_dir.join(DATABASE);
+    let before = std::fs::metadata(&path)
+        .ok()
+        .filter(|found| found.is_file())
+        .ok_or_else(|| anyhow::anyhow!("there is no gateway database at {}", path.display()))?;
+    let actor = match by {
+        Some(user) => format!("passkey reset by {user}"),
+        None => "passkey reset".to_owned(),
+    };
+    let reset = Store::reset_passkeys(&path, &actor, &[ORIGIN])?;
+    // Run as root against a stopped gateway, SQLite may leave its side files
+    // behind in root's name, and the gateway could not open them then.
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.clone().into_os_string();
+        side.push(suffix);
+        if let Ok(found) = std::fs::metadata(&side)
+            && (found.uid(), found.gid()) != (before.uid(), before.gid())
+        {
+            let _ = std::os::unix::fs::chown(&side, Some(before.uid()), Some(before.gid()));
+        }
+    }
+    Ok(reset)
 }
 
 /// A value for one page's content security policy.

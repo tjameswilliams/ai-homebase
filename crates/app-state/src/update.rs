@@ -4,8 +4,8 @@
 use homebase_api::{
     AuditEntry, AuthSpec, BalanceSource, BalanceView, Change, ClientConfig, ClientView,
     CreateClient, CreateProvider, CreatedClient, Decimal, Event, EventKind, ModelsView,
-    ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source, Status, SurfaceSpec,
-    TemplateView, TestResult, UpdateProvider, UsageReport,
+    PendingChange, PendingState, ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source,
+    Status, SurfaceSpec, TemplateView, TestResult, UpdateProvider, UsageReport,
 };
 
 use crate::model::{
@@ -68,6 +68,8 @@ pub enum Loaded {
     /// The key this client presents may not list client keys.
     ClientsForbidden(String),
     Audit(Vec<AuditEntry>),
+    /// Changes kept for approval, waiting and decided.
+    Pending(Vec<PendingChange>),
     Balances(Vec<BalanceView>),
     Usage {
         period: Period,
@@ -95,6 +97,11 @@ pub enum Outcome {
     },
     ClientCreated(CreatedClient),
     ClientRemoved(String),
+    /// The gateway took the change and did not make it: it waits for a
+    /// passkey.
+    Held(PendingChange),
+    /// A waiting change was taken back.
+    Withdrawn(PendingChange),
     Tested {
         provider: String,
         result: Result<TestResult, String>,
@@ -134,6 +141,7 @@ pub enum Command {
     LoadClients,
     LoadStatus,
     LoadAudit,
+    LoadPending,
     LoadBalances,
     /// Usage broken down by provider and model, from `since` until now.
     LoadUsage {
@@ -166,6 +174,8 @@ pub enum Command {
     ClientConfig(String),
     CreateClient(CreateClient),
     RemoveClient(String),
+    /// Take back the waiting change with this id.
+    WithdrawPending(String),
 }
 
 pub fn update(model: &mut Model, msg: Msg) -> Vec<Command> {
@@ -225,6 +235,16 @@ fn step(model: &mut Model, msg: Msg) -> Vec<Command> {
                 commands.push(Command::LoadBalances);
                 commands.push(load_usage(model));
             }
+            // A waiting change may have been approved elsewhere while the
+            // feed was quiet, and it stops waiting after a day.
+            if now % 60 == 0
+                && model
+                    .pending
+                    .iter()
+                    .any(|change| change.state == PendingState::Pending)
+            {
+                commands.push(Command::LoadPending);
+            }
             commands
         }
         Msg::Busy(delta) => {
@@ -280,6 +300,7 @@ fn on_loaded(model: &mut Model, loaded: Loaded) {
         }
         Loaded::ClientsForbidden(why) => model.clients = Loadable::Forbidden(why),
         Loaded::Audit(audit) => model.audit = audit,
+        Loaded::Pending(pending) => model.set_pending(pending),
         Loaded::Balances(balances) => {
             model.balances = balances
                 .into_iter()
@@ -334,7 +355,11 @@ fn on_event(model: &mut Model, event: Event) -> Vec<Command> {
         }
         EventKind::RequestFinished(_) => Vec::new(),
         EventKind::BalanceChanged { .. } => vec![Command::LoadBalances],
-        EventKind::ApprovalsChanged => vec![Command::LoadStatus, Command::LoadAudit],
+        EventKind::ApprovalsChanged => vec![
+            Command::LoadPending,
+            Command::LoadStatus,
+            Command::LoadAudit,
+        ],
         // Events were missed; nothing held here can be trusted.
         EventKind::Reset => return vec![Command::LoadAll],
     };
@@ -409,6 +434,27 @@ fn on_done(model: &mut Model, outcome: Outcome) -> Vec<Command> {
         Outcome::ClientRemoved(name) => {
             model.say(NoticeKind::Info, format!("client key {name} removed"));
             return vec![Command::LoadClients];
+        }
+        Outcome::Held(change) => {
+            // Not made, and not refused: show where it is approved.
+            let id = change.id.clone();
+            model.put_change(change);
+            if let Some(index) = model.pending.iter().position(|held| held.id == id) {
+                model.selected.approval = index;
+            }
+            model.modal = None;
+            model.tab = Tab::Approvals;
+            model.say(
+                NoticeKind::Info,
+                "Not done yet: this change waits for approval with a passkey.",
+            );
+            return vec![Command::LoadPending, Command::LoadStatus];
+        }
+        Outcome::Withdrawn(change) => {
+            model.say(NoticeKind::Info, format!("taken back: {}", change.summary));
+            model.put_change(change);
+            model.clamp_selections();
+            return vec![Command::LoadStatus];
         }
         Outcome::Tested { provider, result } => {
             let state = match result {
@@ -518,6 +564,7 @@ fn on_action(model: &mut Model, action: Action) -> Vec<Command> {
         action => match model.tab {
             Tab::Providers => return on_provider_action(model, action),
             Tab::Clients => return on_client_action(model, action),
+            Tab::Approvals => on_approval_action(model, action),
             _ => {}
         },
     }
@@ -539,6 +586,28 @@ fn move_selection(model: &mut Model, action: &Action) {
         Action::Top => 0,
         _ => last,
     };
+}
+
+/// Nothing here approves a change: that takes a passkey, in a browser.
+fn on_approval_action(model: &mut Model, action: Action) {
+    if action != Action::Remove {
+        return;
+    }
+    let Some(change) = model.selected_change().cloned() else {
+        return;
+    };
+    if model.change_state(&change) != PendingState::Pending {
+        model.say(NoticeKind::Info, "This change is not waiting any more.");
+        return;
+    }
+    model.modal = Some(Modal::Confirm {
+        question: "Take back this change?".into(),
+        detail: format!(
+            "{}. It will not be made, and its approval page stops working.",
+            change.summary
+        ),
+        action: Confirmed::WithdrawPending(change.id),
+    });
 }
 
 /// The selected provider, if it can be changed from here.
@@ -1115,6 +1184,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                     Confirmed::RemoveProvider(name) => Command::RemoveProvider(name),
                     Confirmed::ClearKey(name) => Command::ClearKey(name),
                     Confirmed::RemoveClient(name) => Command::RemoveClient(name),
+                    Confirmed::WithdrawPending(id) => Command::WithdrawPending(id),
                 };
                 (None, vec![command])
             }

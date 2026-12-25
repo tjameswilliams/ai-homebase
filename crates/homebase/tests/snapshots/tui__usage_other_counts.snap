@@ -3,7 +3,7 @@ source: crates/homebase/tests/tui.rs
 expression: "render(&model, 124, 22)"
 ---
 " homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                                             live "
-" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                                                "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals                                  "
 "┌ Usage in the last 24 hours ──────────────────────────────────────────────────────────────────────────────────────────────┐"
 "│  Provider       Model                Requests Failed Input    Cached   Output   Chars    Audio    Images Cost            │"
 "│> deepseek       deepseek-flash       12       1      182.0k   1.20M    31.4k    -        -        -      0.0421 USD      │"

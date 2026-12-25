@@ -3,7 +3,7 @@ source: crates/homebase/tests/tui.rs
 expression: "render(&model, 124, 26)"
 ---
 " homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                                             live "
-" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status                                                "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals                                  "
 "┌ Providers (4) ───────────────────────────────────────────────────┐┌ deepseek ────────────────────────────────────────────┐"
 "│  Name              On  Key      Balance          Check      Reqs ││ State        switched on · kept in the registry ·    │"
 "│> deepseek          on  ...9f3c  12.34 USD        ok 412 ms  2    ││              from the deepseek template              │"

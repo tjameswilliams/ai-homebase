@@ -7,17 +7,19 @@ mod common;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use common::passkey::{Browser, Passkey};
 use common::{UPSTREAM_KEY, spawn_mock, spawn_with_socket};
 use homebase::Config;
 use homebase::tui::{keys, view};
 use homebase_api::{
-    Anchor, AuditEntry, BalanceKind, BalancePart, BalanceSource, BalanceSpec, BalanceView, Change,
-    ClientConfig, ClientView, CreateProvider, EstimateView, Event, EventKind, KeyView, Money,
+    AddPasskey, Anchor, Approvals, AuditEntry, BalanceKind, BalancePart, BalanceSource,
+    BalanceSpec, BalanceView, Change, ClientConfig, ClientView, CreateClient, CreateProvider,
+    Detail, EstimateView, Event, EventKind, KeyView, Money, PendingChange, PendingState,
     ProviderSpec, ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status,
     SurfaceSpec, TemplateView, TestResult, UpdateProvider, Usage, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    Action, Link, Loadable, Modal, Model, ModelsState, Msg, Outcome, Period, Session, Tab,
+    Action, Link, Loadable, Loaded, Modal, Model, ModelsState, Msg, Outcome, Period, Session, Tab,
     TestState, UsageSheet, update,
 };
 use homebase_client::{Client, Endpoint};
@@ -445,6 +447,134 @@ fn the_usage_view_shows_what_is_not_counted_in_tokens() {
     insta::assert_snapshot!("usage_speech_only", render(&model, 110, 20));
 }
 
+fn waiting_change(id: &str, summary: &str, details: &[(&str, &str)], asked: i64) -> PendingChange {
+    PendingChange {
+        id: id.into(),
+        action: "provider.update".into(),
+        target: "openai".into(),
+        summary: summary.into(),
+        details: details
+            .iter()
+            .map(|(label, value)| Detail {
+                label: (*label).into(),
+                value: (*value).into(),
+            })
+            .collect(),
+        requested_by: "client:agent (mcp)".into(),
+        requested_at: asked,
+        expires_at: asked + 86_400,
+        state: PendingState::Pending,
+        approve_url: Some(format!("https://gateway.example.ts.net/ui/approve/{id}")),
+        decided_at: None,
+        decided_by: None,
+        note: None,
+    }
+}
+
+#[test]
+fn the_approvals_view_looks_like_this() {
+    let mut model = sample();
+    act(&mut model, Action::GoTab(Tab::Approvals));
+    // No passkey: the view says how to turn approvals on.
+    insta::assert_snapshot!("approvals_off", render(&model, 100, 16));
+    model.status.as_mut().unwrap().approvals = Approvals {
+        enforced: true,
+        passkeys: 2,
+        origin: Some("https://gateway.example.ts.net".into()),
+        pending: 0,
+    };
+    insta::assert_snapshot!("approvals_nothing_waiting", render(&model, 100, 16));
+
+    let moved = waiting_change(
+        "5a1f0c2e9b7d4e6f8a0b1c2d3e4f5a6b",
+        "Change where the provider \"openai\" sends requests",
+        &[
+            ("Sends requests to now", "https://api.openai.com:443"),
+            ("Would send requests to", "https://openai.example.net:443"),
+            (
+                "Stored key",
+                "stays bound to the old addresses; the new ones get it only if it is entered again",
+            ),
+        ],
+        NOW - 240,
+    );
+    let mut approved = waiting_change(
+        "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        "Create the client key \"laptop-admin\" with the admin role",
+        &[(
+            "The new key",
+            "shown once, on the approval page, to whoever approves",
+        )],
+        NOW - 7200,
+    );
+    approved.requested_by = "local-socket".into();
+    (approved.state, approved.approve_url) = (PendingState::Approved, None);
+    (approved.decided_at, approved.decided_by) = (Some(NOW - 7100), Some("passkey:phone".into()));
+    let mut failed = waiting_change(
+        "11112222333344445555666677778888",
+        "Remove the provider \"speech\"",
+        &[("Stored key", "none")],
+        NOW - 90_000,
+    );
+    (failed.state, failed.approve_url) = (PendingState::Failed, None);
+    (failed.decided_at, failed.decided_by) = (Some(NOW - 80_000), Some("passkey:phone".into()));
+    failed.note = Some("no provider named \"speech\"".into());
+    let mut ran_out = waiting_change(
+        "99998888777766665555444433332222",
+        "Replace the key of the provider \"deepseek\"",
+        &[],
+        NOW - 100_000,
+    );
+    ran_out.requested_by = "client:dashboard".into();
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Pending(vec![approved, ran_out, failed, moved])),
+    );
+    // The waiting change is first and selected, with its link; the tab says
+    // one is waiting.
+    insta::assert_snapshot!("approvals_waiting", render(&model, 100, 26));
+    // A narrow window shortens the tab titles and wraps the link.
+    insta::assert_snapshot!("approvals_waiting_narrow", render(&model, 72, 28));
+    // What became of earlier ones: approved, failed, and one nobody
+    // approved in time.
+    act(&mut model, Action::Down);
+    insta::assert_snapshot!("approvals_approved", render(&model, 100, 20));
+    act(&mut model, Action::Down);
+    let screen = render(&model, 100, 20);
+    assert!(
+        screen.contains("but it could not be made: no provider named \"speech\""),
+        "{screen}"
+    );
+    act(&mut model, Action::Down);
+    let screen = render(&model, 100, 20);
+    assert!(
+        screen.contains("nobody approved it within a day"),
+        "{screen}"
+    );
+    assert!(screen.contains("expired"), "{screen}");
+    // Taking the waiting one back is asked about first.
+    act(&mut model, Action::Top);
+    act(&mut model, Action::Remove);
+    insta::assert_snapshot!("approvals_take_back", render(&model, 100, 26));
+    // Wherever the reader is, the tab bar says something is waiting.
+    act(&mut model, Action::Cancel);
+    act(&mut model, Action::GoTab(Tab::Providers));
+    let screen = render(&model, 100, 26);
+    assert!(screen.contains("7 Approvals (1)"), "{screen}");
+    // Every tab title fits the narrowest window the layout is made for.
+    let narrowest = render(&model, view::MIN_SIZE.0, 20);
+    let tabs = narrowest.lines().nth(1).unwrap();
+    for title in [
+        "1 Providers",
+        "3 Keys",
+        "5 Audit",
+        "6 Status",
+        "7 Approvals (1)",
+    ] {
+        assert!(tabs.contains(title), "{title:?} in {tabs}");
+    }
+}
+
 #[test]
 fn the_views_look_like_this() {
     let mut model = sample();
@@ -665,7 +795,11 @@ fn keys_mean_what_the_help_says() {
         keys::action(key(KeyCode::Char('6')), Normal),
         Some(Action::GoTab(Tab::Status))
     );
-    assert_eq!(keys::action(key(KeyCode::Char('7')), Normal), None);
+    assert_eq!(
+        keys::action(key(KeyCode::Char('7')), Normal),
+        Some(Action::GoTab(Tab::Approvals))
+    );
+    assert_eq!(keys::action(key(KeyCode::Char('8')), Normal), None);
     assert_eq!(
         keys::action(key(KeyCode::Char('b')), Normal),
         Some(Action::Balance)
@@ -1019,4 +1153,134 @@ async fn a_gateway_is_managed_from_the_keyboard() {
 
     ui.press(KeyCode::Char('q'));
     assert!(ui.session.model.quit);
+}
+
+/// A change that has to wait is followed in the interface: asked for with
+/// the keyboard, shown with its link, approved with a passkey in a browser,
+/// and seen to be made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_waits_is_followed_from_the_keyboard() {
+    let running = spawn_with_socket(Config::default()).await;
+    let local = socket_client(&running);
+    local
+        .create_provider(&CreateProvider {
+            name: "m".into(),
+            template: None,
+            spec: Some(ProviderSpec {
+                openai: surface("http://127.0.0.1:9/v1"),
+                ..ProviderSpec::default()
+            }),
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    let origin = format!("http://localhost:{}", running.addr.port());
+    let browser = Browser::new(running.url());
+    let phone = Passkey::new(&origin);
+    let enrolment = local
+        .add_passkey(&AddPasskey {
+            name: "phone".into(),
+            url: Some(origin.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(browser.enrol(&enrolment.url, &phone).await.0, 200);
+
+    let mut ui = Driver {
+        session: Session::start(socket_client(&running)),
+        screens: VecDeque::new(),
+    };
+    ui.until("everything has loaded", |m| {
+        m.link == Link::Live
+            && m.providers.len() == 1
+            && m.status.as_ref().is_some_and(|s| s.approvals.enforced)
+    })
+    .await;
+    ui.press(KeyCode::Char('7'));
+    assert!(ui.draw().contains("Nothing is waiting"));
+    ui.press(KeyCode::Char('1'));
+
+    // Remove the provider: d, y. It is not removed; the interface goes to
+    // the change and shows where it is approved.
+    ui.press(KeyCode::Char('d'));
+    ui.press(KeyCode::Char('y'));
+    ui.until("the change is held", |m| {
+        m.tab == Tab::Approvals && m.waiting() == 1
+    })
+    .await;
+    let change = ui.session.model.selected_change().unwrap().clone();
+    let link = change.approve_url.clone().unwrap();
+    assert!(link.starts_with(&format!("{origin}/ui/approve/")), "{link}");
+    let screen = ui.draw().to_owned();
+    assert!(screen.contains("Remove the provider \"m\""), "{screen}");
+    assert!(screen.contains(&link), "{screen}");
+    assert!(screen.contains("7 Approvals (1)"), "{screen}");
+    assert!(
+        screen.contains("waits for approval with a passkey"),
+        "{screen}"
+    );
+    assert_eq!(ui.session.model.providers.len(), 1);
+    assert_eq!(local.providers().await.unwrap().len(), 1);
+
+    // Approved in a browser, it is made, and the interface sees both.
+    let (status, done) = browser.approve(&link, &phone).await;
+    assert_eq!(
+        (status, done["state"].as_str()),
+        (200, Some("approved")),
+        "{done}"
+    );
+    ui.until("the interface sees it approved and made", |m| {
+        m.waiting() == 0
+            && m.providers.is_empty()
+            && m.pending
+                .first()
+                .is_some_and(|c| c.state == PendingState::Approved)
+            && m.status.as_ref().is_some_and(|s| s.approvals.pending == 0)
+    })
+    .await;
+    let screen = ui.draw().to_owned();
+    assert!(screen.contains("approved by passkey:phone"), "{screen}");
+    assert!(!screen.contains("7 Approvals ("), "{screen}");
+
+    // A change someone else asks for appears by itself, and can be taken
+    // back from here: d, y.
+    let asked = local
+        .create_client(&CreateClient {
+            name: "agent".into(),
+            role: Role::Admin,
+        })
+        .await;
+    assert!(matches!(
+        asked,
+        Err(homebase_client::Error::ApprovalNeeded(_))
+    ));
+    ui.until("the new change shows up", |m| m.waiting() == 1)
+        .await;
+    assert_eq!(
+        ui.session.model.selected.approval, 1,
+        "the reader's place is kept"
+    );
+    ui.press(KeyCode::Char('g'));
+    let screen = ui.draw().to_owned();
+    assert!(
+        screen.contains("Create the client key \"agent\" with the admin role"),
+        "{screen}"
+    );
+    ui.press(KeyCode::Char('d'));
+    assert!(ui.draw().contains("Take back this change?"));
+    ui.press(KeyCode::Char('y'));
+    ui.until("the change is taken back", |m| {
+        m.waiting() == 0 && m.pending.iter().any(|c| c.state == PendingState::Denied)
+    })
+    .await;
+    assert!(local.clients().await.unwrap().is_empty());
+    assert!(local.pending(false).await.unwrap().is_empty());
+    let page = browser
+        .post(
+            &format!("{origin}/ui/approve/{}", ui.session.model.pending[1].id),
+            "begin",
+            &json!({}),
+        )
+        .await;
+    assert_eq!(page.0, 409, "a change taken back cannot be approved");
 }

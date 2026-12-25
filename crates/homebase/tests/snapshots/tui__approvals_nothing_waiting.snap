@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&model, 100, 16)"
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
+" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals          "
+"┌ Approvals ───────────────────────────────────────────────────────────────────────────────────────┐"
+"│ Nothing is waiting. A change to where a provider sends requests, a replaced or deleted key, a    │"
+"│ removed provider, a new admin client key or a passkey change appears here, with the page to      │"
+"│ approve it on.                                                                                   │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                                    "
+" d take back · up/down move · tab next view · r reload · ? all keys · q quit                        "

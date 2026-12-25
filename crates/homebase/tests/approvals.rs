@@ -2,18 +2,14 @@
 //! asked for over any interface waits, and only a passkey's answer to that
 //! one change, with the user verified, makes it.
 //!
-//! The passkey here is a software authenticator written in this file: an
-//! ECDSA P-256 key that signs what a browser and a security key would. The
-//! gateway is given nothing a real one would not send it.
+//! The passkey here is the software authenticator in `common/passkey.rs`.
 
 mod common;
 
 use std::process::{Command, Stdio};
 
-use aws_lc_rs::digest::{SHA256, digest};
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
-use common::{spawn_mock, spawn_with_socket};
+use common::passkey::{Browser, PRESENT, Passkey, b64};
+use common::{spawn_in, spawn_mock, spawn_with_socket};
 use homebase::Config;
 use homebase_api::{
     AddPasskey, CreateClient, CreateProvider, PendingChange, PendingState, ProviderSpec, Role,
@@ -21,215 +17,6 @@ use homebase_api::{
 };
 use homebase_client::{Client, Endpoint, Error};
 use serde_json::{Value, json};
-
-// ---------------------------------------------------------------------------
-// A software passkey
-// ---------------------------------------------------------------------------
-
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
-        for i in 0..=chunk.len() {
-            out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-        }
-    }
-    out
-}
-
-fn sha256(bytes: &[u8]) -> Vec<u8> {
-    digest(&SHA256, bytes).as_ref().to_vec()
-}
-
-/// A CBOR byte string.
-fn cbor_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut out = match bytes.len() {
-        n if n < 24 => vec![0x40 | n as u8],
-        n if n < 256 => vec![0x58, n as u8],
-        n => vec![0x59, (n >> 8) as u8, n as u8],
-    };
-    out.extend_from_slice(bytes);
-    out
-}
-
-/// A CBOR text string shorter than 24 bytes.
-fn cbor_text(text: &str) -> Vec<u8> {
-    let mut out = vec![0x60 | text.len() as u8];
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-const PRESENT: u8 = 0x01;
-const VERIFIED: u8 = 0x04;
-const ATTESTED: u8 = 0x40;
-
-struct Passkey {
-    key: EcdsaKeyPair,
-    id: Vec<u8>,
-    /// The address its browser believes the page is at.
-    origin: String,
-}
-
-impl Passkey {
-    fn new(origin: &str) -> Self {
-        let rng = SystemRandom::new();
-        let document = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, document.as_ref()).unwrap();
-        let mut id = vec![0u8; 32];
-        aws_lc_rs::rand::fill(&mut id).unwrap();
-        Self {
-            key,
-            id,
-            origin: origin.to_owned(),
-        }
-    }
-
-    fn rp_id_hash(&self) -> Vec<u8> {
-        let host = self.origin.split("://").nth(1).unwrap();
-        sha256(host.split(':').next().unwrap().as_bytes())
-    }
-
-    fn client_data(&self, kind: &str, challenge: &str) -> Vec<u8> {
-        json!({
-            "type": kind,
-            "challenge": challenge,
-            "origin": self.origin,
-            "crossOrigin": false,
-        })
-        .to_string()
-        .into_bytes()
-    }
-
-    /// What `navigator.credentials.create` hands the page.
-    fn create(&self, asked: &Value) -> Value {
-        let challenge = asked["publicKey"]["challenge"].as_str().unwrap();
-        let client_data = self.client_data("webauthn.create", challenge);
-
-        // The public key, as a COSE key: EC2, ES256, P-256, x, y.
-        let point = self.key.public_key().as_ref();
-        assert_eq!((point.len(), point[0]), (65, 4));
-        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21];
-        cose.extend(cbor_bytes(&point[1..33]));
-        cose.push(0x22);
-        cose.extend(cbor_bytes(&point[33..]));
-
-        let mut auth_data = self.rp_id_hash();
-        auth_data.push(PRESENT | VERIFIED | ATTESTED);
-        auth_data.extend([0u8; 4]); // signature counter
-        auth_data.extend([0u8; 16]); // no authenticator model
-        auth_data.extend((self.id.len() as u16).to_be_bytes());
-        auth_data.extend(&self.id);
-        auth_data.extend(cose);
-
-        let mut attestation = vec![0xa3];
-        attestation.extend(cbor_text("fmt"));
-        attestation.extend(cbor_text("none"));
-        attestation.extend(cbor_text("attStmt"));
-        attestation.push(0xa0);
-        attestation.extend(cbor_text("authData"));
-        attestation.extend(cbor_bytes(&auth_data));
-
-        json!({
-            "id": b64(&self.id),
-            "rawId": b64(&self.id),
-            "type": "public-key",
-            "response": {
-                "attestationObject": b64(&attestation),
-                "clientDataJSON": b64(&client_data),
-                "transports": null,
-            },
-        })
-    }
-
-    /// What `navigator.credentials.get` hands the page.
-    fn assert_with(&self, asked: &Value, flags: u8) -> Value {
-        let challenge = asked["publicKey"]["challenge"].as_str().unwrap();
-        let client_data = self.client_data("webauthn.get", challenge);
-        let mut auth_data = self.rp_id_hash();
-        auth_data.push(flags);
-        auth_data.extend([0u8; 4]);
-        let mut signed = auth_data.clone();
-        signed.extend(sha256(&client_data));
-        let signature = self.key.sign(&SystemRandom::new(), &signed).unwrap();
-        json!({
-            "id": b64(&self.id),
-            "rawId": b64(&self.id),
-            "type": "public-key",
-            "response": {
-                "authenticatorData": b64(&auth_data),
-                "clientDataJSON": b64(&client_data),
-                "signature": b64(signature.as_ref()),
-                "userHandle": null,
-            },
-        })
-    }
-
-    fn assert(&self, asked: &Value) -> Value {
-        self.assert_with(asked, PRESENT | VERIFIED)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// A browser, as far as these pages need one
-// ---------------------------------------------------------------------------
-
-/// The gateway is reached at its numeric address; a link it hands out names
-/// the address the passkeys belong to. Both lead to the same listener.
-struct Browser {
-    base: String,
-    http: reqwest::Client,
-}
-
-impl Browser {
-    fn path(link: &str) -> &str {
-        let after = link.split("://").nth(1).unwrap();
-        &after[after.find('/').unwrap()..]
-    }
-
-    async fn get(&self, link: &str) -> (u16, String, reqwest::header::HeaderMap) {
-        let response = self
-            .http
-            .get(format!("{}{}", self.base, Self::path(link)))
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        (status, response.text().await.unwrap(), headers)
-    }
-
-    async fn post(&self, link: &str, step: &str, body: &Value) -> (u16, Value) {
-        let response = self
-            .http
-            .post(format!("{}{}/{step}", self.base, Self::path(link)))
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(Value::Null))
-    }
-
-    /// Approve a change as the page's script does.
-    async fn approve(&self, link: &str, passkey: &Passkey) -> (u16, Value) {
-        let (status, asked) = self.post(link, "begin", &json!({})).await;
-        assert_eq!(status, 200, "{asked}");
-        assert_eq!(asked["publicKey"]["userVerification"], "required");
-        self.post(link, "finish", &passkey.assert(&asked)).await
-    }
-
-    /// Enrol a passkey as the page's script does.
-    async fn enrol(&self, link: &str, passkey: &Passkey) -> (u16, Value) {
-        let (status, asked) = self.post(link, "begin", &json!({})).await;
-        assert_eq!(status, 200, "{asked}");
-        self.post(link, "finish", &passkey.create(&asked)).await
-    }
-}
 
 // ---------------------------------------------------------------------------
 
@@ -275,10 +62,7 @@ async fn enrolled() -> Setup {
     let running = spawn_with_socket(Config::default()).await;
     let local = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
     let origin = format!("http://localhost:{}", running.addr.port());
-    let browser = Browser {
-        base: running.url(),
-        http: reqwest::Client::new(),
-    };
+    let browser = Browser::new(running.url());
     let mock = format!("http://{}", mock.addr);
 
     // Before any passkey exists, all of this is applied at once.
@@ -321,10 +105,7 @@ async fn the_first_passkey_is_enrolled_from_the_machine_itself_through_a_link_th
     let running = spawn_with_socket(Config::default()).await;
     let local = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
     let origin = format!("http://localhost:{}", running.addr.port());
-    let browser = Browser {
-        base: running.url(),
-        http: reqwest::Client::new(),
-    };
+    let browser = Browser::new(running.url());
     let admin = local
         .create_client(&CreateClient {
             name: "agent".into(),
@@ -558,15 +339,7 @@ async fn a_changed_address_waits_for_a_passkey_whoever_asks() {
 
     // The right passkey answering the challenge of a page at another address:
     // what a look-alike site would obtain.
-    let phished = Passkey {
-        key: EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_ASN1_SIGNING,
-            phone.key.to_pkcs8v1().unwrap().as_ref(),
-        )
-        .unwrap(),
-        id: phone.id.clone(),
-        origin: "http://evil.localhost:1".into(),
-    };
+    let phished = phone.at("http://evil.localhost:1");
     let (_, asked_again) = browser.post(link(&change), "begin", &json!({})).await;
     let (status, refused) = browser
         .post(link(&change), "finish", &phished.assert(&asked_again))
@@ -1103,4 +876,161 @@ async fn the_command_line_says_where_a_held_change_is_approved() {
         "{}",
         text(&output.stdout)
     );
+}
+
+/// With every passkey lost nothing can be approved, a passkey's removal
+/// included. The way back does not go through the gateway: it is whoever
+/// can write the gateway's own files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_passkeys_are_reset_from_the_gateways_own_files() {
+    let state = tempfile::tempdir().unwrap();
+    let running = spawn_in(Config::default(), state.path()).await;
+    let local = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
+    let origin = format!("http://localhost:{}", running.addr.port());
+    let browser = Browser::new(running.url());
+    local
+        .create_provider(&CreateProvider {
+            name: "acme".into(),
+            spec: Some(openai("http://127.0.0.1:9/o".into())),
+            ..CreateProvider::default()
+        })
+        .await
+        .unwrap();
+    let enrol = |name: &'static str| {
+        let (local, browser, origin) = (&local, &browser, origin.clone());
+        async move {
+            let enrolment = local
+                .add_passkey(&AddPasskey {
+                    name: name.into(),
+                    url: Some(origin.clone()),
+                })
+                .await
+                .unwrap();
+            let passkey = Passkey::new(&origin);
+            assert_eq!(browser.enrol(&enrolment.url, &passkey).await.0, 200);
+            passkey
+        }
+    };
+    let phone = enrol("phone").await;
+
+    // Two changes wait; even the admin socket cannot make them, or remove
+    // the passkey, without the passkey.
+    let held = |result: Result<(), homebase_client::Error>| match result {
+        Err(homebase_client::Error::ApprovalNeeded(change)) => *change,
+        other => panic!("expected the change to wait, got {other:?}"),
+    };
+    let removal = held(local.remove_provider("acme").await);
+    held(local.remove_passkey("phone").await);
+    assert_eq!(local.pending(false).await.unwrap().len(), 2);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_homebase"));
+        command
+            .current_dir(scratch.path())
+            .stdin(Stdio::null())
+            .args(args);
+        for name in [
+            "HOMEBASE_CONFIG",
+            "HOMEBASE_SOCKET",
+            "HOMEBASE_URL",
+            "HOMEBASE_TOKEN",
+            "HOMEBASE_STATE_DIR",
+            "STATE_DIRECTORY",
+            "SUDO_USER",
+        ] {
+            command.env_remove(name);
+        }
+        command.env("USER", "tester");
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let dir = state.path().to_str().unwrap();
+
+    // It asks first, and with nobody to ask it does nothing.
+    let output = run(&["passkey", "reset", "--state-dir", dir])
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("--yes"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(local.passkeys().await.unwrap().len(), 1);
+    // It does not make a database where there is none.
+    let empty = scratch.path().to_str().unwrap();
+    let output = run(&["passkey", "reset", "--state-dir", empty, "--yes"])
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("there is no gateway database"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+
+    // The reset, while the gateway runs.
+    let output = run(&["--json", "passkey", "reset", "--state-dir", dir, "--yes"])
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["removed"], json!(["phone"]));
+    assert_eq!(json["withdrawn"], 2);
+
+    // The gateway sees it at once: nothing is enrolled, nothing waits, and
+    // what waited was not made and cannot be approved any more.
+    let approvals = local.status().await.unwrap().approvals;
+    assert!(!approvals.enforced);
+    assert_eq!((approvals.passkeys, approvals.pending), (0, 0));
+    assert_eq!(approvals.origin, None);
+    assert!(local.passkeys().await.unwrap().is_empty());
+    assert!(local.pending(false).await.unwrap().is_empty());
+    let given_up = local.pending_change(&removal.id).await.unwrap();
+    assert_eq!(given_up.state, PendingState::Denied);
+    assert_eq!(
+        given_up.decided_by.as_deref(),
+        Some("passkey reset by tester")
+    );
+    local.provider("acme").await.unwrap();
+    let link = removal.approve_url.unwrap();
+    let (status, refused) = browser.post(&link, "begin", &json!({})).await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("it was denied"),
+        "{refused}"
+    );
+    local.provider("acme").await.unwrap();
+    let log = local.audit(20).await.unwrap();
+    let line = log.iter().find(|e| e.action == "passkey.reset").unwrap();
+    assert_eq!(line.actor, "passkey reset by tester");
+    assert_eq!(line.detail, json!({"removed": ["phone"], "withdrawn": 2}));
+
+    // Changes are applied at once again.
+    local.remove_provider("acme").await.unwrap();
+    // A second reset has nothing to do and says so.
+    let output = run(&["passkey", "reset", "--state-dir", dir, "--yes"])
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("No passkey was enrolled"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    // A new first passkey is enrolled as the first one was, and the lost
+    // one stays lost.
+    let laptop = enrol("laptop").await;
+    assert!(local.status().await.unwrap().approvals.enforced);
+    let asked = held(local.remove_passkey("laptop").await);
+    let link = asked.approve_url.unwrap();
+    assert_ne!(browser.approve(&link, &phone).await.0, 200);
+    assert_eq!(browser.approve(&link, &laptop).await.0, 200);
+    assert!(!local.status().await.unwrap().approvals.enforced);
 }
