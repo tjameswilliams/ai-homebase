@@ -51,7 +51,7 @@ Version 0.1. It runs on Linux and macOS.
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
-| Desktop window with the views and actions of the terminal interface, in the packages of releases after 0.4.0 | |
+| Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -119,7 +119,7 @@ Both install the `homebase` command and start nothing: no service runs
 until you [ask for one](#running-as-a-service). `brew upgrade` and
 `apt upgrade` bring new versions.
 
-The [desktop window](#desktop-window) comes with releases after 0.4.0.
+The [desktop window](#desktop-window) comes with release 0.5.0 and later.
 Homebrew installs it with the gateway, as the `homebase-desktop` command
 and, on macOS, as `Homebase.app`. With apt it is a package of its own, so
 that a server gets the gateway without a window program:
@@ -489,7 +489,7 @@ The interface needs a window of at least 70 x 16.
 ## Desktop window
 
 ```bash
-homebase-desktop                              # installed with a release after 0.4.0
+homebase-desktop                              # installed with release 0.5.0 or later
 cargo run --release -p homebase-desktop       # or from a checkout of this repository
 ```
 

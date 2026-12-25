@@ -1,6 +1,6 @@
 [package]
 name = "homebase-desktop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A window onto a homebase gateway: providers, balances, usage and approvals"
 license = "MIT OR Apache-2.0"
@@ -38,9 +38,9 @@ assets = [
 pictures = ["egui_kittest/wgpu", "egui_kittest/snapshot"]
 
 [dependencies]
-homebase-api = { version = "0.4.0", path = "../api" }
-homebase-client = { version = "0.4.0", path = "../client" }
-homebase-app-state = { version = "0.4.0", path = "../app-state" }
+homebase-api = { version = "0.5.0", path = "../api" }
+homebase-client = { version = "0.5.0", path = "../client" }
+homebase-app-state = { version = "0.5.0", path = "../app-state" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
