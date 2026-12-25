@@ -334,6 +334,7 @@ fn on_event(model: &mut Model, event: Event) -> Vec<Command> {
         }
         EventKind::RequestFinished(_) => Vec::new(),
         EventKind::BalanceChanged { .. } => vec![Command::LoadBalances],
+        EventKind::ApprovalsChanged => vec![Command::LoadStatus, Command::LoadAudit],
         // Events were missed; nothing held here can be trusted.
         EventKind::Reset => return vec![Command::LoadAll],
     };

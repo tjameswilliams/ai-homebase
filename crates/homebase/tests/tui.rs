@@ -132,6 +132,7 @@ fn sample() -> Model {
         master_key_source: "systemd credential".into(),
         persistent: true,
         event_seq: 42,
+        approvals: Default::default(),
     });
     model.settings = Some(Settings {
         public_url: Some("https://gateway.example.ts.net:8787".into()),
@@ -480,7 +481,7 @@ fn the_views_look_like_this() {
     act(&mut model, Action::NextTab);
     insta::assert_snapshot!("audit", render(&model, 100, 16));
     act(&mut model, Action::NextTab);
-    insta::assert_snapshot!("status", render(&model, 100, 22));
+    insta::assert_snapshot!("status", render(&model, 100, 24));
 
     insta::assert_snapshot!("window_too_small", render(&model, 50, 10));
     insta::assert_snapshot!(

@@ -999,6 +999,12 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
                 Cell::from(""),
                 Cell::from("balance read").style(dim()),
             ]),
+            EventKind::ApprovalsChanged => Row::new([
+                time,
+                Cell::from(""),
+                Cell::from(""),
+                Cell::from("approvals changed").style(warn()),
+            ]),
             EventKind::Reset => Row::new([time]),
         }
     });
@@ -1151,6 +1157,30 @@ fn status(frame: &mut Frame, area: Rect, model: &Model) {
         sheet.styled("Storage", "memory only: nothing survives a restart", warn());
     }
     sheet.row("Master key", &status.master_key_source);
+    let approvals = &status.approvals;
+    if !approvals.enforced {
+        sheet.row(
+            "Approvals",
+            "off: no passkey is enrolled, so every change is applied at once",
+        );
+    } else if approvals.pending == 0 {
+        sheet.row(
+            "Approvals",
+            "on: sensitive changes wait for a passkey; nothing is waiting",
+        );
+    } else {
+        sheet.styled(
+            "Approvals",
+            format!(
+                "{} waiting for a passkey: see `homebase pending list`",
+                match approvals.pending {
+                    1 => "1 change is".to_owned(),
+                    n => format!("{n} changes are"),
+                }
+            ),
+            warn(),
+        );
+    }
 
     let unbound: Vec<&str> = model
         .providers

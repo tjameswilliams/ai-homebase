@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use crate::admin::{self, LocalSocket};
 use crate::gateway::Gateway;
 use crate::mcp;
+use crate::pages;
 use crate::proxy::{self, gateway_error};
 
 /// How long in-flight streams may keep running after shutdown is requested.
@@ -58,6 +59,7 @@ pub fn tcp_router(gateway: Arc<Gateway>) -> Router {
         .route("/healthz", get(healthz))
         .nest("/api/v1", admin::router(gateway.clone()))
         .merge(mcp_routes(gateway.clone()))
+        .merge(pages::router())
         .fallback(proxy::handle)
         .layer(axum::middleware::from_fn(refuse_funnel))
         .with_state(gateway)

@@ -59,7 +59,20 @@ impl From<OpError> for ToolError {
         if let OpError::Internal(cause) = &e {
             tracing::error!(error = format!("{cause:#}"), "MCP tool failed");
         }
-        ToolError(e.to_string())
+        match e {
+            // The model is told plainly that nothing changed, and what the
+            // person has to do; it has no way to approve.
+            OpError::ApprovalNeeded(pending) => ToolError(format!(
+                "Not done. This change ({}) waits for the user to approve it with a passkey{}. Tell the user; it cannot be approved from here, and asking again only adds another request. It expires in a day if nobody approves it.",
+                pending.summary,
+                pending
+                    .approve_url
+                    .as_ref()
+                    .map(|url| format!(", on this page: {url}"))
+                    .unwrap_or_default()
+            )),
+            e => ToolError(e.to_string()),
+        }
     }
 }
 

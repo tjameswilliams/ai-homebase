@@ -12,10 +12,14 @@ use clap::{Args, Parser, Subcommand};
 use homebase::gateway::{Gateway, StateLocation};
 use homebase::{Config, lifecycle, paths, server, service};
 use homebase_api::{
-    AuthSpec, CreateClient, CreateProvider, EventKind, ProviderSpec, ProviderView, Role, Source,
-    SurfaceSpec, UpdateProvider,
+    AddPasskey, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind, PendingChange,
+    PendingState, ProviderSpec, ProviderView, Role, Source, SurfaceSpec, UpdateProvider,
 };
 use homebase_client::{Client, Endpoint};
+
+/// What a command exits with when its change was kept for approval: not
+/// done, and not an error.
+const APPROVAL_NEEDED: u8 = 3;
 
 #[derive(Parser)]
 #[command(
@@ -67,6 +71,12 @@ enum Cmd {
     /// Manage the keys clients use to call the gateway
     #[command(subcommand)]
     Client(ClientCmd),
+    /// Changes waiting for approval with a passkey
+    #[command(subcommand)]
+    Pending(PendingCmd),
+    /// The passkeys that approve sensitive changes
+    #[command(subcommand)]
+    Passkey(PasskeyCmd),
     /// Print settings that point a harness at a provider through the gateway
     Connect {
         provider: String,
@@ -278,6 +288,41 @@ enum ClientCmd {
     },
     /// Revoke a client key
     Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum PendingCmd {
+    /// List the changes that are waiting
+    List {
+        /// Also the ones approved, denied, expired or failed in the last month
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one change and where it is approved
+    Show { id: String },
+    /// Take back a change that is waiting
+    Withdraw { id: String },
+}
+
+#[derive(Subcommand)]
+enum PasskeyCmd {
+    /// List the enrolled passkeys
+    List,
+    /// Enrol a passkey: prints a link to open in a browser, good for fifteen minutes
+    ///
+    /// The first passkey can only be asked for on the machine the gateway
+    /// runs on, over its admin socket. From then on sensitive changes wait
+    /// for approval, and so does enrolling another passkey.
+    Add {
+        /// A name for it, such as the device it lives on
+        name: String,
+        /// The address the gateway is opened at in a browser, which the
+        /// passkeys will belong to [default: the gateway's public URL]
+        #[arg(long, value_name = "URL")]
+        at: Option<String>,
+    },
+    /// Remove a passkey, by its name or the start of its id
+    Remove { which: String },
 }
 
 #[derive(Subcommand)]
@@ -842,6 +887,152 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
     Ok(())
 }
 
+/// A change that is waiting, or was: what it is and where it stands.
+fn describe_change(change: &PendingChange) -> String {
+    let mut lines = vec![change.summary.clone()];
+    for detail in &change.details {
+        lines.push(format!("  {}: {}", detail.label, detail.value));
+    }
+    lines.push(format!(
+        "  asked for by: {}, {}",
+        change.requested_by,
+        when(change.requested_at)
+    ));
+    match change.state {
+        PendingState::Pending => {
+            lines.push(format!("  waiting until: {}", when(change.expires_at)));
+            lines.push(match &change.approve_url {
+                Some(url) => format!("  approve it at: {url}"),
+                None => "  no passkey is enrolled, so it cannot be approved".to_owned(),
+            });
+        }
+        state => {
+            let by = change
+                .decided_by
+                .as_deref()
+                .map(|by| format!(" by {by}"))
+                .unwrap_or_default();
+            let at = change
+                .decided_at
+                .map(|at| format!(", {}", when(at)))
+                .unwrap_or_default();
+            lines.push(format!("  {state}{by}{at}"));
+            if let Some(note) = &change.note {
+                lines.push(format!("  {note}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+async fn pending(cli: &Cli, command: PendingCmd) -> Result<()> {
+    let client = connect(cli)?;
+    match command {
+        PendingCmd::List { all } => {
+            let changes = client.pending(all).await?;
+            if cli.json {
+                return print_json(&changes);
+            }
+            if changes.is_empty() {
+                println!("Nothing is waiting for approval.");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = changes
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.id.clone(),
+                        c.state.to_string(),
+                        c.summary.clone(),
+                        c.requested_by.clone(),
+                        when(c.requested_at),
+                    ]
+                })
+                .collect();
+            table(&["ID", "STATE", "CHANGE", "ASKED FOR BY", "WHEN"], &rows);
+            if let Some(url) = changes.iter().find_map(|c| c.approve_url.as_deref()) {
+                let page = url.rsplit_once('/').map_or(url, |(page, _)| page);
+                println!("\nApprove one in a browser, with a passkey, at {page}/<ID>");
+            }
+        }
+        PendingCmd::Show { id } => {
+            let change = client.pending_change(&id).await?;
+            if cli.json {
+                return print_json(&change);
+            }
+            println!("{}", describe_change(&change));
+        }
+        PendingCmd::Withdraw { id } => {
+            let change = client.withdraw_pending(&id).await?;
+            if cli.json {
+                return print_json(&change);
+            }
+            println!("withdrawn: {}", change.summary);
+        }
+    }
+    Ok(())
+}
+
+async fn passkeys(cli: &Cli, command: PasskeyCmd) -> Result<()> {
+    let client = connect(cli)?;
+    match command {
+        PasskeyCmd::List => {
+            let passkeys = client.passkeys().await?;
+            if cli.json {
+                return print_json(&passkeys);
+            }
+            if passkeys.is_empty() {
+                println!(
+                    "No passkey is enrolled, so every change is applied at once.\n\
+                     Enrol one, on the machine the gateway runs on, with: homebase passkey add <name>"
+                );
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = passkeys
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.name.clone(),
+                        p.id.clone(),
+                        when(p.added_at),
+                        p.used_at.map(when).unwrap_or_else(|| "never".to_owned()),
+                    ]
+                })
+                .collect();
+            table(&["NAME", "ID", "ENROLLED", "LAST USED"], &rows);
+        }
+        PasskeyCmd::Add { name, at } => {
+            let enrolment = client
+                .add_passkey(&AddPasskey {
+                    name: name.clone(),
+                    url: at,
+                })
+                .await?;
+            if cli.json {
+                return print_json(&enrolment);
+            }
+            // The link goes to standard output alone, as a new key does.
+            eprintln!(
+                "Open this link in a browser on the device the passkey {name:?} will live on.\n\
+                 It works once, until {}:\n",
+                when(enrolment.expires_at)
+            );
+            println!("{}", enrolment.url);
+            eprintln!(
+                "\nOnce a passkey is enrolled, sensitive changes wait for it: a provider's addresses,\n\
+                 replacing or deleting a key, removing a provider, an admin client key, and passkeys."
+            );
+        }
+        PasskeyCmd::Remove { which } => {
+            client.remove_passkey(&which).await?;
+            if !cli.json {
+                println!("removed {which}");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn status(cli: &Cli) -> Result<()> {
     let client = connect(cli)?;
     let status = client.status().await?;
@@ -871,6 +1062,17 @@ async fn status(cli: &Cli) -> Result<()> {
         }
     );
     println!("  master key:   {}", status.master_key_source);
+    let approvals = &status.approvals;
+    if approvals.enforced {
+        println!(
+            "  approvals:    sensitive changes wait for a passkey ({} enrolled, at {}); {} waiting",
+            approvals.passkeys,
+            approvals.origin.as_deref().unwrap_or("an unknown address"),
+            approvals.pending
+        );
+    } else {
+        println!("  approvals:    off: no passkey is enrolled, so every change is applied at once");
+    }
     if !status.persistent {
         println!("  registry:     in memory (lost on exit)");
     }
@@ -889,6 +1091,7 @@ async fn follow_events(cli: &Cli) -> Result<()> {
                 EventKind::ProviderChanged { name, change } => {
                     format!("provider {name}: {change:?}")
                 }
+                EventKind::ApprovalsChanged => "approvals changed".to_owned(),
                 EventKind::ClientChanged { name, change } => {
                     format!("client key {name}: {change:?}")
                 }
@@ -941,6 +1144,8 @@ async fn run(mut cli: Cli) -> Result<()> {
         Cmd::Tailnet(command) => tailnet_cli::run(cli, &command).await,
         Cmd::Provider(command) => provider(cli, command).await,
         Cmd::Client(command) => client_keys(cli, command).await,
+        Cmd::Pending(command) => pending(cli, command).await,
+        Cmd::Passkey(command) => passkeys(cli, command).await,
         Cmd::Status => status(cli).await,
         Cmd::Events => follow_events(cli).await,
         Cmd::Usage(args) => ledger_cli::usage(cli, args).await,
@@ -1125,9 +1330,28 @@ fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.json;
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            // Not a failure of the command, and not done either.
+            if let Some(homebase_client::Error::ApprovalNeeded(change)) =
+                e.downcast_ref::<homebase_client::Error>()
+            {
+                if json {
+                    let _ = print_json(&Awaiting {
+                        pending: (**change).clone(),
+                    });
+                } else {
+                    eprintln!("Not done yet: this change waits for approval with a passkey.\n");
+                    eprintln!("{}", describe_change(change));
+                    eprintln!(
+                        "\nSee what is waiting with `homebase pending list`; take this one back with `homebase pending withdraw {}`.",
+                        change.id
+                    );
+                }
+                return ExitCode::from(APPROVAL_NEEDED);
+            }
             eprintln!("error: {e:#}");
             let text = format!("{e:#}");
             if text.contains("could not reach the gateway") && text.contains("ermission denied") {

@@ -36,6 +36,12 @@ use crate::store::{Audit, ClientRow, KeyRow, ProviderRow, Store, now};
 use crate::templates;
 use crate::upstream::{ClientPair, Upstreams};
 
+mod approval;
+
+pub use approval::Applied;
+use approval::Operation;
+pub(crate) use approval::page_nonce;
+
 /// How long a provider's model list is reused before asking again.
 /// The `meta` key of the stored public URL.
 const PUBLIC_URL: &str = "public_url";
@@ -71,6 +77,11 @@ pub enum OpError {
     Invalid(String),
     #[error("{0}")]
     Upstream(String),
+    #[error("{0}")]
+    Forbidden(String),
+    /// The change was not made: it waits for a person to approve it.
+    #[error("this change waits for approval with a passkey{}", .0.approve_url.as_ref().map(|url| format!(": {url}")).unwrap_or_default())]
+    ApprovalNeeded(Box<homebase_api::PendingChange>),
     #[error("internal error; see the gateway log")]
     Internal(#[from] anyhow::Error),
 }
@@ -136,6 +147,8 @@ pub struct Gateway {
     /// Serialises "write, then rebuild the snapshot".
     reload_lock: Mutex<()>,
     models: Mutex<HashMap<String, CachedModels>>,
+    /// Enrolments and approvals under way in browsers.
+    ceremonies: Mutex<approval::Ceremonies>,
     pub events: EventBus,
     closing: watch::Sender<bool>,
     started: Instant,
@@ -192,6 +205,7 @@ impl Gateway {
             }),
             reload_lock: Mutex::new(()),
             models: Mutex::new(HashMap::new()),
+            ceremonies: Mutex::default(),
             events: EventBus::new(),
             closing: watch::channel(false).0,
             started: Instant::now(),
@@ -399,6 +413,7 @@ impl Gateway {
             master_key_source: self.key_source.clone(),
             persistent: self.persistent,
             event_seq: self.events.last_seq(),
+            approvals: self.approvals().unwrap_or_default(),
         }
     }
 
@@ -451,7 +466,19 @@ impl Gateway {
         self.store.provider(name)?.ok_or_else(|| no_provider(name))
     }
 
+    /// Register a provider. One made from a built-in template goes to an
+    /// address the gateway already knows; one with addresses of its own is a
+    /// sensitive change.
     pub fn create_provider(&self, actor: &str, req: CreateProvider) -> Op<ProviderView> {
+        if req.spec.is_some() {
+            self.new_provider(&req)?;
+            self.gate(actor, Operation::CreateProvider { req: req.clone() })?;
+        }
+        self.create_provider_now(actor, req)
+    }
+
+    /// Check a request for a new provider, and work out its description.
+    fn new_provider(&self, req: &CreateProvider) -> Op<(ProviderSpec, Vec<(String, String)>)> {
         validate_provider_name(&req.name).map_err(invalid)?;
         if self.config.providers.contains_key(&req.name)
             || self.store.provider(&req.name)?.is_some()
@@ -470,7 +497,7 @@ impl Gateway {
                     .ok_or_else(|| OpError::Invalid(format!("there is no template {id:?}")))?,
             ),
         };
-        let spec = match (req.spec, template) {
+        let spec = match (req.spec.clone(), template) {
             (Some(spec), _) => spec,
             (None, Some(template)) => template.spec.clone(),
             (None, None) => {
@@ -481,6 +508,11 @@ impl Gateway {
         };
         resolve_provider(&spec, None).map_err(invalid)?;
         let origins = spec_origins(&spec).map_err(invalid)?;
+        Ok((spec, origins))
+    }
+
+    fn create_provider_now(&self, actor: &str, req: CreateProvider) -> Op<ProviderView> {
+        let (spec, origins) = self.new_provider(&req)?;
 
         self.store.insert_provider(
             Audit {
@@ -501,7 +533,31 @@ impl Gateway {
         self.provider(&req.name)
     }
 
+    /// Change a provider. Sending its requests, and so its key, somewhere
+    /// they did not go before is a sensitive change.
     pub fn update_provider(
+        &self,
+        actor: &str,
+        name: &str,
+        req: UpdateProvider,
+    ) -> Op<ProviderView> {
+        let row = self.stored(name)?;
+        if let Some(spec) = &req.spec {
+            resolve_provider(spec, None).map_err(invalid)?;
+            if approval::moves(&row.spec, spec) {
+                self.gate(
+                    actor,
+                    Operation::UpdateProvider {
+                        name: name.to_owned(),
+                        req: req.clone(),
+                    },
+                )?;
+            }
+        }
+        self.update_provider_now(actor, name, req)
+    }
+
+    fn update_provider_now(
         &self,
         actor: &str,
         name: &str,
@@ -560,6 +616,17 @@ impl Gateway {
 
     pub fn remove_provider(&self, actor: &str, name: &str) -> Op<()> {
         self.stored(name)?;
+        self.gate(
+            actor,
+            Operation::RemoveProvider {
+                name: name.to_owned(),
+            },
+        )?;
+        self.remove_provider_now(actor, name)
+    }
+
+    fn remove_provider_now(&self, actor: &str, name: &str) -> Op<()> {
+        self.stored(name)?;
         self.store.delete_provider(
             Audit {
                 actor,
@@ -580,7 +647,25 @@ impl Gateway {
     /// Store a provider key. It is bound to the origins of the provider's
     /// current base URLs: if a URL later moves to another origin, the gateway
     /// will not send the key there until it is entered again.
+    ///
+    /// Entering a first key is routine. Replacing one is a sensitive change:
+    /// it decides whose account every later request is charged to.
     pub fn set_key(&self, actor: &str, name: &str, key: &str) -> Op<ProviderView> {
+        let row = self.stored(name)?;
+        let checked = check_secret(key).map_err(invalid)?;
+        if row.key.is_some() {
+            self.gate(
+                actor,
+                Operation::SetKey {
+                    name: name.to_owned(),
+                    key: checked.expose().to_owned(),
+                },
+            )?;
+        }
+        self.set_key_now(actor, name, key)
+    }
+
+    fn set_key_now(&self, actor: &str, name: &str, key: &str) -> Op<ProviderView> {
         let row = self.stored(name)?;
         let key = check_secret(key).map_err(invalid)?;
         let origins = unique(&spec_origins(&row.spec).map_err(invalid)?);
@@ -621,6 +706,19 @@ impl Gateway {
     }
 
     pub fn clear_key(&self, actor: &str, name: &str) -> Op<ProviderView> {
+        // Deleting a key and entering another is replacing it.
+        if self.stored(name)?.key.is_some() {
+            self.gate(
+                actor,
+                Operation::ClearKey {
+                    name: name.to_owned(),
+                },
+            )?;
+        }
+        self.clear_key_now(actor, name)
+    }
+
+    fn clear_key_now(&self, actor: &str, name: &str) -> Op<ProviderView> {
         self.stored(name)?;
         self.store.clear_key(
             Audit {
@@ -790,7 +888,16 @@ impl Gateway {
     }
 
     /// Create a client key. The key is returned here and never again.
+    /// Create a client key. One with the admin role is a sensitive change.
     pub fn create_client(&self, actor: &str, req: CreateClient) -> Op<CreatedClient> {
+        if approval::makes_administrator(&req) {
+            self.new_client(&req)?;
+            self.gate(actor, Operation::CreateClient { req: req.clone() })?;
+        }
+        self.create_client_now(actor, req)
+    }
+
+    fn new_client(&self, req: &CreateClient) -> Op<()> {
         validate_name("client", &req.name).map_err(invalid)?;
         if self.clients()?.iter().any(|c| c.name == req.name) {
             return Err(OpError::Conflict(format!(
@@ -798,6 +905,11 @@ impl Gateway {
                 req.name
             )));
         }
+        Ok(())
+    }
+
+    fn create_client_now(&self, actor: &str, req: CreateClient) -> Op<CreatedClient> {
+        self.new_client(&req)?;
         let key = crypto::new_client_key()?;
         let row = ClientRow {
             name: req.name.clone(),
@@ -1451,6 +1563,7 @@ mod tests {
             db.execute_batch(
                 "UPDATE providers SET spec = json_remove(spec, '$.balance');
                  DROP TABLE requests; DROP TABLE anchors; DROP TABLE balance_readings;
+                 DROP TABLE passkeys; DROP TABLE pending_changes;
                  PRAGMA user_version = 1;",
             )
             .unwrap();

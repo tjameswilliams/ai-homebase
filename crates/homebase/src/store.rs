@@ -12,7 +12,7 @@ use homebase_api::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -103,6 +103,36 @@ const SCHEMA_V3: &str = "
 ALTER TABLE requests ADD COLUMN characters INTEGER;
 ALTER TABLE requests ADD COLUMN audio_ms INTEGER;
 ALTER TABLE requests ADD COLUMN images INTEGER;
+";
+
+/// Added in schema version 4: passkeys, and the changes that wait for one.
+const SCHEMA_V4: &str = "
+CREATE TABLE passkeys (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    credential TEXT NOT NULL,
+    added_at   INTEGER NOT NULL,
+    used_at    INTEGER
+) STRICT;
+
+CREATE TABLE pending_changes (
+    id         TEXT PRIMARY KEY,
+    action     TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    details    TEXT NOT NULL,
+    actor      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    state      TEXT NOT NULL,
+    nonce      BLOB NOT NULL,
+    payload    BLOB NOT NULL,
+    decided_at INTEGER,
+    decided_by TEXT,
+    note       TEXT
+) STRICT;
+
+CREATE INDEX pending_by_state ON pending_changes (state, created_at);
 ";
 
 pub fn now() -> i64 {
@@ -197,6 +227,60 @@ pub struct UsageGroup {
     pub cost_nanos: i64,
 }
 
+/// A passkey as it is stored. `credential` is the library's own record of
+/// it: a public key and a counter, nothing secret.
+#[derive(Debug, Clone)]
+pub struct PasskeyRow {
+    pub id: String,
+    pub name: String,
+    pub credential: String,
+    pub added_at: i64,
+    pub used_at: Option<i64>,
+}
+
+/// A change waiting for approval, or one that waited. `payload` is the
+/// change itself, sealed, and is emptied once the change is decided.
+#[derive(Debug, Clone)]
+pub struct PendingRow {
+    pub id: String,
+    pub action: String,
+    pub target: String,
+    pub summary: String,
+    /// JSON: what to show a person before they approve.
+    pub details: String,
+    pub actor: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub state: String,
+    pub nonce: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub decided_at: Option<i64>,
+    pub decided_by: Option<String>,
+    pub note: Option<String>,
+}
+
+const PENDING_COLUMNS: &str = "id, action, target, summary, details, actor, created_at, expires_at,
+     state, nonce, payload, decided_at, decided_by, note";
+
+fn pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
+    Ok(PendingRow {
+        id: r.get(0)?,
+        action: r.get(1)?,
+        target: r.get(2)?,
+        summary: r.get(3)?,
+        details: r.get(4)?,
+        actor: r.get(5)?,
+        created_at: r.get(6)?,
+        expires_at: r.get(7)?,
+        state: r.get(8)?,
+        nonce: r.get(9)?,
+        payload: r.get(10)?,
+        decided_at: r.get(11)?,
+        decided_by: r.get(12)?,
+        note: r.get(13)?,
+    })
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// The schema version found when the database was opened, when it was
@@ -231,7 +315,7 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut upgraded_from = None;
         // What an older database lacks, oldest first.
-        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3];
+        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
         match version {
             SCHEMA_VERSION => {}
             0 => {
@@ -336,6 +420,176 @@ impl Store {
             None => tx.execute("DELETE FROM meta WHERE key = ?1", [key]),
         })?;
         Ok(())
+    }
+
+    // -- passkeys and pending changes ---------------------------------------
+
+    pub fn passkeys(&self) -> Result<Vec<PasskeyRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, credential, added_at, used_at FROM passkeys ORDER BY added_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PasskeyRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                credential: r.get(2)?,
+                added_at: r.get(3)?,
+                used_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn insert_passkey(&self, audit: Audit<'_>, passkey: &PasskeyRow) -> Result<()> {
+        self.write(audit, |tx| {
+            tx.execute(
+                "INSERT INTO passkeys (id, name, credential, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    passkey.id,
+                    passkey.name,
+                    passkey.credential,
+                    passkey.added_at
+                ],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn delete_passkey(&self, audit: Audit<'_>, id: &str) -> Result<bool> {
+        Ok(self.write(audit, |tx| {
+            tx.execute("DELETE FROM passkeys WHERE id = ?1", [id])
+        })? > 0)
+    }
+
+    /// Note that a passkey was used, and keep what using it changed.
+    pub fn touch_passkey(&self, id: &str, credential: &str, at: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE passkeys SET credential = ?2, used_at = ?3 WHERE id = ?1",
+            params![id, credential, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_pending(&self, audit: Audit<'_>, row: &PendingRow) -> Result<()> {
+        self.write(audit, |tx| {
+            tx.execute(
+                "INSERT INTO pending_changes (id, action, target, summary, details, actor,
+                     created_at, expires_at, state, nonce, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    row.id,
+                    row.action,
+                    row.target,
+                    row.summary,
+                    row.details,
+                    row.actor,
+                    row.created_at,
+                    row.expires_at,
+                    row.state,
+                    row.nonce,
+                    row.payload
+                ],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn pending(&self, id: &str) -> Result<Option<PendingRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("SELECT {PENDING_COLUMNS} FROM pending_changes WHERE id = ?1"),
+                [id],
+                pending_row,
+            )
+            .optional()?)
+    }
+
+    /// Changes still waiting, oldest first; or with `all`, the most recent
+    /// changes whatever became of them, newest first.
+    pub fn pending_list(&self, all: bool, limit: u32) -> Result<Vec<PendingRow>> {
+        let conn = self.lock();
+        let sql = if all {
+            format!(
+                "SELECT {PENDING_COLUMNS} FROM pending_changes ORDER BY created_at DESC, id LIMIT ?1"
+            )
+        } else {
+            format!(
+                "SELECT {PENDING_COLUMNS} FROM pending_changes WHERE state = 'pending'
+                 ORDER BY created_at, id LIMIT ?1"
+            )
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map([limit], pending_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pending_count(&self) -> Result<usize> {
+        let count: i64 = self.lock().query_row(
+            "SELECT COUNT(*) FROM pending_changes WHERE state = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Move a waiting change to `state`, and throw its payload away. False
+    /// when it was not waiting any more: a change is decided once.
+    pub fn decide_pending(
+        &self,
+        audit: Audit<'_>,
+        id: &str,
+        state: &str,
+        by: &str,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let at = now();
+        let decided = tx.execute(
+            "UPDATE pending_changes
+             SET state = ?2, decided_at = ?3, decided_by = ?4, note = ?5,
+                 nonce = x'', payload = x''
+             WHERE id = ?1 AND state = 'pending' AND expires_at > ?3",
+            params![id, state, at, by, note],
+        )? > 0;
+        // A decision that did not happen leaves no line saying it did.
+        if decided {
+            let detail = (!audit.detail.is_null()).then(|| audit.detail.to_string());
+            tx.execute(
+                "INSERT INTO audit (ts, actor, action, target, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![at, audit.actor, audit.action, audit.target, detail],
+            )?;
+        }
+        tx.commit()?;
+        Ok(decided)
+    }
+
+    /// Record what became of a change after it was approved.
+    pub fn note_pending(&self, id: &str, state: &str, note: Option<&str>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE pending_changes SET state = ?2, note = ?3 WHERE id = ?1",
+            params![id, state, note],
+        )?;
+        Ok(())
+    }
+
+    /// Give up on changes nobody approved in time, and forget decided ones
+    /// that are older than `forget_before`. Returns how many expired.
+    pub fn expire_pending(&self, at: i64, forget_before: i64) -> Result<usize> {
+        let conn = self.lock();
+        let expired = conn.execute(
+            "UPDATE pending_changes
+             SET state = 'expired', decided_at = ?1, nonce = x'', payload = x''
+             WHERE state = 'pending' AND expires_at <= ?1",
+            [at],
+        )?;
+        conn.execute(
+            "DELETE FROM pending_changes WHERE state != 'pending' AND created_at < ?1",
+            [forget_before],
+        )?;
+        Ok(expired)
     }
 
     // -- providers ----------------------------------------------------------
@@ -874,6 +1128,153 @@ mod tests {
             fingerprint: "abcdef012345".into(),
             set_at: 5,
         }
+    }
+
+    fn waiting(id: &str, created_at: i64, expires_at: i64) -> PendingRow {
+        PendingRow {
+            id: id.into(),
+            action: "provider.remove".into(),
+            target: "a".into(),
+            summary: "Remove the provider \"a\"".into(),
+            details: "[]".into(),
+            actor: "client:agent".into(),
+            created_at,
+            expires_at,
+            state: "pending".into(),
+            nonce: vec![7; 12],
+            payload: vec![9; 64],
+            decided_at: None,
+            decided_by: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_pending_change_is_decided_once_and_then_holds_nothing() {
+        let store = Store::in_memory().unwrap();
+        let far = now() + 3600;
+        let row = waiting("one", now(), far);
+        store
+            .insert_pending(audit("approval.request", "one"), &row)
+            .unwrap();
+        assert_eq!(store.pending("one").unwrap().unwrap().payload, vec![9; 64]);
+        assert_eq!(store.pending_count().unwrap(), 1);
+
+        let decide = |state| {
+            store
+                .decide_pending(
+                    audit("approval.approve", "one"),
+                    "one",
+                    state,
+                    "passkey:phone",
+                    None,
+                )
+                .unwrap()
+        };
+        assert!(decide("approved"));
+        // Whoever comes second, to approve or to deny, changes nothing.
+        assert!(!decide("denied"));
+        assert!(!decide("approved"));
+        let decided = store.pending("one").unwrap().unwrap();
+        assert_eq!(decided.state, "approved");
+        assert_eq!(decided.decided_by.as_deref(), Some("passkey:phone"));
+        assert!(decided.decided_at.is_some());
+        // What was asked for, which may hold a key, is gone.
+        assert!(decided.nonce.is_empty() && decided.payload.is_empty());
+        assert_eq!(store.pending_count().unwrap(), 0);
+        assert!(store.pending_list(false, 10).unwrap().is_empty());
+        assert_eq!(store.pending_list(true, 10).unwrap().len(), 1);
+        // One request and one decision are in the audit log, and no more.
+        let log = store.audit_log(10).unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|e| e.action == "approval.approve")
+                .count(),
+            1
+        );
+        assert_eq!(log.len(), 2);
+        assert!(!decide("approved"));
+        assert!(
+            !store
+                .decide_pending(audit("approval.deny", "none"), "none", "denied", "x", None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_changes_expire_and_old_decisions_are_forgotten() {
+        let store = Store::in_memory().unwrap();
+        let at = now();
+        for (id, created, expires) in [
+            ("stale", at - 90_000, at - 3600),
+            ("fresh", at - 60, at + 3600),
+            ("ancient", at - 40 * 86_400, at - 39 * 86_400),
+        ] {
+            store
+                .insert_pending(
+                    audit("approval.request", id),
+                    &waiting(id, created, expires),
+                )
+                .unwrap();
+        }
+        // A change past its time cannot be decided even before the sweep.
+        assert!(
+            !store
+                .decide_pending(
+                    audit("approval.approve", "stale"),
+                    "stale",
+                    "approved",
+                    "p",
+                    None
+                )
+                .unwrap()
+        );
+        assert_eq!(store.expire_pending(at, at - 30 * 86_400).unwrap(), 2);
+        let stale = store.pending("stale").unwrap().unwrap();
+        assert_eq!(stale.state, "expired");
+        assert!(stale.payload.is_empty());
+        assert_eq!(store.pending("fresh").unwrap().unwrap().state, "pending");
+        // Expired, and older than a month: no longer kept.
+        assert!(store.pending("ancient").unwrap().is_none());
+        assert_eq!(store.expire_pending(at, at - 30 * 86_400).unwrap(), 0);
+        assert_eq!(store.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn passkeys_are_stored_by_name_and_id() {
+        let store = Store::in_memory().unwrap();
+        let row = |id: &str, name: &str| PasskeyRow {
+            id: id.into(),
+            name: name.into(),
+            credential: "{}".into(),
+            added_at: 5,
+            used_at: None,
+        };
+        store
+            .insert_passkey(audit("passkey.add", "phone"), &row("aa", "phone"))
+            .unwrap();
+        // Neither a name nor a credential is enrolled twice.
+        assert!(
+            store
+                .insert_passkey(audit("passkey.add", "phone"), &row("bb", "phone"))
+                .is_err()
+        );
+        assert!(
+            store
+                .insert_passkey(audit("passkey.add", "other"), &row("aa", "other"))
+                .is_err()
+        );
+        store.touch_passkey("aa", "{\"n\":1}", 77).unwrap();
+        let stored = store.passkeys().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            (stored[0].used_at, stored[0].credential.as_str()),
+            (Some(77), "{\"n\":1}")
+        );
+        store
+            .delete_passkey(audit("passkey.remove", "phone"), "aa")
+            .unwrap();
+        assert!(store.passkeys().unwrap().is_empty());
     }
 
     #[test]

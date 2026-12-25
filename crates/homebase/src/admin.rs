@@ -19,9 +19,10 @@ use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use futures_util::Stream;
 use homebase_api::{
-    AuditEntry, BalanceView, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
-    Event, EventKind, ModelsView, ProviderView, RequestRecord, Role, SetAnchor, SetKey, Settings,
-    Status, TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
+    AddPasskey, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
+    CreateProvider, CreatedClient, Enrolment, Event, EventKind, ModelsView, PasskeyView,
+    PendingChange, ProviderView, RequestRecord, Role, SetAnchor, SetKey, Settings, Status,
+    TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -47,6 +48,8 @@ pub struct ApiError {
     status: StatusCode,
     kind: &'static str,
     message: String,
+    /// The change was not refused: it waits for approval.
+    pending: Option<Box<PendingChange>>,
 }
 
 impl ApiError {
@@ -55,13 +58,32 @@ impl ApiError {
             status,
             kind,
             message: message.into(),
+            pending: None,
         }
+    }
+}
+
+impl ApiError {
+    /// A request body that was not the JSON expected. What was sent is not
+    /// echoed back.
+    pub(crate) fn unreadable(_: JsonRejection) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "the request was not the JSON this address expects",
+        )
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        gateway_error(self.status, self.kind, &self.message)
+        match self.pending {
+            // Accepted, and not done: the caller is told where it is approved.
+            Some(pending) => {
+                (StatusCode::ACCEPTED, Json(Awaiting { pending: *pending })).into_response()
+            }
+            None => gateway_error(self.status, self.kind, &self.message),
+        }
     }
 }
 
@@ -73,6 +95,11 @@ impl From<OpError> for ApiError {
             OpError::Conflict(_) => Self::new(StatusCode::CONFLICT, "conflict", message),
             OpError::Invalid(_) => Self::new(StatusCode::BAD_REQUEST, "invalid_request", message),
             OpError::Upstream(_) => Self::new(StatusCode::BAD_GATEWAY, "upstream_error", message),
+            OpError::Forbidden(_) => Self::new(StatusCode::FORBIDDEN, "forbidden", message),
+            OpError::ApprovalNeeded(pending) => Self {
+                pending: Some(pending),
+                ..Self::new(StatusCode::ACCEPTED, "approval_needed", message)
+            },
             OpError::Internal(cause) => {
                 tracing::error!(error = format!("{cause:#}"), "admin operation failed");
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
@@ -213,6 +240,13 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
         .route("/clients/{name}", axum::routing::delete(remove_client))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/audit", get(audit))
+        .route("/pending", get(pending_changes))
+        .route(
+            "/pending/{id}",
+            get(pending_change).delete(withdraw_pending),
+        )
+        .route("/passkeys", get(passkeys).post(add_passkey))
+        .route("/passkeys/{which}", axum::routing::delete(remove_passkey))
         .route("/events", get(events))
         .fallback(|| async {
             ApiError::new(
@@ -388,6 +422,67 @@ async fn put_settings(
         &caller.actor,
         body.public_url.as_deref(),
     )?))
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PendingQuery {
+    /// Also the changes that are no longer waiting.
+    #[serde(default)]
+    all: bool,
+}
+
+async fn pending_changes(
+    State(gw): State<Arc<Gateway>>,
+    Query(query): Query<PendingQuery>,
+) -> Api<Vec<PendingChange>> {
+    Ok(Json(gw.pending_changes(query.all)?))
+}
+
+async fn pending_change(
+    State(gw): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+) -> Api<PendingChange> {
+    Ok(Json(gw.pending_change(&id)?))
+}
+
+/// Take back a change that is waiting. Approving one is not here: that
+/// takes a passkey, on the page the change names.
+async fn withdraw_pending(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Api<PendingChange> {
+    require(&caller, Role::Admin)?;
+    Ok(Json(gw.withdraw_pending(&caller.actor, &id)?))
+}
+
+async fn passkeys(State(gw): State<Arc<Gateway>>) -> Api<Vec<PasskeyView>> {
+    Ok(Json(gw.passkeys()?))
+}
+
+async fn add_passkey(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    local: Option<Extension<LocalSocket>>,
+    req: Result<Json<AddPasskey>, JsonRejection>,
+) -> Result<(StatusCode, Json<Enrolment>), ApiError> {
+    require(&caller, Role::Admin)?;
+    let enrolment = gw.add_passkey(&caller.actor, local.is_some(), body(req)?)?;
+    Ok((StatusCode::CREATED, Json(enrolment)))
+}
+
+async fn remove_passkey(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(which): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require(&caller, Role::Admin)?;
+    gw.remove_passkey(&caller.actor, &which)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

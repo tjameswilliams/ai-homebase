@@ -516,6 +516,152 @@ pub struct Status {
     pub persistent: bool,
     /// The last event sequence number issued.
     pub event_seq: u64,
+    /// Whether sensitive changes wait for a passkey.
+    #[serde(default)]
+    pub approvals: Approvals,
+}
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+/// How the gateway treats sensitive changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Approvals {
+    /// True once a passkey is enrolled: sensitive changes then wait until a
+    /// person approves them with one. False means they are applied at once.
+    pub enforced: bool,
+    pub passkeys: usize,
+    /// The address the passkeys belong to, where changes are approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Changes waiting to be approved.
+    pub pending: usize,
+}
+
+/// A change that waits for a person to approve it with a passkey.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingChange {
+    pub id: String,
+    /// What kind of change, as the audit log names it: `provider.remove`.
+    pub action: String,
+    /// The provider, client or passkey it changes.
+    pub target: String,
+    /// The change in one line, for a person.
+    pub summary: String,
+    /// What is worth checking before approving it.
+    #[serde(default)]
+    pub details: Vec<Detail>,
+    pub requested_by: String,
+    pub requested_at: i64,
+    pub expires_at: i64,
+    pub state: PendingState,
+    /// The page where it is approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    /// The passkey that approved it, or who withdrew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    /// Why it failed, when it was approved but could not be applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detail {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingState {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    /// Approved, but no longer possible when it came to be applied.
+    Failed,
+}
+
+impl PendingState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PendingState::Pending => "pending",
+            PendingState::Approved => "approved",
+            PendingState::Denied => "denied",
+            PendingState::Expired => "expired",
+            PendingState::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for PendingState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PendingState {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(match text {
+            "pending" => PendingState::Pending,
+            "approved" => PendingState::Approved,
+            "denied" => PendingState::Denied,
+            "expired" => PendingState::Expired,
+            "failed" => PendingState::Failed,
+            other => return Err(format!("unknown state {other:?}")),
+        })
+    }
+}
+
+/// The answer to a change that was not made, because it waits for approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Awaiting {
+    pub pending: PendingChange,
+}
+
+/// A passkey that may approve changes. The credential itself is never shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PasskeyView {
+    /// The start of the credential's id, enough to tell passkeys apart.
+    pub id: String,
+    pub name: String,
+    pub added_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<i64>,
+}
+
+/// A request to enrol a passkey.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddPasskey {
+    /// What to call it: "MacBook", "phone".
+    pub name: String,
+    /// The address the gateway is reached at in a browser. Needed for the
+    /// first passkey when no public address is set; every passkey belongs
+    /// to this address from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Where a passkey is enrolled: a page that works once, for a short time.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Enrolment {
+    pub url: String,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for Enrolment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Enrolment")
+            .field("url", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Gateway-wide settings that can be changed while it runs.
@@ -595,6 +741,9 @@ pub enum EventKind {
     BalanceChanged {
         provider: String,
     },
+    /// A change began or stopped waiting for approval, or a passkey was
+    /// added or removed.
+    ApprovalsChanged,
     /// The subscriber missed events it can no longer be sent. It should
     /// re-read whatever state it displays.
     Reset,
@@ -607,6 +756,7 @@ impl EventKind {
             EventKind::ClientChanged { .. } => "client_changed",
             EventKind::RequestFinished(_) => "request_finished",
             EventKind::BalanceChanged { .. } => "balance_changed",
+            EventKind::ApprovalsChanged => "approvals_changed",
             EventKind::Reset => "reset",
         }
     }

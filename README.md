@@ -43,15 +43,17 @@ Version 0.1. It runs on Linux and macOS.
 
 | Works and is tested | Planned |
 |---|---|
-| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Approval of sensitive changes with a passkey |
-| Provider registry, encrypted key store, client keys with roles | Desktop app |
-| Usage metering, request log, prepaid balances | Status web page |
+| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop app |
+| Provider registry, encrypted key store, client keys with roles | Status web page |
+| Usage metering, request log, prepaid balances | A view of waiting approvals in the terminal interface |
 | Command line, full-screen terminal interface, admin API | |
 | MCP server, so agents can read balances and usage and manage providers | |
 | Service installation (systemd, launchd), Tailscale Serve setup | |
+| Approval of sensitive changes with a passkey | |
 
-Until passkey approval exists, the command line, the terminal interface and
-an agent holding an `admin` key apply every change directly.
+Until a passkey is enrolled, the command line, the terminal interface and an
+agent holding an `admin` key apply every change directly. See
+[Approving sensitive changes](#approving-sensitive-changes).
 
 Besides the mock provider the tests use, it has been run against hosted
 providers with real keys, in both the OpenAI and the Anthropic format.
@@ -394,8 +396,12 @@ on the gateway's machine can run `homebase` itself, so it is not a barrier.
 Changes made through MCP are marked `(mcp)` in the audit log.
 
 Give everyday agents a `read` key. An agent acts on whatever it reads, and a
-web page or a file can tell it to do things you did not ask for; until
-changes need a person's approval, an `admin` key lets it carry them out.
+web page or a file can tell it to do things you did not ask for. With an
+`admin` key it can carry them out, unless a passkey is enrolled: then
+`remove_provider`, and a `register_provider` or `update_provider` that sends
+requests somewhere new, are not made. The tool answers that the change is
+waiting and gives the page where you approve it. See
+[Approving sensitive changes](#approving-sensitive-changes).
 
 ### What an agent cannot do
 
@@ -407,6 +413,7 @@ changes need a person's approval, an `admin` key lets it carry them out.
 - **Redirect a key.** Moving a provider to another host leaves its key
   unusable there until you enter it again, the same as everywhere else.
 - **Create or remove client keys**, or change the gateway's address.
+- **Approve a change.** No tool, and no call in the admin API, approves one.
 
 Balances come with their source, and the server's instructions tell the
 agent to say when a figure is an estimate and that an unknown balance is not
@@ -478,6 +485,88 @@ never raise one.
 The admin socket is how the CLI reaches a gateway on the same machine.
 Whoever can open that file is an administrator, so never forward it to a
 network.
+
+Two pages under `/ui` are served to anyone who can reach the listener,
+without a key: the page that approves one change, and the page that enrols
+one passkey. Each is reached by a link that cannot be guessed, and the first
+does nothing without a passkey.
+
+## Approving sensitive changes
+
+A client key, the admin socket and a tailnet identity all say which machine
+or account is asking. An agent running there passes every one of them. A
+passkey that checks your fingerprint, face or PIN is proof that a person was
+present, so the changes that could hand a key to someone else, lock you out
+or make a new administrator can be made to wait for one.
+
+Approvals are off until a passkey is enrolled. Enrol the first on the
+machine the gateway runs on:
+
+```bash
+homebase passkey add phone --at https://gateway.example.ts.net
+```
+
+It prints a link that works once, for fifteen minutes. Open it on the device
+the passkey will live on. `--at` is the address you open the gateway at in a
+browser, and the passkeys belong to it from then on: browsers only use
+passkeys over HTTPS with a name, such as the one `homebase tailnet setup`
+gives the gateway, or on `http://localhost:<port>` on the machine itself.
+Without `--at` the gateway's public URL is used. The first passkey cannot be
+asked for with a client key over the network, whatever its role.
+
+From then on these wait, whoever asks: the command line, the terminal
+interface, the admin API, the admin socket or an agent over MCP.
+
+| Waits for a passkey | Applied at once |
+|---|---|
+| A provider with addresses of its own, rather than a built-in template's | A provider from a built-in template |
+| A change that sends a provider's requests, or its balance check, to an address it did not use before | Switching a provider on or off, timeouts, prices, paths on the same address |
+| Replacing or deleting a provider key | Entering a provider's first key |
+| Removing a provider | Starting balances |
+| Creating a client key with the `admin` role | Client keys with any other role, and removing a client key |
+| Enrolling or removing a passkey | The address clients are told to use |
+
+A change that waits is not made. The command line prints what was asked for
+and the page to approve it on, and exits with status 3; the admin API
+answers `202` with the same; an agent is told it is not done and to tell
+you. The page shows what would change, who asked and when. Approving asks
+for the passkey; the gateway checks the answer itself, for that one change,
+and only then makes it. A new `admin` client key is shown on that page, once,
+to whoever approved it. A change nobody approves in a day is given up.
+
+```bash
+homebase pending list            # what is waiting, and where to approve it
+homebase pending withdraw <id>   # take one back
+homebase passkey list
+homebase passkey add laptop      # waits for an existing passkey, then gives a link
+homebase passkey remove phone    # waits too; removing the last turns approvals off
+```
+
+Enrol a second passkey on another device. If every passkey is lost, nothing
+that waits can be approved, and the way back is on the machine itself, as
+whoever owns the database: stop the gateway, run
+`sqlite3 homebase.db 'DELETE FROM passkeys'` in the state directory, and
+start it again.
+
+What this does and does not protect:
+
+- It stops a program that holds an `admin` key, or can open the admin
+  socket, from making these changes alone. It does not stop the changes in
+  the right-hand column: such a program can still switch providers off or
+  create a client key that spends money.
+- It does not stop a program that can write the database. On a Linux system
+  install that takes root or the `homebase` user. On an install that runs as
+  you, a program running as you can do it.
+- A passkey answers only to the address it was enrolled at, so a page
+  somewhere else cannot obtain an approval, and an answer cannot be used for
+  another change or a second time.
+- The tests drive these pages with a passkey implemented in software. With
+  a real passkey it has been tried once, on a Mac at `http://localhost`:
+  enrolling, then approving a moved address, a replaced key and an `admin`
+  client key. It has not yet been tried from a phone, or at a tailnet
+  HTTPS address.
+- The terminal interface says when a change is waiting and counts them on
+  its Status view; it has no list of them yet. Use `homebase pending list`.
 
 ## Where keys live
 
@@ -600,6 +689,10 @@ typed client in `homebase-client`.
 | `GET`, `POST /clients`, `DELETE /clients/{name}` | admin | client keys |
 | `GET`, `PUT /settings` | read, admin | the address clients are told to use |
 | `GET /audit` | read | who changed what |
+| `GET /pending?all=`, `GET /pending/{id}` | read | changes waiting for approval, and decided ones |
+| `DELETE /pending/{id}` | admin | take back a waiting change |
+| `GET /passkeys` | read | the enrolled passkeys |
+| `POST /passkeys`, `DELETE /passkeys/{name}` | admin | ask to enrol or remove one; the first only on the admin socket |
 | `GET /events` | read | server-sent events; resumes with `Last-Event-ID` |
 
 ## Tests
@@ -628,6 +721,16 @@ For metering they check that every kind of answer reaches the client byte
 for byte while its usage is read, that costs are exact, that a provider's
 key is never sent to a balance address it was not entered for, and that the
 request log is written out when the gateway stops.
+
+For approvals, a passkey written in software signs what a browser and a
+security key would, and the tests go through the real pages. They check that
+once one is enrolled a changed address, a replaced or deleted key, a removed
+provider, a new administrator and a passkey change all wait, over the admin
+socket, with an `admin` key and over MCP; that an answer with no challenge,
+a replayed answer, another key, an answer made for a page at another address
+and one with nobody verified are each refused and change nothing; that a
+change is decided once; that a key waiting to be stored appears nowhere; and
+that routine changes still apply at once.
 
 The MCP server is driven by the official SDK's own client, in the current
 protocol style and the older one, over HTTP and through `homebase mcp

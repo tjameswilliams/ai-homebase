@@ -7,9 +7,10 @@ use std::path::PathBuf;
 
 use bytes::{Bytes, BytesMut};
 use homebase_api::{
-    AuditEntry, BalanceView, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
-    ErrorBody, Event, ModelsView, ProviderView, RequestRecord, SetAnchor, SetKey, Settings, Status,
-    TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
+    AddPasskey, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
+    CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, ModelsView, PasskeyView,
+    PendingChange, ProviderView, RequestRecord, SetAnchor, SetKey, Settings, Status, TemplateView,
+    TestResult, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -31,6 +32,10 @@ pub enum Error {
         kind: String,
         message: String,
     },
+    /// The gateway took the change and did not make it: it waits for a
+    /// person to approve it with a passkey.
+    #[error("this change waits for approval with a passkey{}", .0.approve_url.as_ref().map(|url| format!(": {url}")).unwrap_or_default())]
+    ApprovalNeeded(Box<PendingChange>),
     #[error("could not reach the gateway at {endpoint}: {reason}")]
     Connect { endpoint: String, reason: String },
     #[error("the connection to the gateway failed: {0}")]
@@ -197,6 +202,11 @@ impl Client {
             .to_bytes();
         if !status.is_success() {
             return Err(api_error(status, &bytes));
+        }
+        if status == StatusCode::ACCEPTED {
+            return Err(serde_json::from_slice::<Awaiting>(&bytes)
+                .map(|awaiting| Error::ApprovalNeeded(Box::new(awaiting.pending)))
+                .unwrap_or_else(|e| Error::Protocol(e.to_string())));
         }
         if status == StatusCode::NO_CONTENT || bytes.is_empty() {
             return Ok(None);
@@ -403,6 +413,47 @@ impl Client {
             .map_err(|e| Error::Transport(e.to_string()))?
             .to_bytes();
         Ok((status, content_type, body))
+    }
+
+    /// The changes waiting for approval; with `all`, the decided ones too.
+    pub async fn pending(&self, all: bool) -> Result<Vec<PendingChange>> {
+        self.get(&format!("/pending?all={all}")).await
+    }
+
+    pub async fn pending_change(&self, id: &str) -> Result<PendingChange> {
+        self.get(&format!("/pending/{}", encode_query(id))).await
+    }
+
+    /// Take back a change that is waiting. There is no call that approves
+    /// one: that takes a passkey, in a browser.
+    pub async fn withdraw_pending(&self, id: &str) -> Result<PendingChange> {
+        self.call(
+            Method::DELETE,
+            &format!("/pending/{}", encode_query(id)),
+            None,
+        )
+        .await?
+        .ok_or_else(empty)
+    }
+
+    pub async fn passkeys(&self) -> Result<Vec<PasskeyView>> {
+        self.get("/passkeys").await
+    }
+
+    /// Ask to enrol a passkey. The first is allowed at once, on the admin
+    /// socket only; later ones wait for approval like any sensitive change.
+    pub async fn add_passkey(&self, req: &AddPasskey) -> Result<Enrolment> {
+        self.with_body(Method::POST, "/passkeys", req).await
+    }
+
+    pub async fn remove_passkey(&self, which: &str) -> Result<()> {
+        self.call::<serde_json::Value>(
+            Method::DELETE,
+            &format!("/passkeys/{}", encode_query(which)),
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn settings(&self) -> Result<Settings> {

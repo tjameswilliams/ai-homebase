@@ -62,6 +62,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 flate2 = "1.1.11"
 zstd = "0.14.6"
 brotli-decompressor = "6.4.2"
+webauthn-rs = "0.6.3"
 
 [dev-dependencies]
 axum = { version = "0.8.9", features = ["ws", "http1", "tokio"] }
