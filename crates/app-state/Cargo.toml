@@ -1,6 +1,6 @@
 [package]
 name = "homebase-app-state"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "The interface-independent state of a homebase client: model, messages and update function"
 license = "MIT OR Apache-2.0"

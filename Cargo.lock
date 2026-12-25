@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "homebase"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "homebase-api"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "homebase-app-state"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "homebase-api",
  "homebase-client",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "homebase-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "homebase-api",
