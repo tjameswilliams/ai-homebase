@@ -6,29 +6,16 @@ use anyhow::{Result, anyhow};
 
 use crate::config::Config;
 
-/// The admin socket of a system-wide install (`RuntimeDirectory=homebase`).
-pub const SYSTEM_SOCKET: &str = "/run/homebase/homebase.sock";
+pub use homebase_client::locate::SYSTEM_SOCKET;
+use homebase_client::locate::{Env, SOCKET_NAME};
 /// The state directory of a system-wide install (`StateDirectory=homebase`).
 pub const SYSTEM_STATE_DIR: &str = "/var/lib/homebase";
-const SOCKET_NAME: &str = "homebase.sock";
-
-type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The per-user default: `~/Library/Application Support/homebase` on macOS,
 /// `$XDG_STATE_HOME/homebase` or `~/.local/state/homebase` elsewhere.
 pub fn default_state_dir(env: Env<'_>) -> Result<PathBuf> {
-    let home = || {
-        env("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("HOME is not set; pass --state-dir"))
-    };
-    if cfg!(target_os = "macos") {
-        return Ok(home()?.join("Library/Application Support/homebase"));
-    }
-    match env("XDG_STATE_HOME") {
-        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("homebase")),
-        _ => Ok(home()?.join(".local/state/homebase")),
-    }
+    homebase_client::locate::default_state_dir(env)
+        .ok_or_else(|| anyhow!("HOME is not set; pass --state-dir"))
 }
 
 /// An explicit choice wins, then `HOMEBASE_STATE_DIR`, the config file, the

@@ -28,6 +28,8 @@ pub enum Action {
     PageDown,
     Top,
     Bottom,
+    /// Go to one row of the current view's list, as a click does.
+    Select(usize),
     Left,
     Right,
     Add,
@@ -46,6 +48,8 @@ pub enum Action {
     StartingBalance,
     /// Show usage for the next period.
     Period,
+    /// Show usage for one period, as a menu does.
+    ShowPeriod(Period),
     /// Enter, or "yes".
     Confirm,
     /// Escape, or "no".
@@ -540,7 +544,8 @@ fn on_action(model: &mut Model, action: Action) -> Vec<Command> {
         | Action::PageUp
         | Action::PageDown
         | Action::Top
-        | Action::Bottom => move_selection(model, &action),
+        | Action::Bottom
+        | Action::Select(_) => move_selection(model, &action),
         Action::TestAll => {
             let names: Vec<String> = model
                 .providers
@@ -560,6 +565,13 @@ fn on_action(model: &mut Model, action: Action) -> Vec<Command> {
             model.period = model.period.next();
             model.selected.usage = 0;
             return vec![load_usage(model)];
+        }
+        Action::ShowPeriod(period) => {
+            if model.period != period {
+                model.period = period;
+                model.selected.usage = 0;
+                return vec![load_usage(model)];
+            }
         }
         action => match model.tab {
             Tab::Providers => return on_provider_action(model, action),
@@ -584,6 +596,7 @@ fn move_selection(model: &mut Model, action: &Action) {
         Action::PageUp => selected.saturating_sub(10),
         Action::PageDown => (*selected + 10).min(last),
         Action::Top => 0,
+        Action::Select(row) => (*row).min(last),
         _ => last,
     };
 }

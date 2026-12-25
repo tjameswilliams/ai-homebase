@@ -1,0 +1,29 @@
+[package]
+name = "homebase-desktop"
+version = "0.4.0"
+edition = "2024"
+description = "A window onto a homebase gateway: providers, balances, usage and approvals"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "homebase-desktop"
+path = "src/main.rs"
+
+[features]
+# Lets the tests render a picture of every view for a person to look at:
+#   cargo test -p homebase-desktop --features pictures -- --ignored pictures
+pictures = ["egui_kittest/wgpu", "egui_kittest/snapshot"]
+
+[dependencies]
+homebase-api = { version = "0.4.0", path = "../api" }
+homebase-client = { version = "0.4.0", path = "../client" }
+homebase-app-state = { version = "0.4.0", path = "../app-state" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+egui_extras = { version = "0.38", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+
+[dev-dependencies]
+egui = { version = "0.38", default-features = false }
+egui_kittest = { version = "0.38", default-features = false }
+serde_json = "1"

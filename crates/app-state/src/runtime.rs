@@ -321,13 +321,39 @@ impl Session {
     /// Start loading everything and following the event feed. Must be called
     /// inside a tokio runtime.
     pub fn start(client: Client) -> Self {
-        let endpoint = client.endpoint().to_string();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self::begin(client, tx, rx, Vec::new())
+    }
+
+    /// As [`Session::start`], for an interface that draws only when told
+    /// to: `on_news` is called, from another thread, each time there is
+    /// something for [`Session::poll`] to apply.
+    pub fn start_with(client: Client, on_news: impl Fn() + Send + 'static) -> Self {
+        let (tx, mut news) = tokio::sync::mpsc::unbounded_channel();
+        let (forward, rx) = tokio::sync::mpsc::unbounded_channel();
+        let relay = tokio::spawn(async move {
+            while let Some(msg) = news.recv().await {
+                if forward.send(msg).is_err() {
+                    return;
+                }
+                on_news();
+            }
+        });
+        Self::begin(client, tx, rx, vec![relay])
+    }
+
+    fn begin(
+        client: Client,
+        tx: UnboundedSender<Msg>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<Msg>,
+        mut background: Vec<JoinHandle<()>>,
+    ) -> Self {
+        let endpoint = client.endpoint().to_string();
         let runtime = Runtime::new(client, tx);
         let model = crate::Model::new(endpoint, unix_now());
         runtime.run(Command::LoadAll);
         runtime.run(crate::load_usage(&model));
-        let background = vec![runtime.follow_events(), runtime.tick()];
+        background.extend([runtime.follow_events(), runtime.tick()]);
         Self {
             model,
             runtime,
@@ -344,6 +370,17 @@ impl Session {
 
     pub fn act(&mut self, action: crate::Action) {
         self.apply(Msg::Action(action));
+    }
+
+    /// Apply everything that has arrived, without waiting. True when
+    /// something had.
+    pub fn poll(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            self.apply(msg);
+            any = true;
+        }
+        any
     }
 
     /// Wait for news from the gateway (or the clock) and apply all of it.

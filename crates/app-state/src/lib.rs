@@ -10,6 +10,7 @@
 // so plain values that are easy to build and match on beat boxed ones.
 #![allow(clippy::large_enum_variant)]
 
+pub mod describe;
 pub mod format;
 mod model;
 mod runtime;

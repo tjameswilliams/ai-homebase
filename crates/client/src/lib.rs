@@ -3,6 +3,8 @@
 //! It reaches the daemon over its admin unix socket (no key needed; file
 //! permissions decide who may connect) or over HTTP(S) with a client key.
 
+pub mod locate;
+
 use std::path::PathBuf;
 
 use bytes::{Bytes, BytesMut};

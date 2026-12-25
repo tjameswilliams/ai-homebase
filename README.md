@@ -43,7 +43,7 @@ Version 0.1. It runs on Linux and macOS.
 
 | Works and is tested | Planned |
 |---|---|
-| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop app |
+| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Changes from the desktop window |
 | Provider registry, encrypted key store, client keys with roles | |
 | Usage metering, request log, prepaid balances | |
 | Command line, full-screen terminal interface, admin API | |
@@ -51,6 +51,7 @@ Version 0.1. It runs on Linux and macOS.
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
+| Desktop window that shows what the terminal interface shows, read-only, built from source | |
 
 Until a passkey is enrolled, the command line, the terminal interface and an
 agent holding an `admin` key apply every change directly. See
@@ -474,6 +475,54 @@ a terminal you opened yourself, not in one an agent is driving.
 
 The interface needs a window of at least 70 x 16.
 
+## Desktop window
+
+```bash
+cargo run --release -p homebase-desktop       # from a checkout of this repository
+```
+
+A window with the views of the terminal interface: providers with their
+keys' last characters, balances and checks, usage by provider and model for
+a day, a week or a month, client keys, activity as it happens, the audit
+log, the gateway's status, and the changes waiting for approval. It follows
+the gateway's event feed, so it stays current by itself, and it uses the
+same wording as the terminal interface because both take it from
+`crates/app-state`.
+
+For now it only reads. It has no button that changes the gateway; where the
+terminal interface names a key to press, the window names the `homebase`
+command. Two things it does besides showing: **List its models** asks a
+provider for its model list, and on a change that is waiting, **Open the
+approval page** opens that page in your browser, where the passkey is asked
+for as always.
+
+It finds the gateway as the `homebase` command does, with one difference:
+
+```bash
+homebase-desktop                                   # the gateway on this machine
+homebase-desktop --socket /run/homebase/homebase.sock
+HOMEBASE_TOKEN=<key> homebase-desktop --url https://<gateway>   # a key with the role read
+```
+
+It reads no config file, so a gateway whose socket is somewhere unusual has
+to be named with `--socket` or `HOMEBASE_SOCKET`. With a system service it
+needs the same access to the admin socket as every other command.
+
+What to know before relying on it:
+
+- It is not in the release tarballs, the Debian package or the Homebrew
+  formula yet: build it from source, with `cargo install --path
+  crates/desktop` to keep it.
+- It was written and tried on macOS. On Linux it has not been built or run
+  here; it needs X11 or Wayland and OpenGL libraries when it runs, and
+  nothing extra to build.
+- Launched without a terminal it has nowhere to say that no gateway was
+  found, so start it from one until it can ask for an address itself.
+- The tests draw every view without a window and read it through the tree
+  a screen reader gets. The running program was started against a real
+  gateway and stayed connected through a change, but what its window showed
+  was not checked by a person.
+
 ## Who may call it
 
 | Caller | Inference | Admin API and MCP |
@@ -807,6 +856,20 @@ purpose, rewrite the snapshots and read the diff:
 INSTA_UPDATE=always cargo test -p homebase --test tui
 ```
 
+The desktop window is drawn without a window by the interface library's own
+test harness. The tests read every view as text, through the tree a screen
+reader gets, and click in it: that each view says what the model holds, in
+the words the terminal interface uses; that a click comes back as what was
+asked for; and that no button exists but the ones that only read. A session
+that wakes a sleeping window is tested against a running gateway. After
+changing how something is drawn, look at it: this writes a picture of every
+view, light and dark, under `target/tmp/pictures` (it needs a graphics
+adapter, and compares the pictures with nothing):
+
+```bash
+cargo test -p homebase-desktop --features pictures -- --ignored pictures
+```
+
 The end-to-end tests run a real HTTP client, the gateway and a mock provider
 over loopback. They check that events are not delayed, a client disconnect
 cancels the upstream within a second, a 200 MiB upload does not grow memory,
@@ -850,8 +913,9 @@ refuses.
 | `crates/homebase` | the gateway and the `homebase` binary |
 | `crates/api` | request, response and event types of the admin API |
 | `crates/client` | typed admin client over the socket or HTTP |
-| `crates/app-state` | what an interface knows and does, with nothing about how it is drawn; shared by the terminal interface and the planned desktop app |
+| `crates/app-state` | what an interface knows, does and says, with nothing about how it is drawn; shared by the terminal interface and the desktop window |
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
+| `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding the gateway and drawing only |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
 | `packaging/` | the systemd unit, as generated by `service install`; the Debian package scripts, the apt repository builder and the Homebrew formula generator |

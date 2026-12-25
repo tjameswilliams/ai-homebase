@@ -1,12 +1,9 @@
 //! Draws the model. It reads the model and decides nothing.
 
-use homebase_api::{
-    BalanceSource, ClientConfig, EventKind, PendingChange, PendingState, ProviderView, Role,
-    UsageRow,
-};
+use homebase_api::{ClientConfig, EventKind, PendingState, Role, UsageRow};
+use homebase_app_state::describe::{self, Hint, Tone};
 use homebase_app_state::{
-    FieldKind, Form, Link, Loadable, Modal, Model, ModelsState, NoticeKind, SecretText, Tab,
-    TestState, format,
+    FieldKind, Form, Link, Loadable, Modal, Model, NoticeKind, SecretText, Tab, format,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -38,6 +35,30 @@ fn warn() -> Style {
 }
 fn reversed() -> Style {
     Style::new().add_modifier(Modifier::REVERSED)
+}
+
+fn style_of(tone: Tone) -> Style {
+    match tone {
+        Tone::Plain => Style::new(),
+        Tone::Dim => dim(),
+        Tone::Good => good(),
+        Tone::Warn => warn(),
+        Tone::Bad => bad(),
+        Tone::Strong => bold(),
+    }
+}
+
+/// How to act on a line here, as it continues the line's text.
+fn how_to(hint: Hint) -> &'static str {
+    match hint {
+        Hint::ReadBalanceAgain => "; press b to read it again",
+        Hint::EnterKey => " (press s to enter one)",
+        Hint::EnterKeyAgain => " Press s to enter it again.",
+        Hint::EnterStartingBalance => {
+            " Press B to enter what its website shows; the gateway then subtracts what it meters."
+        }
+        Hint::SeeApprovals => ": see the Approvals view (7)",
+    }
 }
 
 pub fn draw(frame: &mut Frame, model: &Model) {
@@ -292,6 +313,27 @@ impl Sheet {
         self.lines.push(Line::default());
     }
 
+    /// Facts worded in the shared crate, with this interface's keys added
+    /// where a line can be acted on.
+    fn lines(&mut self, lines: &describe::Lines) {
+        for line in &lines.0 {
+            match line {
+                describe::Line::Row {
+                    label,
+                    text,
+                    tone,
+                    hint,
+                } => {
+                    let how = hint.map_or("", how_to);
+                    self.styled(label, format!("{text}{how}"), style_of(*tone));
+                }
+                describe::Line::Pair { label, value } => self.pair(label, value),
+                describe::Line::Text { text, tone } => self.text(text, style_of(*tone)),
+                describe::Line::Gap => self.gap(),
+            }
+        }
+    }
+
     fn draw(self, frame: &mut Frame, area: Rect, title: &str) {
         frame.render_widget(
             Paragraph::new(self.lines).block(titled(title).padding(Padding::horizontal(1))),
@@ -336,201 +378,13 @@ fn table<'a>(
 // ---------------------------------------------------------------------------
 
 fn check_summary(model: &Model, name: &str) -> (String, Style) {
-    match model.tests.get(name) {
-        None => ("-".into(), dim()),
-        Some(TestState::Running) => ("testing…".into(), warn()),
-        Some(TestState::Done { result, .. }) if result.ok => {
-            (format!("ok {}", format::millis(result.latency_ms)), good())
-        }
-        Some(TestState::Done { result, .. }) => (
-            match result.status {
-                Some(status) => format!("failed {status}"),
-                None => "failed".into(),
-            },
-            bad(),
-        ),
-        Some(TestState::Failed { .. }) => ("error".into(), bad()),
-    }
+    let (text, tone) = describe::check_summary(model, name);
+    (text, style_of(tone))
 }
 
-/// A provider's balance for the list: short, and never an estimate or an
-/// old figure without saying so.
 fn balance_cell(model: &Model, name: &str) -> (String, Style) {
-    if model.reading.contains(name) {
-        return ("reading…".into(), warn());
-    }
-    let Some(balance) = model.balances.get(name) else {
-        return ("-".into(), dim());
-    };
-    let figure = || {
-        let first = balance
-            .amounts
-            .first()
-            .map(format::money)
-            .unwrap_or_default();
-        match balance.amounts.len() {
-            0 | 1 => first,
-            more => format!("{first} +{}", more - 1),
-        }
-    };
-    match balance.source {
-        BalanceSource::NotApplicable => ("none".into(), dim()),
-        BalanceSource::Unknown => ("?".into(), dim()),
-        BalanceSource::Estimated => (format!("~{}", figure()), Style::new()),
-        BalanceSource::ProviderApi if balance.amounts.is_empty() => {
-            if balance.error.is_some() {
-                ("unreadable".into(), bad())
-            } else {
-                ("not read yet".into(), dim())
-            }
-        }
-        BalanceSource::ProviderApi if balance.stale => (format!("{} old", figure()), warn()),
-        BalanceSource::ProviderApi => (figure(), good()),
-    }
-}
-
-fn balance_detail(sheet: &mut Sheet, model: &Model, name: &str) {
-    let Some(balance) = model.balances.get(name) else {
-        return;
-    };
-    match balance.source {
-        BalanceSource::ProviderApi => {
-            if balance.amounts.is_empty() {
-                let (text, style) = match &balance.error {
-                    Some(_) => ("could not be read from the provider", bad()),
-                    None => ("not read yet", dim()),
-                };
-                sheet.styled("Balance", text, style);
-            } else {
-                let read = balance.as_of.map_or_else(String::new, |at| {
-                    format!(" · read {}", format::ago(model.now, at))
-                });
-                sheet.styled(
-                    "Balance",
-                    format!(
-                        "{} · reported by the provider{read}",
-                        format::monies(&balance.amounts)
-                    ),
-                    if balance.stale { warn() } else { Style::new() },
-                );
-                if !balance.parts.is_empty() {
-                    let parts: Vec<String> = balance
-                        .parts
-                        .iter()
-                        .map(|p| format!("{} {}", p.label, format::money(&p.money)))
-                        .collect();
-                    sheet.styled("", parts.join(" · "), dim());
-                }
-            }
-            if let Some(error) = &balance.error {
-                sheet.styled("", format!("last attempt failed: {error}"), bad());
-            } else if balance.stale && !balance.amounts.is_empty() {
-                sheet.styled("", "this figure is old; press b to read it again", warn());
-            }
-            if balance.available == Some(false) {
-                sheet.styled("", "the provider says the account cannot be used", bad());
-            }
-        }
-        BalanceSource::Estimated => {
-            sheet.row(
-                "Balance",
-                format!(
-                    "about {} · ESTIMATE worked out here, not a figure from the provider",
-                    format::monies(&balance.amounts)
-                ),
-            );
-            if let Some(estimate) = &balance.estimate {
-                sheet.styled(
-                    "",
-                    format!(
-                        "{} entered for {}, less {} metered over {} requests since",
-                        format::money(&homebase_api::Money {
-                            amount: estimate.anchor.amount,
-                            currency: estimate.anchor.currency.clone(),
-                        }),
-                        &format::date_time(estimate.anchor.at)[..10],
-                        format::amount(estimate.spent),
-                        estimate.requests
-                    ),
-                    dim(),
-                );
-                if estimate.uncosted > 0 {
-                    sheet.styled(
-                        "",
-                        format!(
-                            "{} of those requests could not be costed (no usage in the answer, or no price for the model), so the real balance is lower",
-                            estimate.uncosted
-                        ),
-                        warn(),
-                    );
-                }
-                if let Some(problem) = &estimate.problem {
-                    sheet.styled("", problem, warn());
-                }
-            }
-        }
-        BalanceSource::NotApplicable => {
-            sheet.styled("Balance", "none to run out of", dim());
-        }
-        BalanceSource::Unknown => {
-            sheet.styled(
-                "Balance",
-                "not known: the provider reports none here. Press B to enter what its website shows; the gateway then subtracts what it meters.",
-                dim(),
-            );
-        }
-    }
-}
-
-/// What went through one provider in the period the usage view shows.
-fn usage_detail(sheet: &mut Sheet, model: &Model, name: &str) {
-    let Some(report) = model.usage_report() else {
-        return;
-    };
-    let mut total = UsageRow::default();
-    for row in report
-        .rows
-        .iter()
-        .filter(|r| r.provider.as_deref() == Some(name))
-    {
-        total.requests += row.requests;
-        total.input_tokens += row.input_tokens;
-        total.output_tokens += row.output_tokens;
-        total.cache_read_tokens += row.cache_read_tokens;
-        total.cache_write_tokens += row.cache_write_tokens;
-        total.characters += row.characters;
-        total.audio_ms += row.audio_ms;
-        total.images += row.images;
-        total.unpriced += row.unpriced;
-        for money in &row.cost {
-            match total.cost.iter_mut().find(|m| m.currency == money.currency) {
-                Some(sum) => {
-                    sum.amount = sum.amount.checked_add(money.amount).unwrap_or(sum.amount)
-                }
-                None => total.cost.push(money.clone()),
-            }
-        }
-    }
-    if total.requests == 0 {
-        return;
-    }
-    let mut parts = vec![
-        format!("{} requests", total.requests),
-        format!("{} in", format::tokens(total.input_tokens)),
-        format!("{} out", format::tokens(total.output_tokens)),
-    ];
-    let cached = total.cache_read_tokens + total.cache_write_tokens;
-    if cached > 0 {
-        parts.push(format!("{} cached", format::tokens(cached)));
-    }
-    parts.extend(format::row_other_counts(&total));
-    if !total.cost.is_empty() {
-        parts.push(format!("about {}", format::monies(&total.cost)));
-    }
-    sheet.row(
-        "Usage",
-        format!("{} in {}", parts.join(" · "), model.period.title()),
-    );
+    let (text, tone) = describe::balance_cell(model, name);
+    (text, style_of(tone))
 }
 
 fn providers(frame: &mut Frame, area: Rect, model: &Model) {
@@ -597,138 +451,8 @@ fn providers(frame: &mut Frame, area: Rect, model: &Model) {
     );
     if let Some(provider) = model.selected_provider() {
         let mut sheet = Sheet::new(detail);
-        provider_detail(&mut sheet, model, provider);
+        sheet.lines(&describe::provider(model, provider));
         sheet.draw(frame, detail, &provider.name);
-    }
-}
-
-fn provider_detail(sheet: &mut Sheet, model: &Model, p: &ProviderView) {
-    let mut state = vec![
-        if p.enabled {
-            "switched on"
-        } else {
-            "switched off"
-        }
-        .to_owned(),
-    ];
-    state.push(format!("kept in the {}", format::source(p.source)));
-    if let Some(template) = &p.template {
-        state.push(format!("from the {template} template"));
-    }
-    sheet.styled(
-        "State",
-        state.join(" · "),
-        if p.enabled { Style::new() } else { warn() },
-    );
-    sheet.row("Clients use", format!("/{}/…", p.name));
-    for (kind, surface) in p.spec.surfaces() {
-        sheet.row(kind, &surface.base_url);
-        if let Some(responses) = &surface.responses_base_url {
-            sheet.row("", format!("Responses format at {responses}"));
-        }
-    }
-    match &p.key {
-        Some(key) => {
-            sheet.row(
-                "API key",
-                format!(
-                    "ends in {} · fingerprint {} · stored {}",
-                    if key.hint.is_empty() { "?" } else { &key.hint },
-                    key.fingerprint,
-                    format::ago(model.now, key.set_at)
-                ),
-            );
-            if !key.origins.is_empty() {
-                sheet.row("", format!("sent only to {}", key.origins.join(", ")));
-            }
-            if !key.unbound_surfaces.is_empty() {
-                sheet.styled(
-                    "",
-                    format!(
-                        "NOT sent for {}: the base URL changed after the key was entered. Press s to enter it again.",
-                        key.unbound_surfaces.join(", ")
-                    ),
-                    warn(),
-                );
-            }
-        }
-        None if p.has_key => sheet.row("API key", "set in the gateway's config file"),
-        None => sheet.styled("API key", "none stored (press s to enter one)", dim()),
-    }
-    balance_detail(sheet, model, &p.name);
-    usage_detail(sheet, model, &p.name);
-    let mut timeouts = Vec::new();
-    if let Some(secs) = p.spec.first_byte_timeout_secs {
-        timeouts.push(format!("first byte {secs} s"));
-    }
-    if let Some(secs) = p.spec.idle_timeout_secs {
-        timeouts.push(format!("idle {secs} s"));
-    }
-    if !timeouts.is_empty() {
-        sheet.row("Timeouts", timeouts.join(" · "));
-    }
-    match model.tests.get(&p.name) {
-        None => {}
-        Some(TestState::Running) => sheet.styled("Check", "testing…", warn()),
-        Some(TestState::Done { result, at }) => {
-            let mut parts = vec![if result.ok { "ok" } else { "failed" }.to_owned()];
-            if let Some(status) = result.status {
-                parts.push(format!("HTTP {status}"));
-            }
-            parts.push(format::millis(result.latency_ms));
-            if let Some(models) = result.models {
-                parts.push(format!("{models} models"));
-            }
-            parts.push(format::ago(model.now, *at));
-            sheet.styled(
-                "Check",
-                parts.join(" · "),
-                if result.ok { good() } else { bad() },
-            );
-            if let Some(error) = &result.error {
-                sheet.styled("", error, bad());
-            }
-        }
-        Some(TestState::Failed { error, .. }) => sheet.styled("Check", error, bad()),
-    }
-    if let Some(stats) = model.stats.get(&p.name) {
-        sheet.row(
-            "Traffic",
-            format!(
-                "{} requests ({} failed) · {} · last took {}",
-                stats.requests,
-                stats.failed,
-                format::bytes(stats.bytes),
-                format::millis(stats.last_ms)
-            ),
-        );
-    }
-    match model.models.get(&p.name) {
-        None => {}
-        Some(ModelsState::Loading) => sheet.styled("Models", "asking…", warn()),
-        Some(ModelsState::Failed(error)) => sheet.styled("Models", error, bad()),
-        Some(ModelsState::Loaded { models, fetched_at }) => {
-            const SHOWN: usize = 40;
-            let mut text = models
-                .iter()
-                .take(SHOWN)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            if models.len() > SHOWN {
-                text.push_str(&format!(", and {} more", models.len() - SHOWN));
-            }
-            sheet.gap();
-            sheet.text(
-                format!(
-                    "{} models, listed {}",
-                    models.len(),
-                    format::ago(model.now, *fetched_at)
-                ),
-                dim(),
-            );
-            sheet.text(text, Style::new());
-        }
     }
 }
 
@@ -839,53 +563,12 @@ fn usage(frame: &mut Frame, area: Rect, model: &Model) {
             notes.push(Line::styled(format!(" {part}"), style));
         }
     };
-    let mut sum = vec![format!("{} requests", total.requests)];
-    if total.failed > 0 {
-        sum.push(format!("{} failed", total.failed));
-    }
-    sum.push(format!("{} in", format::tokens(total.input_tokens)));
-    let cached = total.cache_read_tokens + total.cache_write_tokens;
-    if cached > 0 {
-        sum.push(format!("{} cached", format::tokens(cached)));
-    }
-    sum.push(format!("{} out", format::tokens(total.output_tokens)));
-    sum.extend(format::row_other_counts(total));
-    if !total.cost.is_empty() {
-        sum.push(format!("about {}", format::monies(&total.cost)));
-    }
-    note(format!("All providers: {}", sum.join(" · ")), bold());
-    if !total.cost.is_empty() {
-        note(
-            "Cost is worked out here from what was counted and the prices set for each provider (or as reported per request). It is an estimate, not a bill.".into(),
-            dim(),
-        );
+    for (text, tone) in describe::usage_notes(report) {
+        note(text, style_of(tone));
     }
     // The table's borders and its mark for the selected row take four.
     let room = area.width.saturating_sub(4 + USAGE_FIXED + USAGE_MODEL);
     let other = other_columns(total, &report.rows, room);
-    if total.unpriced > 0 {
-        note(
-            format!(
-                "{} requests are missing from Cost: no price is set for what their model used. Set one with: homebase provider price <name> <model> --input <per million> --output <per million>{}",
-                total.unpriced,
-                if other.is_empty() {
-                    ""
-                } else {
-                    " (for speech, audio and images: --characters, --audio-minute, --image)"
-                }
-            ),
-            warn(),
-        );
-    }
-    if total.unread > 0 {
-        note(
-            format!(
-                "{} requests succeeded without usage the gateway could read; what they used is not counted.",
-                total.unread
-            ),
-            warn(),
-        );
-    }
     // The table keeps at least its header and three rows.
     let foot = (notes.len() as u16).min(area.height.saturating_sub(6));
     let [list, foot] =
@@ -1000,11 +683,8 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
         let time = Cell::from(format::clock(event.ts_ms));
         match &event.kind {
             EventKind::RequestFinished(r) => {
-                let (status, style) = match (r.status, r.completed) {
-                    (status, false) => (format!("{status} cut short"), bad()),
-                    (status, true) if status >= 400 => (status.to_string(), bad()),
-                    (status, true) => (status.to_string(), good()),
-                };
+                let (status, tone) = describe::request_status(r);
+                let style = style_of(tone);
                 Row::new([
                     time,
                     Cell::from(r.provider.clone()),
@@ -1013,20 +693,7 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
                     Cell::from(status).style(style),
                     Cell::from(format::bytes(r.bytes)),
                     Cell::from(format::millis(r.ms)),
-                    Cell::from(match r.usage.as_ref().filter(|u| u.has_counts()) {
-                        // Speech, audio and images have no tokens to show.
-                        Some(u) if !u.has_tokens() => format::usage(u),
-                        Some(u) => format!(
-                            "{} / {} / {}",
-                            format::tokens(u.input_tokens.unwrap_or(0)),
-                            format::tokens(u.output_tokens.unwrap_or(0)),
-                            format::tokens(
-                                u.cache_read_tokens.unwrap_or(0)
-                                    + u.cache_write_tokens.unwrap_or(0)
-                            ),
-                        ),
-                        None => String::new(),
-                    }),
+                    Cell::from(describe::request_usage(r)),
                 ])
             }
             EventKind::ProviderChanged { name, change } => Row::new([
@@ -1086,14 +753,6 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
     );
 }
 
-fn audit_detail(entry: &homebase_api::AuditEntry) -> String {
-    match &entry.detail {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::Object(map) if map.is_empty() => String::new(),
-        other => other.to_string(),
-    }
-}
-
 fn audit(frame: &mut Frame, area: Rect, model: &Model) {
     if model.audit.is_empty() {
         return message(
@@ -1110,7 +769,7 @@ fn audit(frame: &mut Frame, area: Rect, model: &Model) {
             entry.actor.clone(),
             entry.action.clone(),
             entry.target.clone(),
-            audit_detail(entry),
+            describe::audit_detail(entry),
         ])
     });
     table(
@@ -1141,115 +800,17 @@ fn audit(frame: &mut Frame, area: Rect, model: &Model) {
             ),
             Style::new(),
         );
-        sheet.text(audit_detail(entry), dim());
+        sheet.text(describe::audit_detail(entry), dim());
         sheet.draw(frame, below, &format!("Entry {}", entry.id));
     }
 }
 
 fn status(frame: &mut Frame, area: Rect, model: &Model) {
-    let Some(status) = &model.status else {
+    let Some(lines) = describe::status(model) else {
         return message(frame, area, "Status", "Loading…");
     };
     let mut sheet = Sheet::new(area);
-    sheet.row(
-        "Gateway",
-        format!(
-            "homebase {} · admin API v{}",
-            status.version, status.api_version
-        ),
-    );
-    sheet.row("Reached at", &model.endpoint);
-    match &model.link {
-        Link::Connecting => sheet.styled("Event feed", "connecting", warn()),
-        Link::Live => sheet.styled("Event feed", "live", good()),
-        Link::Lost(why) => sheet.styled("Event feed", format!("lost: {why}"), bad()),
-    }
-    sheet.row("Up for", format::span(status.uptime_secs));
-    sheet.row("Listening", &status.listen);
-    match model.settings.as_ref().and_then(|s| s.public_url.as_ref()) {
-        Some(url) => sheet.row("Tailnet URL", url),
-        None => sheet.styled(
-            "Tailnet URL",
-            "not set (`homebase tailnet setup` offers the gateway to your tailnet)",
-            dim(),
-        ),
-    }
-    let base = match model.settings.as_ref().and_then(|s| s.public_url.as_ref()) {
-        Some(url) => url.trim_end_matches('/').to_owned(),
-        None => format!("http://{}", status.listen),
-    };
-    sheet.row(
-        "One address",
-        format!("{base}/v1 serves every provider; models are named <provider>/<model>"),
-    );
-    sheet.row(
-        "Providers",
-        format!(
-            "{} ({} switched on)",
-            status.providers, status.providers_enabled
-        ),
-    );
-    sheet.row("Client keys", status.clients.to_string());
-    if status.open_access {
-        sheet.styled(
-            "Open access",
-            "ON: programs on this machine can use the gateway without a key",
-            warn(),
-        );
-    } else {
-        sheet.row("Open access", "off: every request needs a client key");
-    }
-    if status.persistent {
-        sheet.row("Storage", "on disk");
-    } else {
-        sheet.styled("Storage", "memory only: nothing survives a restart", warn());
-    }
-    sheet.row("Master key", &status.master_key_source);
-    let approvals = &status.approvals;
-    if !approvals.enforced {
-        sheet.row(
-            "Approvals",
-            "off: no passkey is enrolled, so every change is applied at once",
-        );
-    } else if approvals.pending == 0 {
-        sheet.row(
-            "Approvals",
-            "on: sensitive changes wait for a passkey; nothing is waiting",
-        );
-    } else {
-        sheet.styled(
-            "Approvals",
-            format!(
-                "{} waiting for a passkey: see the Approvals view (7)",
-                match approvals.pending {
-                    1 => "1 change is".to_owned(),
-                    n => format!("{n} changes are"),
-                }
-            ),
-            warn(),
-        );
-    }
-
-    let unbound: Vec<&str> = model
-        .providers
-        .iter()
-        .filter(|p| {
-            p.key
-                .as_ref()
-                .is_some_and(|k| !k.unbound_surfaces.is_empty())
-        })
-        .map(|p| p.name.as_str())
-        .collect();
-    if !unbound.is_empty() {
-        sheet.gap();
-        sheet.text(
-            format!(
-                "The stored key of {} is not being sent, because a base URL changed after it was entered. Enter the key again on the Providers view.",
-                unbound.join(", ")
-            ),
-            warn(),
-        );
-    }
+    sheet.lines(&lines);
     sheet.draw(frame, area, "Status");
 }
 
@@ -1258,26 +819,13 @@ fn status(frame: &mut Frame, area: Rect, model: &Model) {
 // ---------------------------------------------------------------------------
 
 fn change_state(state: PendingState) -> (&'static str, Style) {
-    match state {
-        PendingState::Pending => ("waiting", warn()),
-        PendingState::Approved => ("approved", good()),
-        PendingState::Denied => ("denied", dim()),
-        PendingState::Expired => ("expired", dim()),
-        PendingState::Failed => ("failed", bad()),
-    }
+    let (word, tone) = describe::change_state(state);
+    (word, style_of(tone))
 }
 
 fn approvals(frame: &mut Frame, area: Rect, model: &Model) {
     if model.pending.is_empty() {
-        let text = match model.status.as_ref().map(|status| &status.approvals) {
-            None => "Loading…",
-            Some(approvals) if !approvals.enforced => {
-                "Approvals are off: no passkey is enrolled, so every change is applied at once. To have sensitive changes wait for one, run `homebase passkey add <name>` on the machine the gateway runs on."
-            }
-            Some(_) => {
-                "Nothing is waiting. A change to where a provider sends requests, a replaced or deleted key, a removed provider, a new admin client key or a passkey change appears here, with the page to approve it on."
-            }
-        };
+        let text = describe::no_changes(model);
         return message(frame, area, "Approvals", text);
     }
     let wanted = model.pending.len() as u16 + 3;
@@ -1314,76 +862,8 @@ fn approvals(frame: &mut Frame, area: Rect, model: &Model) {
         // Under the list at any width, so that the link stays on one line
         // wherever the window allows it.
         let mut sheet = Sheet::new(detail);
-        change_detail(&mut sheet, model, change);
+        sheet.lines(&describe::change(model, change));
         sheet.draw(frame, detail, "The change");
-    }
-}
-
-fn change_detail(sheet: &mut Sheet, model: &Model, change: &PendingChange) {
-    sheet.text(&change.summary, bold());
-    for detail in &change.details {
-        sheet.pair(&detail.label, &detail.value);
-    }
-    sheet.row(
-        "Asked for by",
-        format!(
-            "{} · {}",
-            change.requested_by,
-            format::ago(model.now, change.requested_at)
-        ),
-    );
-    let by = change.decided_by.as_deref().unwrap_or("someone");
-    let when = change
-        .decided_at
-        .map(|at| format!(" · {}", format::ago(model.now, at)))
-        .unwrap_or_default();
-    match model.change_state(change) {
-        PendingState::Pending => {
-            let left = (change.expires_at - model.now).max(0) as u64;
-            sheet.row("Waits", format!("for another {}", format::span(left)));
-            sheet.gap();
-            match &change.approve_url {
-                Some(url) => {
-                    sheet.text(
-                        "Not made yet. Approve it with a passkey, in a browser, at:",
-                        warn(),
-                    );
-                    sheet.text(url, bold());
-                }
-                None => sheet.text(
-                    "Not made yet, and no passkey is enrolled to approve it with. Ask for it again and it is made at once.",
-                    warn(),
-                ),
-            }
-        }
-        PendingState::Approved => {
-            sheet.styled(
-                "Outcome",
-                format!("approved by {by}{when}, and made"),
-                good(),
-            );
-        }
-        PendingState::Denied => {
-            sheet.row(
-                "Outcome",
-                format!("denied by {by}{when}; nothing was changed"),
-            );
-        }
-        PendingState::Expired => sheet.row(
-            "Outcome",
-            "nobody approved it within a day; nothing was changed",
-        ),
-        PendingState::Failed => {
-            sheet.row("Outcome", format!("approved by {by}{when}"));
-            sheet.styled(
-                "",
-                format!(
-                    "but it could not be made: {}",
-                    change.note.as_deref().unwrap_or("see the gateway's log")
-                ),
-                bad(),
-            );
-        }
     }
 }
 

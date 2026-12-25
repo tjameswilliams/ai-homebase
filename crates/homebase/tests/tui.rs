@@ -1284,3 +1284,86 @@ async fn a_change_that_waits_is_followed_from_the_keyboard() {
         .await;
     assert_eq!(page.0, 409, "a change taken back cannot be approved");
 }
+
+/// An interface that draws only when told to (a window) is told, from
+/// another thread, each time there is news, and takes it without waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interface_that_sleeps_is_woken_by_news() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let local = socket_client(&running);
+    let (woken, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = Session::start_with(socket_client(&running), move || {
+        let _ = woken.send(());
+    });
+    // Nothing is applied until the interface asks.
+    assert!(session.model.status.is_none());
+
+    // What a window does: sleep until woken, then take what has arrived.
+    async fn until(
+        session: &mut Session,
+        wakes: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        what: &str,
+        done: impl Fn(&Model) -> bool,
+    ) {
+        let waiting = async {
+            while !done(&session.model) {
+                wakes.recv().await.expect("the session stopped waking");
+                session.poll();
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .is_err()
+        {
+            panic!("timed out waiting until {what}");
+        }
+    }
+    until(&mut session, &mut wakes, "everything has loaded", |m| {
+        m.link == Link::Live && m.status.is_some() && !m.templates.is_empty()
+    })
+    .await;
+    assert!(!session.poll(), "nothing more has arrived");
+
+    // A change made elsewhere reaches it the same way.
+    local
+        .create_provider(&CreateProvider {
+            name: "m".into(),
+            spec: Some(ProviderSpec {
+                openai: surface(&format!("http://{}/m", mock.addr)),
+                ..ProviderSpec::default()
+            }),
+            ..CreateProvider::default()
+        })
+        .await
+        .unwrap();
+    until(&mut session, &mut wakes, "the provider is listed", |m| {
+        m.providers.len() == 1
+    })
+    .await;
+
+    // What a click asks for: a row, and a period of usage.
+    session.act(Action::GoTab(Tab::Usage));
+    session.act(Action::ShowPeriod(Period::Week));
+    assert!(
+        session.model.usage_report().is_none(),
+        "the week is being loaded"
+    );
+    until(&mut session, &mut wakes, "the week's usage is shown", |m| {
+        m.usage_report().is_some()
+    })
+    .await;
+    session.act(Action::GoTab(Tab::Providers));
+    session.act(Action::Select(7));
+    assert_eq!(
+        session.model.selected.provider, 0,
+        "a click cannot leave the list"
+    );
+
+    // Once the interface is gone, nothing is left running to wake it.
+    drop(session);
+    let stopped = async { while wakes.recv().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the session kept waking an interface that is gone");
+}
