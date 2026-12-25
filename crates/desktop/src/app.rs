@@ -38,6 +38,8 @@ impl eframe::App for App {
                 Intent::Open(url) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
                 Intent::Copy(text) => ui.ctx().copy_text(text),
             }
+            // What was asked for has changed the model: show it.
+            ui.ctx().request_repaint();
         }
     }
 }

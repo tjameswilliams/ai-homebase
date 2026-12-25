@@ -1,12 +1,15 @@
 //! Draws the model in a window. It reads the model and decides nothing:
 //! what the reader asks for comes back as [`Intent`]s for the caller to
-//! carry out.
+//! carry out. A button asks for what a key asks for in the terminal
+//! interface, and the shared logic answers both the same way.
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder, TableRow};
-use homebase_api::{EventKind, PendingState, UsageRow};
+use homebase_api::{BalanceSource, EventKind, PendingState, ProviderView, Source, UsageRow};
 use homebase_app_state::describe::{self, Hint, Line, Lines, Tone};
 use homebase_app_state::{Action, Link, Loadable, Model, NoticeKind, Period, Tab, format};
+
+use crate::dialog;
 
 /// Something the reader asked for by clicking.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,12 +23,12 @@ pub enum Intent {
 }
 
 /// What the footer says while there is nothing else to say.
-pub const READ_ONLY: &str = "This window only reads. Changes are made with the homebase command.";
+pub const QUIET: &str = "What is changed here is recorded in the audit log.";
 
 /// The width of the label column of a sheet of facts.
 const LABEL_WIDTH: f32 = 112.0;
 
-type Asked = Vec<Intent>;
+pub(crate) type Asked = Vec<Intent>;
 
 /// Draw everything, and return what was clicked.
 pub fn draw(ui: &mut Ui, model: &Model) -> Vec<Intent> {
@@ -52,6 +55,15 @@ pub fn draw(ui: &mut Ui, model: &Model) -> Vec<Intent> {
             Tab::Approvals => approvals(ui, model, &mut asked),
         }
     });
+    match &model.modal {
+        Some(open) => {
+            // A dialog is in front of everything else and takes every
+            // click, so nothing behind it can have been asked for.
+            asked.clear();
+            dialog::draw(ui.ctx(), model, open, &mut asked);
+        }
+        None => dialog::closed(ui.ctx()),
+    }
     asked
 }
 
@@ -60,7 +72,7 @@ pub fn draw(ui: &mut Ui, model: &Model) -> Vec<Intent> {
 // ---------------------------------------------------------------------------
 
 /// Text in the colour its tone calls for, in a light or a dark window.
-fn toned(ui: &Ui, words: impl Into<String>, tone: Tone) -> RichText {
+pub(crate) fn toned(ui: &Ui, words: impl Into<String>, tone: Tone) -> RichText {
     let visuals = ui.visuals();
     let rich = RichText::new(words);
     match tone {
@@ -74,17 +86,25 @@ fn toned(ui: &Ui, words: impl Into<String>, tone: Tone) -> RichText {
     }
 }
 
-/// How to act on a line, as it continues the line's text. This window
-/// changes nothing, so it names the command that does.
+/// How to act on a line, as it continues the line's text. The buttons are
+/// above the facts about a provider, where a long list of models cannot
+/// push them out of sight.
 fn how_to(hint: Hint) -> &'static str {
     match hint {
-        Hint::ReadBalanceAgain => "; `homebase balance refresh` reads it again",
-        Hint::EnterKey => "; enter one with `homebase provider set-key`",
-        Hint::EnterKeyAgain => " Enter it again with `homebase provider set-key`.",
+        Hint::ReadBalanceAgain => "; read it again with the button above",
+        Hint::EnterKey => "; store one with the button above",
+        Hint::EnterKeyAgain => " Enter it again with the button above.",
         Hint::EnterStartingBalance => {
-            " Enter what its website shows with `homebase balance set`; the gateway then subtracts what it meters."
+            " Enter what its website shows with the button above; the gateway then subtracts what it meters."
         }
         Hint::SeeApprovals => ": see Approvals",
+    }
+}
+
+/// A button that asks the shared logic for one thing.
+fn act(ui: &mut Ui, asked: &mut Asked, words: &str, action: Action) {
+    if ui.button(words).clicked() {
+        asked.push(Intent::Act(action));
     }
 }
 
@@ -93,7 +113,7 @@ fn message(ui: &mut Ui, words: impl Into<String>) {
     ui.add(egui::Label::new(RichText::new(words).weak()).wrap());
 }
 
-fn wrapped(ui: &mut Ui, words: impl Into<String>, tone: Tone) {
+pub(crate) fn wrapped(ui: &mut Ui, words: impl Into<String>, tone: Tone) {
     let rich = toned(ui, words, tone);
     ui.add(egui::Label::new(rich).wrap());
 }
@@ -261,7 +281,7 @@ fn footer(ui: &mut Ui, model: &Model) {
             };
             wrapped(ui, &notice.text, tone);
         }
-        None => wrapped(ui, READ_ONLY, Tone::Dim),
+        None => wrapped(ui, QUIET, Tone::Dim),
     }
     ui.add_space(2.0);
 }
@@ -272,19 +292,23 @@ fn footer(ui: &mut Ui, model: &Model) {
 
 fn providers(ui: &mut Ui, model: &Model, asked: &mut Asked) {
     if model.providers.is_empty() {
-        return message(
-            ui,
-            if model.status.is_none() {
-                "Loading…"
-            } else {
-                "No providers yet. Add one with `homebase provider add`."
-            },
-        );
+        if model.status.is_none() {
+            return message(ui, "Loading…");
+        }
+        message(ui, "No providers yet.");
+        ui.add_space(6.0);
+        return act(ui, asked, "Add a provider", Action::Add);
     }
     egui::Panel::left("provider-list")
         .resizable(true)
         .default_size(470.0)
         .show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                act(ui, asked, "Add a provider", Action::Add);
+                act(ui, asked, "Check all", Action::TestAll);
+            });
+            ui.add_space(2.0);
             let clicked = table(
                 ui,
                 "providers",
@@ -333,13 +357,59 @@ fn providers(ui: &mut Ui, model: &Model, asked: &mut Asked) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading(&provider.name);
             ui.add_space(4.0);
-            sheet(ui, &describe::provider(model, provider));
+            provider_buttons(ui, model, provider, asked);
             ui.add_space(8.0);
-            // Reading the list changes nothing at the provider or here.
-            if ui.button("List its models").clicked() {
-                asked.push(Intent::Act(Action::Models));
-            }
+            sheet(ui, &describe::provider(model, provider));
         });
+    });
+}
+
+/// What can be done with the selected provider.
+fn provider_buttons(ui: &mut Ui, model: &Model, provider: &ProviderView, asked: &mut Asked) {
+    let balance = model.balances.get(&provider.name).map(|b| b.source);
+    // What asks and changes nothing here.
+    ui.horizontal_wrapped(|ui| {
+        act(ui, asked, "Check", Action::Test);
+        act(ui, asked, "List its models", Action::Models);
+        act(ui, asked, "Connect a harness", Action::Connect);
+        // Each of the two is offered only where it can work.
+        match balance {
+            Some(BalanceSource::ProviderApi) => {
+                act(ui, asked, "Read balance now", Action::Balance);
+            }
+            Some(BalanceSource::NotApplicable) => {}
+            _ => act(ui, asked, "Enter a balance", Action::StartingBalance),
+        }
+    });
+    ui.add_space(4.0);
+    if provider.source == Source::Config {
+        return wrapped(
+            ui,
+            format!(
+                "{} is declared in the gateway's config file. Its addresses, its key and whether it is on are changed there.",
+                provider.name
+            ),
+            Tone::Dim,
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let key = if provider.key.is_some() {
+            "Replace the key"
+        } else {
+            "Store a key"
+        };
+        act(ui, asked, key, Action::SetKey);
+        if provider.key.is_some() {
+            act(ui, asked, "Delete the key", Action::ClearKey);
+        }
+        let switch = if provider.enabled {
+            "Disable"
+        } else {
+            "Enable"
+        };
+        act(ui, asked, switch, Action::ToggleEnabled);
+        act(ui, asked, "Edit", Action::Edit);
+        act(ui, asked, "Remove", Action::Remove);
     });
 }
 
@@ -459,15 +529,32 @@ fn clients(ui: &mut Ui, model: &Model, asked: &mut Asked) {
     };
     if list.is_empty() {
         let open = model.status.as_ref().is_some_and(|s| s.open_access);
-        return message(
+        message(
             ui,
             if open {
-                "No client keys yet. Until one exists, programs on this machine can use the gateway without a key, and it cannot be offered to the tailnet. Create one with `homebase client add <name>`."
+                "No client keys yet. Until one exists, programs on this machine can use the gateway without a key, and it cannot be offered to the tailnet."
             } else {
-                "No client keys yet. Create one with `homebase client add <name>`."
+                "No client keys yet."
             },
         );
+        ui.add_space(6.0);
+        return act(ui, asked, "New client key", Action::Add);
     }
+    ui.horizontal(|ui| {
+        act(ui, asked, "New client key", Action::Add);
+        // A key the config file declares is removed there.
+        if let Some(client) = model.selected_client()
+            && client.source != Source::Config
+        {
+            act(
+                ui,
+                asked,
+                &format!("Remove {}", client.name),
+                Action::Remove,
+            );
+        }
+    });
+    ui.add_space(2.0);
     let clicked = table(
         ui,
         "clients",
@@ -655,23 +742,25 @@ fn approvals(ui: &mut Ui, model: &Model, asked: &mut Asked) {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(4.0);
-                    sheet(ui, &describe::change(model, change));
                     // Approving takes a passkey, which a browser asks for.
                     // This window only takes the reader there.
-                    let waiting = model.change_state(change) == PendingState::Pending;
-                    if let Some(url) = change.approve_url.as_ref().filter(|url| {
-                        waiting && (url.starts_with("https://") || url.starts_with("http://"))
-                    }) {
-                        ui.add_space(6.0);
+                    if model.change_state(change) == PendingState::Pending {
                         ui.horizontal(|ui| {
-                            if ui.button("Open the approval page").clicked() {
-                                asked.push(Intent::Open(url.clone()));
+                            if let Some(url) = change.approve_url.as_ref().filter(|url| {
+                                url.starts_with("https://") || url.starts_with("http://")
+                            }) {
+                                if ui.button("Open the approval page").clicked() {
+                                    asked.push(Intent::Open(url.clone()));
+                                }
+                                if ui.button("Copy the link").clicked() {
+                                    asked.push(Intent::Copy(url.clone()));
+                                }
                             }
-                            if ui.button("Copy the link").clicked() {
-                                asked.push(Intent::Copy(url.clone()));
-                            }
+                            act(ui, asked, "Take back this change", Action::Remove);
                         });
+                        ui.add_space(6.0);
                     }
+                    sheet(ui, &describe::change(model, change));
                     ui.add_space(4.0);
                 });
             });

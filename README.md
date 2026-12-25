@@ -43,7 +43,7 @@ Version 0.1. It runs on Linux and macOS.
 
 | Works and is tested | Planned |
 |---|---|
-| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Changes from the desktop window |
+| Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop window in the release packages |
 | Provider registry, encrypted key store, client keys with roles | |
 | Usage metering, request log, prepaid balances | |
 | Command line, full-screen terminal interface, admin API | |
@@ -51,10 +51,11 @@ Version 0.1. It runs on Linux and macOS.
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
-| Desktop window that shows what the terminal interface shows, read-only, built from source | |
+| Desktop window with the views and actions of the terminal interface, built from source | |
 
-Until a passkey is enrolled, the command line, the terminal interface and an
-agent holding an `admin` key apply every change directly. See
+Until a passkey is enrolled, the command line, the terminal interface, the
+desktop window and an agent holding an `admin` key apply every change
+directly. See
 [Approving sensitive changes](#approving-sensitive-changes).
 
 Besides the mock provider the tests use, it has been run against hosted
@@ -485,43 +486,73 @@ A window with the views of the terminal interface: providers with their
 keys' last characters, balances and checks, usage by provider and model for
 a day, a week or a month, client keys, activity as it happens, the audit
 log, the gateway's status, and the changes waiting for approval. It follows
-the gateway's event feed, so it stays current by itself, and it uses the
-same wording as the terminal interface because both take it from
-`crates/app-state`.
+the gateway's event feed, so it stays current by itself.
 
-For now it only reads. It has no button that changes the gateway; where the
-terminal interface names a key to press, the window names the `homebase`
-command. Two things it does besides showing: **List its models** asks a
-provider for its model list, and on a change that is waiting, **Open the
-approval page** opens that page in your browser, where the passkey is asked
-for as always.
+It does what the terminal interface does, with a button where that has a
+key:
+
+| Where | Buttons |
+|---|---|
+| Providers | Add a provider (from a template, or by giving its addresses), Check all |
+| The selected provider | Check, List its models, Connect a harness, Read balance now or Enter a balance, Store or Replace the key, Delete the key, Enable or Disable, Edit, Remove |
+| Client keys | New client key, Remove |
+| Approvals | Open the approval page, Copy the link, Take back this change |
+
+Both interfaces are drawn from the same logic in `crates/app-state`, so
+they ask the same questions, refuse the same answers and say the same
+things. Some of what that means in the window:
+
+- A button is offered only where it can work. A provider or client key the
+  config file declares has no buttons that change it, and a provider that
+  reports its own balance is not offered a place to type one.
+- Removing a provider or a client key, deleting a key and taking back a
+  change each ask first.
+- A provider key is typed into a box that shows a dot for each character.
+  The window never displays it and gives nothing to copy from that box.
+  While it is being typed the key is in the program's memory, as it is in
+  the terminal interface's. The window overwrites its own copies and keeps
+  no undo history for that box; the toolkit it is drawn with may leave
+  freed copies behind until the program exits.
+- A new client key is shown once, with a button that copies it.
+- With a passkey enrolled, a change the gateway keeps for approval is not
+  made: the window goes to it in Approvals and says so. **Open the approval
+  page** opens that page in your browser, where the passkey is asked for as
+  always. The window cannot approve anything.
+- Escape leaves a dialog and enter in a text box confirms it. A click
+  beside a dialog does nothing, so a slip does not throw away what was
+  typed.
 
 It finds the gateway as the `homebase` command does, with one difference:
 
 ```bash
 homebase-desktop                                   # the gateway on this machine
 homebase-desktop --socket /run/homebase/homebase.sock
-HOMEBASE_TOKEN=<key> homebase-desktop --url https://<gateway>   # a key with the role read
+HOMEBASE_TOKEN=<key> homebase-desktop --url https://<gateway>   # a client key
 ```
 
 It reads no config file, so a gateway whose socket is somewhere unusual has
 to be named with `--socket` or `HOMEBASE_SOCKET`. With a system service it
-needs the same access to the admin socket as every other command.
+needs the same access to the admin socket as every other command. Over
+`--url`, the client key's role decides what the gateway lets the window do:
+`read` to look, `operate` to check and switch providers too, `admin` for
+everything. The buttons are all there whatever the role; what the gateway
+refuses is said at the bottom of the window.
 
 What to know before relying on it:
 
 - It is not in the release tarballs, the Debian package or the Homebrew
   formula yet: build it from source, with `cargo install --path
   crates/desktop` to keep it.
-- It was written and tried on macOS. On Linux it has not been built or run
-  here; it needs X11 or Wayland and OpenGL libraries when it runs, and
-  nothing extra to build.
+- It was written and tried on macOS. On Linux it builds and its tests pass
+  in CI, but it has not been run there; it needs X11 or Wayland and OpenGL
+  libraries when it runs, and nothing extra to build.
 - Launched without a terminal it has nowhere to say that no gateway was
   found, so start it from one until it can ask for an address itself.
-- The tests draw every view without a window and read it through the tree
-  a screen reader gets. The running program was started against a real
-  gateway and stayed connected through a change, but what its window showed
-  was not checked by a person.
+- The tests drive the program's own window code against a running gateway,
+  without a window on a screen: they click and type through the tree a
+  screen reader gets. The program itself was started against a real gateway
+  and stayed up through a change, but nobody has yet clicked through the
+  window on a screen.
 
 ## Who may call it
 
@@ -857,14 +888,18 @@ INSTA_UPDATE=always cargo test -p homebase --test tui
 ```
 
 The desktop window is drawn without a window by the interface library's own
-test harness. The tests read every view as text, through the tree a screen
-reader gets, and click in it: that each view says what the model holds, in
-the words the terminal interface uses; that a click comes back as what was
-asked for; and that no button exists but the ones that only read. A session
-that wakes a sleeping window is tested against a running gateway. After
-changing how something is drawn, look at it: this writes a picture of every
-view, light and dark, under `target/tmp/pictures` (it needs a graphics
-adapter, and compares the pictures with nothing):
+test harness. The tests read it as text, through the tree a screen reader
+gets, and click and type in it. In `crates/desktop/tests`, with the shared
+logic behind the window and no gateway: that each view says what the model
+holds, in the words the terminal interface uses; that each view offers the
+buttons that fit what is selected and no others; and that every dialog asks
+the gateway for the right thing, with a key that can never be read off the
+window. In `crates/homebase/tests/desktop.rs` the program's own app object
+manages a running gateway from an empty registry to an empty registry, and
+follows a change that waits for a passkey until a simulated browser approves
+it. After changing how something is drawn, look at it: this writes a picture
+of every view and dialog, light and dark, under `target/tmp/pictures` (it
+needs a graphics adapter, and compares the pictures with nothing):
 
 ```bash
 cargo test -p homebase-desktop --features pictures -- --ignored pictures

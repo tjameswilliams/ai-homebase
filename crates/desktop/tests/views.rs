@@ -7,12 +7,14 @@ use std::cell::RefCell;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use homebase_api::{
-    Approvals, AuditEntry, BalanceSource, BalanceView, ClientView, Detail, Event, EventKind,
-    KeyView, Money, PendingChange, PendingState, ProviderSpec, ProviderView, RequestSummary, Role,
-    Settings, Source, Status, SurfaceSpec, Usage, UsageBy, UsageReport, UsageRow,
+    Approvals, AuditEntry, BalanceSource, BalanceView, ClientConfig, ClientView, CreatedClient,
+    Detail, Event, EventKind, KeyView, Money, PendingChange, PendingState, ProviderSpec,
+    ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status, SurfaceSpec,
+    TemplateView, Usage, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    Action, Link, Loadable, Model, ModelsState, Period, Tab, UsageSheet, describe,
+    Action, Command, Link, Loadable, Modal, Model, ModelsState, Msg, Outcome, Period, Tab,
+    UsageSheet, describe, update,
 };
 use homebase_desktop::view::{self, Intent};
 use serde_json::json;
@@ -328,7 +330,7 @@ fn every_view_shows_what_the_gateway_holds() {
             "12 requests · 182.0k in · 31.4k out · 1.20M cached · about 0.0421 USD in the last 24 hours",
             "2 models, listed 30s ago",
             "deepseek-flash, deepseek-think",
-            view::READ_ONLY,
+            view::QUIET,
         ],
     );
 
@@ -420,8 +422,8 @@ fn what_is_missing_is_said_in_words() {
     has(
         &labels,
         &[
-            "none stored; enter one with `homebase provider set-key`",
-            "not known: the provider reports none here. Enter what its website shows with `homebase balance set`",
+            "none stored; store one with the button above",
+            "not known: the provider reports none here. Enter what its website shows with the button above",
         ],
     );
 
@@ -445,10 +447,7 @@ fn what_is_missing_is_said_in_words() {
     model.status.as_mut().unwrap().approvals = Approvals::default();
     model.clients = Loadable::Forbidden("this key has the role inference".into());
     for (tab, words) in [
-        (
-            Tab::Providers,
-            "No providers yet. Add one with `homebase provider add`.",
-        ),
+        (Tab::Providers, "No providers yet."),
         (Tab::Usage, "Loading…"),
         (
             Tab::Clients,
@@ -540,38 +539,601 @@ fn clicks_come_back_as_what_was_asked_for() {
     );
 }
 
+/// The names of the buttons a view shows.
+fn buttons(model: &Model) -> Vec<String> {
+    let harness = Harness::builder()
+        .with_size(egui::vec2(1120.0, 720.0))
+        .build_ui(|ui| {
+            view::draw(ui, model);
+        });
+    harness
+        .root()
+        .query_all_by(|node| node.role() == egui::accesskit::Role::Button)
+        .filter_map(|node| node.accesskit_node().label())
+        .collect()
+}
+
+#[track_caller]
+fn offers(model: &Model, expected: &[&str], absent: &[&str]) {
+    let shown = buttons(model);
+    for name in expected {
+        assert!(shown.iter().any(|b| b == name), "no {name:?} in {shown:?}");
+    }
+    for name in absent {
+        assert!(!shown.iter().any(|b| b == name), "{name:?} in {shown:?}");
+    }
+}
+
 #[test]
-fn the_window_offers_nothing_that_changes_the_gateway() {
-    use egui::accesskit::Role as Node;
-    for tab in Tab::ALL {
-        let model = on(tab);
-        let harness = Harness::builder()
-            .with_size(egui::vec2(1120.0, 720.0))
-            .build_ui(|ui| {
-                view::draw(ui, &model);
-            });
-        let buttons: Vec<String> = harness
-            .root()
-            .query_all_by(|node| node.role() == Node::Button)
-            .filter_map(|node| node.accesskit_node().label())
-            .collect();
-        for button in &buttons {
+fn each_view_offers_what_fits_what_is_selected() {
+    const READS: [&str; 5] = [
+        "Add a provider",
+        "Check all",
+        "Check",
+        "List its models",
+        "Connect a harness",
+    ];
+    // A provider with a key that reports its own balance.
+    let mut model = on(Tab::Providers);
+    offers(&model, &READS, &[]);
+    offers(
+        &model,
+        &[
+            "Read balance now",
+            "Replace the key",
+            "Delete the key",
+            "Disable",
+            "Edit",
+            "Remove",
+        ],
+        &["Store a key", "Enter a balance", "Enable"],
+    );
+    // One without a key, whose balance is not known.
+    model.selected.provider = 1;
+    offers(
+        &model,
+        &["Store a key", "Enter a balance", "Disable"],
+        &["Replace the key", "Delete the key", "Read balance now"],
+    );
+    // One that is switched off.
+    model.selected.provider = 2;
+    offers(&model, &["Enable"], &["Disable"]);
+    // What the config file declares is changed there; it can still be
+    // asked about.
+    model.providers[1].source = Source::Config;
+    model.selected.provider = 1;
+    offers(
+        &model,
+        &READS,
+        &["Store a key", "Disable", "Enable", "Edit", "Remove"],
+    );
+    has(
+        &shown(&model, None).0,
+        &["acme is declared in the gateway's config file."],
+    );
+    // A provider with no balance to run out of is offered neither.
+    model.balances.insert(
+        "acme".into(),
+        balance("acme", BalanceSource::NotApplicable, Vec::new()),
+    );
+    offers(&model, &READS, &["Enter a balance", "Read balance now"]);
+
+    // However much there is to say about a provider, its buttons stay in
+    // sight: they are above the facts.
+    let mut model = on(Tab::Providers);
+    model.models.insert(
+        "deepseek".into(),
+        ModelsState::Loaded {
+            models: (0..400).map(|n| format!("model-number-{n}")).collect(),
+            fetched_at: NOW,
+        },
+    );
+    let harness = Harness::builder()
+        .with_size(egui::vec2(1120.0, 720.0))
+        .build_ui(|ui| {
+            view::draw(ui, &model);
+        });
+    let remove = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Remove");
+    assert!(remove.rect().max.y < 400.0, "{:?}", remove.rect());
+    drop(harness);
+
+    // A client key the config file declares is removed there.
+    let mut model = on(Tab::Clients);
+    offers(
+        &model,
+        &["New client key"],
+        &["Remove ci", "Remove macbook"],
+    );
+    model.selected.client = 1;
+    offers(&model, &["New client key", "Remove macbook"], &[]);
+    model.clients = Loadable::Forbidden("needs the role admin".into());
+    offers(&model, &[], &["New client key"]);
+
+    // Only a change that still waits can be taken back.
+    let mut model = on(Tab::Approvals);
+    offers(&model, &["Take back this change"], &[]);
+    model.selected.approval = 1;
+    offers(
+        &model,
+        &[],
+        &["Take back this change", "Open the approval page"],
+    );
+
+    // The views that only show have nothing but the ways around.
+    for tab in [Tab::Usage, Tab::Activity, Tab::Audit, Tab::Status] {
+        for button in buttons(&on(tab)) {
             assert!(
-                [
-                    "Refresh",
-                    "List its models",
-                    "Open the approval page",
-                    "Copy the link",
-                ]
-                .contains(&button.as_str())
+                button == "Refresh"
                     || Tab::ALL.iter().any(|t| button.starts_with(t.title()))
                     || button.starts_with("the last ")
                     || button == "today (UTC)",
-                "{button:?} on {tab:?} is not one of the buttons that only read"
+                "{button:?} on {tab:?}"
             );
         }
-        assert!(buttons.iter().any(|b| b == "Refresh"), "{buttons:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The window with the shared logic behind it
+// ---------------------------------------------------------------------------
+
+/// What a window is made of, without a gateway: the model, and what the
+/// logic asked a gateway for.
+struct Desk {
+    model: Model,
+    commands: Vec<Command>,
+    copied: Vec<String>,
+}
+
+type Window = Harness<'static, Desk>;
+
+fn window(model: Model) -> Window {
+    let desk = Desk {
+        model,
+        commands: Vec::new(),
+        copied: Vec::new(),
+    };
+    let mut window = Harness::builder()
+        .with_size(egui::vec2(1120.0, 720.0))
+        .build_ui_state(
+            |ui, desk: &mut Desk| {
+                for intent in view::draw(ui, &desk.model) {
+                    match intent {
+                        Intent::Act(action) => {
+                            let commands = update(&mut desk.model, Msg::Action(action));
+                            desk.commands.extend(commands);
+                        }
+                        Intent::Copy(text) => desk.copied.push(text),
+                        Intent::Open(url) => panic!("nothing here opens {url}"),
+                    }
+                }
+            },
+            desk,
+        );
+    window.run();
+    window
+}
+
+/// Click a button of that name, or failing that the text itself.
+#[track_caller]
+fn press(window: &mut Window, label: &str) {
+    match window.query_by_role_and_label(egui::accesskit::Role::Button, label) {
+        Some(button) => button.click(),
+        None => window.get_by_label(label).click(),
+    }
+    window.run();
+}
+
+/// Put `text` in place of what the text box named `label` holds.
+#[track_caller]
+fn fill(window: &mut Window, label: &str, text: &str) {
+    use egui::accesskit::Role;
+    let find = |window: &Window| {
+        window
+            .query_all_by(|node| {
+                matches!(node.role(), Role::TextInput | Role::PasswordInput)
+                    && node.label().as_deref() == Some(label)
+            })
+            .next()
+            .unwrap_or_else(|| panic!("no text box named {label}"))
+            .focus();
+    };
+    find(window);
+    window.run();
+    window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    window.run();
+    window.get_by(|node| node.is_focused()).type_text(text);
+    window.run();
+}
+
+/// Everything the window says.
+fn said(window: &Window) -> Vec<String> {
+    window
+        .root()
+        .query_all_by(|_| true)
+        .filter_map(|node| {
+            let node = node.accesskit_node();
+            node.label().or_else(|| node.value())
+        })
+        .map(|words| words.replace(" \n", " ").replace('\n', " "))
+        .collect()
+}
+
+/// The commands asked for since the last look.
+fn asked(window: &mut Window) -> Vec<Command> {
+    std::mem::take(&mut window.state_mut().commands)
+}
+
+fn deliver(window: &mut Window, outcome: Outcome) {
+    let desk = window.state_mut();
+    let commands = update(&mut desk.model, Msg::Done(outcome));
+    desk.commands.extend(commands);
+    window.run();
+}
+
+fn template(id: &str, name: &str) -> TemplateView {
+    TemplateView {
+        id: id.into(),
+        display_name: name.into(),
+        docs_url: None,
+        key_url: Some(format!("https://{id}.example/keys")),
+        needs_key: true,
+        notes: vec!["Prices are per million tokens.".into()],
+        spec: provider(id, &format!("https://api.{id}.example/v1")).spec,
+    }
+}
+
+#[test]
+fn a_provider_is_added_edited_and_removed_through_dialogs() {
+    let mut model = on(Tab::Providers);
+    model.templates = vec![template("deepseek", "DeepSeek"), template("groq", "Groq")];
+    let mut window = window(model);
+
+    // The list of what to start from says what each needs.
+    press(&mut window, "Add a provider");
+    has(
+        &said(&window),
+        &[
+            "Groq",
+            "openai · needs an API key, from https://groq.example/keys",
+            "Something else",
+            "give its base URLs yourself",
+        ],
+    );
+    // Nothing behind a dialog can be clicked.
+    press(&mut window, "Refresh");
+    assert!(asked(&mut window).is_empty());
+    assert!(window.state().model.modal.is_some());
+
+    // A template asks for a name only, and suggests one that is free.
+    press(&mut window, "Groq");
+    has(
+        &said(&window),
+        &["Add Groq", "lower-case; it becomes the path prefix"],
+    );
+    press(&mut window, "Add the provider");
+    let commands = asked(&mut window);
+    let [Command::CreateProvider(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(
+        (create.name.as_str(), create.template.as_deref()),
+        ("groq", Some("groq"))
+    );
+    assert!(window.state().model.modal.is_none());
+
+    // Without a template every address is asked for, and what is wrong
+    // with an answer is said in the dialog.
+    press(&mut window, "Add a provider");
+    press(&mut window, "Something else");
+    has(
+        &said(&window),
+        &[
+            "OpenAI base URL",
+            "Anthropic base URL",
+            "First-byte timeout",
+        ],
+    );
+    press(&mut window, "Add the provider");
+    has(&said(&window), &["give it a name"]);
+    assert!(asked(&mut window).is_empty());
+    fill(&mut window, "Name", "acme");
+    press(&mut window, "Add the provider");
+    has(&said(&window), &["the name acme is already in use"]);
+    fill(&mut window, "Name", "box");
+    fill(&mut window, "OpenAI base URL", "http://127.0.0.1:9000/v1");
+    fill(&mut window, "First-byte timeout", "600");
+    // Enter in a text box is the dialog's yes.
+    window.key_press(egui::Key::Enter);
+    window.run();
+    let commands = asked(&mut window);
+    let [Command::CreateProvider(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    let spec = create.spec.as_ref().unwrap();
+    assert_eq!(create.name, "box");
+    assert_eq!(
+        spec.openai.as_ref().unwrap().base_url,
+        "http://127.0.0.1:9000/v1"
+    );
+    assert_eq!(spec.first_byte_timeout_secs, Some(600.0));
+
+    // Editing starts from what the provider has; escape changes nothing.
+    press(&mut window, "Edit");
+    has(
+        &said(&window),
+        &["Edit deepseek", "https://api.deepseek.example/v1"],
+    );
+    window.key_press(egui::Key::Escape);
+    window.run();
+    assert!(window.state().model.modal.is_none());
+    press(&mut window, "Edit");
+    fill(
+        &mut window,
+        "OpenAI base URL",
+        "https://api.deepseek.example/beta",
+    );
+    press(&mut window, "Save");
+    let commands = asked(&mut window);
+    let [Command::UpdateProvider { name, update, .. }] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(name, "deepseek");
+    assert_eq!(
+        update
+            .spec
+            .as_ref()
+            .unwrap()
+            .openai
+            .as_ref()
+            .unwrap()
+            .base_url,
+        "https://api.deepseek.example/beta"
+    );
+
+    // What needs no dialog is asked for at once.
+    for (button, expected) in [
+        ("Disable", "enabled: Some(false)"),
+        ("Check", "Test(\"deepseek\")"),
+    ] {
+        press(&mut window, button);
+        let commands = format!("{:?}", asked(&mut window));
+        assert!(commands.contains(expected), "{button}: {commands}");
+    }
+    press(&mut window, "Check all");
+    assert_eq!(
+        asked(&mut window).len(),
+        2,
+        "one check for each enabled provider"
+    );
+    press(&mut window, "Read balance now");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::RefreshBalance(name)] if name == "deepseek"
+    ));
+
+    // Removing asks first, and says what goes with it.
+    press(&mut window, "Remove");
+    has(
+        &said(&window),
+        &[
+            "Remove the provider deepseek?",
+            "Its stored API key is deleted with it.",
+        ],
+    );
+    press(&mut window, "Cancel");
+    assert!(asked(&mut window).is_empty());
+    press(&mut window, "Remove");
+    // The button behind the dialog has the same name; the dialog's is the
+    // one that can be clicked, and it is drawn last.
+    window
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Remove")
+        .last()
+        .unwrap()
+        .click();
+    window.run();
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::RemoveProvider(name)] if name == "deepseek"
+    ));
+
+    // A balance is entered for a provider that reports none.
+    press(&mut window, "acme");
+    press(&mut window, "Enter a balance");
+    has(&said(&window), &["Starting balance of acme"]);
+    fill(&mut window, "Balance", "25.50");
+    press(&mut window, "Save");
+    let commands = asked(&mut window);
+    let [Command::SetAnchor { name, anchor }] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(
+        (
+            name.as_str(),
+            anchor.amount.to_string(),
+            anchor.currency.as_str()
+        ),
+        ("acme", "25.5".to_owned(), "USD")
+    );
+}
+
+#[test]
+fn a_key_is_typed_without_being_shown() {
+    const KEY: &str = "sk-test-0123456789";
+    let mut model = on(Tab::Providers);
+    model.selected.provider = 1;
+    let mut window = window(model);
+
+    press(&mut window, "Store a key");
+    has(
+        &said(&window),
+        &["API key for acme", "It is never displayed"],
+    );
+    // Nothing typed: there is no key to store.
+    press(&mut window, "Store the key");
+    assert!(asked(&mut window).is_empty());
+    assert!(window.state().model.modal.is_some());
+
+    // A pasted key often comes with a line break.
+    fill(&mut window, "Key", &format!("{KEY}\n"));
+    let words = said(&window);
+    has(&words, &["18 characters"]);
+    assert!(
+        !words.iter().any(|w| w.contains("sk-test")),
+        "the key can be read off the window: {words:?}"
+    );
+    press(&mut window, "Store the key");
+    let commands = asked(&mut window);
+    let [Command::SetKey { name, key }] = commands.as_slice() else {
+        panic!("unexpected commands");
+    };
+    assert_eq!((name.as_str(), key.expose()), ("acme", KEY));
+    assert!(window.state().model.modal.is_none());
+
+    // A stored key is deleted only after a yes.
+    press(&mut window, "deepseek");
+    press(&mut window, "Delete the key");
+    has(&said(&window), &["Delete the stored API key of deepseek?"]);
+    window
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Delete the key")
+        .last()
+        .unwrap()
+        .click();
+    window.run();
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::ClearKey(name)] if name == "deepseek"
+    ));
+
+    // A replacement the gateway keeps for approval is shown where it is
+    // approved, and can be taken back from there.
+    press(&mut window, "Replace the key");
+    fill(&mut window, "Key", KEY);
+    press(&mut window, "Store the key");
+    asked(&mut window);
+    let mut held = window.state().model.pending[0].clone();
+    held.id = "feedbeef".into();
+    held.summary = "Replace the API key of \"deepseek\"".into();
+    deliver(&mut window, Outcome::Held(held));
+    asked(&mut window);
+    assert_eq!(window.state().model.tab, Tab::Approvals);
+    has(
+        &said(&window),
+        &[
+            "Not done yet: this change waits for approval with a passkey.",
+            "Replace the API key of \"deepseek\"",
+            "Open the approval page",
+        ],
+    );
+    press(&mut window, "Take back this change");
+    has(&said(&window), &["Take back this change?"]);
+    press(&mut window, "Take it back");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::WithdrawPending(id)] if id == "feedbeef"
+    ));
+}
+
+#[test]
+fn a_client_key_is_made_and_shown_once_and_a_harness_is_set_up() {
+    let mut window = window(on(Tab::Clients));
+
+    press(&mut window, "New client key");
+    has(&said(&window), &["what will use this key, e.g. laptop"]);
+    fill(&mut window, "Name", "laptop");
+    press(&mut window, "read");
+    press(&mut window, "Create the key");
+    let commands = asked(&mut window);
+    let [Command::CreateClient(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!((create.name.as_str(), create.role), ("laptop", Role::Read));
+
+    // The gateway answers with the key, which is shown this once.
+    let Loadable::Ready(clients) = &window.state().model.clients else {
+        panic!()
+    };
+    let mut client = clients[1].clone();
+    client.name = "laptop".into();
+    client.role = Role::Read;
+    deliver(
+        &mut window,
+        Outcome::ClientCreated(CreatedClient {
+            client,
+            key: "hb_made-up-client-key".into(),
+        }),
+    );
+    has(
+        &said(&window),
+        &[
+            "Created the client key laptop, with the role read.",
+            "hb_made-up-client-key",
+            "This is the only time it is shown",
+        ],
+    );
+    press(&mut window, "Copy the key");
+    assert_eq!(window.state().copied, ["hb_made-up-client-key"]);
+    press(&mut window, "Done");
+    assert!(window.state().model.modal.is_none());
+    assert!(!said(&window).iter().any(|w| w.contains("hb_made-up")));
+    asked(&mut window);
+
+    // Removing one asks first.
+    press(&mut window, "macbook");
+    press(&mut window, "Remove macbook");
+    has(&said(&window), &["Remove the client key macbook?"]);
+    press(&mut window, "Remove");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::RemoveClient(name)] if name == "macbook"
+    ));
+
+    // Settings for a harness: asked of the gateway, then shown to copy.
+    press(&mut window, "Providers");
+    press(&mut window, "Connect a harness");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::ClientConfig(name)] if name == "deepseek"
+    ));
+    has(&said(&window), &["Connect to deepseek", "Loading…"]);
+    let snippet = |title: &str, content: &str| Snippet {
+        harness: title.to_lowercase(),
+        title: title.into(),
+        language: "sh".into(),
+        content: content.into(),
+    };
+    deliver(
+        &mut window,
+        Outcome::ClientConfig {
+            provider: "deepseek".into(),
+            result: Ok(ClientConfig {
+                provider: "deepseek".into(),
+                gateway_url: "https://gateway.example.ts.net:8787".into(),
+                snippets: vec![
+                    snippet("Claude Code", "export ANTHROPIC_BASE_URL=one"),
+                    snippet("Codex", "base_url = \"two\""),
+                ],
+                notes: vec!["Put a client key where the settings say so.".into()],
+            }),
+        },
+    );
+    has(
+        &said(&window),
+        &[
+            "through https://gateway.example.ts.net:8787",
+            "export ANTHROPIC_BASE_URL=one",
+            "· Put a client key where the settings say so.",
+        ],
+    );
+    press(&mut window, "Codex");
+    has(&said(&window), &["base_url = \"two\""]);
+    press(&mut window, "Copy these settings");
+    assert_eq!(window.state().copied.last().unwrap(), "base_url = \"two\"");
+    press(&mut window, "Close");
+    assert!(window.state().model.modal.is_none());
+    assert!(asked(&mut window).is_empty());
+    // Nothing is left of a dialog once it is closed.
+    assert_eq!(window.state().model.modal, None::<Modal>);
 }
 
 /// Not a check: pictures of every view, light and dark, for a person to
@@ -583,20 +1145,109 @@ fn the_window_offers_nothing_that_changes_the_gateway() {
 fn pictures_of_every_view() {
     let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pictures");
     std::fs::create_dir_all(&folder).unwrap();
+    let picture = |theme: egui::Theme, name: &str, model: &Model| {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1120.0, 720.0))
+            .with_pixels_per_point(2.0)
+            .wgpu()
+            .build_ui(|ui| {
+                ui.ctx().set_theme(theme);
+                view::draw(ui, model);
+            });
+        harness.run();
+        let name = format!("{theme:?}-{name}.png").to_lowercase();
+        harness.render().unwrap().save(folder.join(&name)).unwrap();
+    };
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         for tab in Tab::ALL {
-            let model = on(tab);
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(1120.0, 720.0))
-                .with_pixels_per_point(2.0)
-                .wgpu()
-                .build_ui(|ui| {
-                    ui.ctx().set_theme(theme);
-                    view::draw(ui, &model);
-                });
-            harness.run();
-            let name = format!("{theme:?}-{}.png", tab.title().replace(' ', "-")).to_lowercase();
-            harness.render().unwrap().save(folder.join(&name)).unwrap();
+            picture(theme, &tab.title().replace(' ', "-"), &on(tab));
+        }
+    }
+
+    // Each dialog, reached the way a reader reaches it.
+    let opened = |tab: Tab, actions: &[Action]| {
+        let mut model = on(tab);
+        model.templates = vec![template("deepseek", "DeepSeek"), template("groq", "Groq")];
+        for action in actions {
+            update(&mut model, Msg::Action(action.clone()));
+        }
+        model
+    };
+    let fill = |field: usize, text: &str| Action::Fill {
+        field,
+        text: text.into(),
+    };
+    let mut connect = opened(Tab::Providers, &[Action::Connect]);
+    update(
+        &mut connect,
+        Msg::Done(Outcome::ClientConfig {
+            provider: "deepseek".into(),
+            result: Ok(ClientConfig {
+                provider: "deepseek".into(),
+                gateway_url: "https://gateway.example.ts.net:8787".into(),
+                snippets: ["Claude Code", "Codex", "curl"]
+                    .map(|title| Snippet {
+                        harness: title.to_lowercase(),
+                        title: title.into(),
+                        language: "sh".into(),
+                        content: "export ANTHROPIC_BASE_URL=https://gateway.example.ts.net:8787/deepseek\nexport ANTHROPIC_API_KEY=<a client key>\nclaude".into(),
+                    })
+                    .into(),
+                notes: vec!["Put a client key where the settings say so.".into()],
+            }),
+        }),
+    );
+    let mut made = opened(Tab::Clients, &[]);
+    let Loadable::Ready(clients) = &made.clients else {
+        panic!()
+    };
+    let client = clients[1].clone();
+    update(
+        &mut made,
+        Msg::Done(Outcome::ClientCreated(CreatedClient {
+            client,
+            key: "hb_made-up-client-key-0123456789abcdef".into(),
+        })),
+    );
+    let dialogs = [
+        ("dialog-templates", opened(Tab::Providers, &[Action::Add])),
+        (
+            "dialog-add",
+            opened(
+                Tab::Providers,
+                &[
+                    Action::Add,
+                    Action::Select(2),
+                    Action::Confirm,
+                    fill(0, "acme"),
+                    fill(1, "https://api.example.com/v1"),
+                    Action::Confirm,
+                ],
+            ),
+        ),
+        ("dialog-edit", opened(Tab::Providers, &[Action::Edit])),
+        (
+            "dialog-key",
+            opened(
+                Tab::Providers,
+                &[Action::SetKey, fill(0, "sk-test-0123456789")],
+            ),
+        ),
+        ("dialog-remove", opened(Tab::Providers, &[Action::Remove])),
+        (
+            "dialog-balance",
+            opened(
+                Tab::Providers,
+                &[Action::Select(1), Action::StartingBalance],
+            ),
+        ),
+        ("dialog-connect", connect),
+        ("dialog-client", opened(Tab::Clients, &[Action::Add])),
+        ("dialog-new-key", made),
+    ];
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (name, model) in &dialogs {
+            picture(theme, name, model);
         }
     }
     println!("pictures are in {}", folder.display());

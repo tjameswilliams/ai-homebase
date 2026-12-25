@@ -1134,3 +1134,130 @@ fn a_change_kept_for_approval_is_shown_where_it_can_be_approved() {
     let commands = update(&mut model, Msg::Tick(at + 60));
     assert!(!commands.iter().any(|c| matches!(c, Command::LoadPending)));
 }
+
+/// A window's text box holds a whole field and its lists are clicked, where
+/// a terminal sends one key at a time.
+#[test]
+fn a_window_fills_fields_whole_and_chooses_by_clicking() {
+    fn fill(model: &mut Model, label: &str, text: &str) {
+        let field = form(model)
+            .fields
+            .iter()
+            .position(|f| f.label == label)
+            .unwrap_or_else(|| panic!("no field {label}"));
+        let action = Action::Fill {
+            field,
+            text: text.into(),
+        };
+        assert!(act(model, action).is_empty());
+    }
+    let mut model = model_with(&["m"]);
+
+    // A click goes to a row of the list of templates, and never past it.
+    act(&mut model, Action::Add);
+    act(&mut model, Action::Select(1));
+    assert_eq!(model.modal, Some(Modal::PickTemplate { selected: 1 }));
+    act(&mut model, Action::Select(9));
+    assert_eq!(model.modal, Some(Modal::PickTemplate { selected: 2 }));
+    act(&mut model, Action::Confirm);
+    assert_eq!(form(&model).purpose, FormPurpose::AddCustom);
+
+    // What is refused is said, and the next edit takes the words away.
+    fill(&mut model, "Name", "m");
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    assert!(form_error(&model).contains("already in use"));
+    fill(&mut model, "Name", "box");
+    assert_eq!(form(&model).error, None);
+    // Each edit replaces what the field held; a line break cannot get in.
+    fill(&mut model, "OpenAI base URL", "http://one.example/v1");
+    fill(&mut model, "OpenAI base URL", "http://two.example\r\n/v1");
+    assert_eq!(
+        form(&model).focus,
+        1,
+        "the field being edited is the current one"
+    );
+    assert!(
+        act(
+            &mut model,
+            Action::Fill {
+                field: 99,
+                text: "x".into()
+            }
+        )
+        .is_empty(),
+        "a field that is not there is not an error"
+    );
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::CreateProvider(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(create.name, "box");
+    let spec = create.spec.as_ref().unwrap();
+    assert_eq!(
+        spec.openai.as_ref().unwrap().base_url,
+        "http://two.example/v1"
+    );
+
+    // A choice takes one of its options and nothing else.
+    act(&mut model, Action::GoTab(Tab::Clients));
+    act(&mut model, Action::Add);
+    fill(&mut model, "Name", "laptop");
+    fill(&mut model, "Role", "read");
+    fill(&mut model, "Role", "owner");
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::CreateClient(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!((create.name.as_str(), create.role), ("laptop", Role::Read));
+
+    // A key: each edit replaces it, without spaces or line breaks.
+    act(&mut model, Action::GoTab(Tab::Providers));
+    act(&mut model, Action::SetKey);
+    for text in ["sk-test-99 99\n", "sk-test-9", "sk-te st-0123456789\r\n"] {
+        act(
+            &mut model,
+            Action::Fill {
+                field: 0,
+                text: text.into(),
+            },
+        );
+    }
+    assert!(!format!("{model:?}").contains("sk-test"));
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::SetKey { name, key }] = commands.as_slice() else {
+        panic!("unexpected commands");
+    };
+    assert_eq!((name.as_str(), key.expose()), ("m", "sk-test-0123456789"));
+
+    // The settings for a harness: a click goes to one of them.
+    act(&mut model, Action::Connect);
+    update(
+        &mut model,
+        Msg::Done(Outcome::ClientConfig {
+            provider: "m".into(),
+            result: Ok(homebase_api::ClientConfig {
+                provider: "m".into(),
+                gateway_url: "http://127.0.0.1:8787".into(),
+                snippets: ["one", "two"]
+                    .map(|title| homebase_api::Snippet {
+                        harness: title.into(),
+                        title: title.into(),
+                        language: "sh".into(),
+                        content: title.into(),
+                    })
+                    .into(),
+                notes: Vec::new(),
+            }),
+        }),
+    );
+    act(&mut model, Action::Select(1));
+    assert!(matches!(
+        model.modal,
+        Some(Modal::Connect { selected: 1, .. })
+    ));
+    act(&mut model, Action::Select(5));
+    assert!(matches!(
+        model.modal,
+        Some(Modal::Connect { selected: 1, .. })
+    ));
+}

@@ -59,6 +59,12 @@ pub enum Action {
     Input(char),
     Backspace,
     Paste(String),
+    /// Replace what one field of the open dialog holds, as a text box does
+    /// after every edit. The dialog that asks for a key has one field.
+    Fill {
+        field: usize,
+        text: String,
+    },
 }
 
 /// Something read from the gateway.
@@ -1078,6 +1084,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
             let selected = match action {
                 Action::Up => (selected + choices - 1) % choices,
                 Action::Down => (selected + 1) % choices,
+                Action::Select(row) => row.min(choices - 1),
                 Action::Cancel => return (None, Vec::new()),
                 Action::Confirm => {
                     let form = match model.templates.get(selected) {
@@ -1126,6 +1133,20 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                 },
                 Action::NextField | Action::Down => form.focus = (form.focus + 1) % count,
                 Action::PrevField | Action::Up => form.focus = (form.focus + count - 1) % count,
+                Action::Fill { field, text } => {
+                    if let Some(held) = form.fields.get_mut(field) {
+                        match &held.kind {
+                            FieldKind::Text => held.value = clean(&text),
+                            FieldKind::Choice(options) => {
+                                if options.contains(&text) {
+                                    held.value = text;
+                                }
+                            }
+                        }
+                        form.focus = field;
+                        form.error = None;
+                    }
+                }
                 action => {
                     form.error = None;
                     let field = &mut form.fields[form.focus];
@@ -1183,6 +1204,11 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                     input.push_str(&pasted);
                 }
                 Action::Backspace => input.pop(),
+                Action::Fill { mut text, .. } => {
+                    // In place, so that no second copy of a key is made.
+                    text.retain(|c| !c.is_control() && !c.is_whitespace());
+                    input = SecretText::new(text);
+                }
                 _ => {}
             }
             (Some(Modal::KeyEntry { provider, input }), Vec::new())
@@ -1221,6 +1247,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                 Action::Cancel | Action::Confirm => return (None, Vec::new()),
                 Action::Left | Action::Up | Action::PrevField => (selected + count - 1) % count,
                 Action::Right | Action::Down | Action::NextField => (selected + 1) % count,
+                Action::Select(row) => row.min(count - 1),
                 _ => selected,
             };
             (
