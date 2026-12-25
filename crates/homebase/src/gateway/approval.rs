@@ -169,7 +169,7 @@ pub(crate) fn page_nonce() -> String {
     random_hex(16).unwrap_or_default()
 }
 
-fn random_hex(bytes: usize) -> anyhow::Result<String> {
+pub(super) fn random_hex(bytes: usize) -> anyhow::Result<String> {
     let mut raw = vec![0u8; bytes];
     aws_lc_rs::rand::fill(&mut raw)
         .map_err(|_| anyhow::anyhow!("the system random generator failed"))?;
@@ -203,7 +203,7 @@ impl Gateway {
         held
     }
 
-    fn webauthn(&self, origin: &str) -> Op<Webauthn> {
+    pub(super) fn webauthn(&self, origin: &str) -> Op<Webauthn> {
         let url = Url::parse(origin).map_err(|e| OpError::Invalid(e.to_string()))?;
         let host = url
             .host_str()
@@ -215,7 +215,7 @@ impl Gateway {
     }
 
     /// The stored passkeys, as the library reads them.
-    fn credentials(&self) -> Op<Vec<(PasskeyRow, Passkey)>> {
+    pub(super) fn credentials(&self) -> Op<Vec<(PasskeyRow, Passkey)>> {
         let mut out = Vec::new();
         for row in self.store.passkeys()? {
             let passkey = serde_json::from_str(&row.credential).map_err(|e| {
@@ -228,7 +228,7 @@ impl Gateway {
 
     /// The address approvals happen at: where the passkeys were enrolled.
     /// With no passkey there is none, whatever an earlier one left behind.
-    fn approval_origin(&self) -> Op<Option<String>> {
+    pub(super) fn approval_origin(&self) -> Op<Option<String>> {
         if self.store.passkeys()?.is_empty() {
             return Ok(None);
         }
@@ -828,23 +828,20 @@ impl Gateway {
         Ok(challenge)
     }
 
-    /// Check the passkey's answer and, if it holds, make the change. The
-    /// change that comes back says what became of it: approved, or failed
-    /// with the reason when it could no longer be made.
-    pub fn approve_finish(
+    /// Check a passkey's answer to a challenge, and say which passkey gave
+    /// it. Refused unless the passkey is enrolled here and checked who was
+    /// using it.
+    pub(super) fn answered(
         &self,
-        id: &str,
+        origin: &str,
         answer: &PublicKeyCredential,
-    ) -> Op<(PendingChange, Applied)> {
-        let (row, origin) = self.waiting(id)?;
-        let (state, _) = self.ceremonies().approving.remove(id).ok_or_else(|| {
-            OpError::Conflict("the approval took too long; load the page again".into())
-        })?;
+        state: &PasskeyAuthentication,
+    ) -> Op<PasskeyRow> {
         let refused =
             |why: String| OpError::Forbidden(format!("the passkey was not accepted: {why}"));
         let result = self
-            .webauthn(&origin)?
-            .finish_passkey_authentication(answer, &state)
+            .webauthn(origin)?
+            .finish_passkey_authentication(answer, state)
             .map_err(|e| refused(e.to_string()))?;
         // A touch is not enough: the authenticator must have checked who it
         // was, with a fingerprint, a face or a PIN.
@@ -862,6 +859,22 @@ impl Gateway {
             &serde_json::to_string(&passkey).map_err(anyhow::Error::from)?,
             now(),
         )?;
+        Ok(used)
+    }
+
+    /// Check the passkey's answer and, if it holds, make the change. The
+    /// change that comes back says what became of it: approved, or failed
+    /// with the reason when it could no longer be made.
+    pub fn approve_finish(
+        &self,
+        id: &str,
+        answer: &PublicKeyCredential,
+    ) -> Op<(PendingChange, Applied)> {
+        let (row, origin) = self.waiting(id)?;
+        let (state, _) = self.ceremonies().approving.remove(id).ok_or_else(|| {
+            OpError::Conflict("the approval took too long; load the page again".into())
+        })?;
+        let used = self.answered(&origin, answer, &state)?;
 
         // Read the change before it is marked decided, which empties it.
         let plain = self

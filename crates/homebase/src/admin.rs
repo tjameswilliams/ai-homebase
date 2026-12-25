@@ -19,8 +19,8 @@ use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use futures_util::Stream;
 use homebase_api::{
-    AddPasskey, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateProvider, CreatedClient, Enrolment, Event, EventKind, ModelsView, PasskeyView,
+    AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
+    CreateProvider, CreatedClient, Enrolment, Event, EventKind, ModelsView, PageLink, PasskeyView,
     PendingChange, ProviderView, RequestRecord, Role, SetAnchor, SetKey, Settings, Status,
     TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
 };
@@ -224,6 +224,8 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
                 .delete(remove_provider),
         )
         .route("/providers/{name}/key", put(set_key).delete(clear_key))
+        .route("/providers/{name}/key/page", post(key_page))
+        .route("/web/link", post(web_link))
         .route("/providers/{name}/models", get(models))
         .route("/providers/{name}/test", post(test))
         .route("/providers/{name}/client-config", get(client_config))
@@ -462,6 +464,31 @@ async fn withdraw_pending(
 
 async fn passkeys(State(gw): State<Arc<Gateway>>) -> Api<Vec<PasskeyView>> {
     Ok(Json(gw.passkeys()?))
+}
+
+/// A link that signs one browser in to the status page. The page shows
+/// what the read role may read, so that role may ask for it.
+async fn web_link(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    req: Result<Json<AskPage>, JsonRejection>,
+) -> Result<(StatusCode, Json<PageLink>), ApiError> {
+    require(&caller, Role::Read)?;
+    let link = gw.signin_link(&caller.actor, body(req)?.url.as_deref())?;
+    Ok((StatusCode::CREATED, Json(link)))
+}
+
+/// A link to the page where a provider's key is entered: for whoever may
+/// store that key, without the key passing through them.
+async fn key_page(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    req: Result<Json<AskPage>, JsonRejection>,
+) -> Result<(StatusCode, Json<PageLink>), ApiError> {
+    require(&caller, Role::Admin)?;
+    let link = gw.key_page(&caller.actor, &name, body(req)?.url.as_deref())?;
+    Ok((StatusCode::CREATED, Json(link)))
 }
 
 async fn add_passkey(

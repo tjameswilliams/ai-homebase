@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use bytes::{Bytes, BytesMut};
 use homebase_api::{
-    AddPasskey, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, ModelsView, PasskeyView,
+    AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
+    CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, ModelsView, PageLink, PasskeyView,
     PendingChange, ProviderView, RequestRecord, SetAnchor, SetKey, Settings, Status, TemplateView,
     TestResult, UpdateProvider, UsageBy, UsageReport,
 };
@@ -438,6 +438,18 @@ impl Client {
 
     pub async fn passkeys(&self) -> Result<Vec<PasskeyView>> {
         self.get("/passkeys").await
+    }
+
+    /// A link that signs one browser in to the gateway's status page.
+    pub async fn web_link(&self, req: &AskPage) -> Result<PageLink> {
+        self.with_body(Method::POST, "/web/link", req).await
+    }
+
+    /// A link to the page where a provider's key is entered. The key is
+    /// typed there and never passes through this client.
+    pub async fn key_page(&self, name: &str, req: &AskPage) -> Result<PageLink> {
+        self.with_body(Method::POST, &format!("/providers/{name}/key/page"), req)
+            .await
     }
 
     /// Ask to enrol a passkey. The first is allowed at once, on the admin

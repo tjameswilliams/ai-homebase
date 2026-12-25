@@ -1,9 +1,12 @@
-//! The two pages a person uses: approving a change, and enrolling a passkey.
+//! The pages a person uses in a browser: approving a change and enrolling a
+//! passkey (here), the status page and its sign-in ([`status`]), and the
+//! page where a provider key is entered ([`key`]).
 //!
-//! They are plain HTML written here, with a little script that asks the
-//! browser for the passkey. Nothing is loaded from anywhere else. These are
-//! the only routes of the gateway that take no client key: what they guard
-//! is guarded by the passkey itself, and by links that cannot be guessed.
+//! They are plain HTML written here, with a little script each. Nothing is
+//! loaded from anywhere else. These are the only routes of the gateway that
+//! take no client key: what they guard is guarded by a passkey, by a
+//! session a passkey or a one-time link started, or by a link that cannot
+//! be guessed.
 
 use std::sync::Arc;
 
@@ -21,8 +24,13 @@ use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 use crate::admin::ApiError;
 use crate::gateway::{Applied, Gateway};
 
+mod key;
+mod status;
+
 pub fn router() -> Router<Arc<Gateway>> {
     Router::new()
+        .merge(status::router())
+        .merge(key::router())
         .route("/ui/approve/{id}", get(approve_page))
         .route("/ui/approve/{id}/begin", post(approve_begin))
         .route("/ui/approve/{id}/finish", post(approve_finish))
@@ -58,7 +66,7 @@ const STYLE: &str = r#"
 :root { color-scheme: light dark; --line: #8884; --dim: #777; --bad: #b3261e; --good: #1b7f3b; }
 * { box-sizing: border-box; }
 body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 24px 16px 48px; }
-main { max-width: 560px; margin: 0 auto; }
+main { max-width: 640px; margin: 0 auto; }
 .brand { color: var(--dim); font-size: 14px; letter-spacing: .04em; text-transform: uppercase; }
 h1 { font-size: 22px; line-height: 1.3; margin: 8px 0 16px; overflow-wrap: anywhere; }
 dl { margin: 0 0 16px; border-top: 1px solid var(--line); }
@@ -75,6 +83,23 @@ button:disabled { opacity: .5; cursor: default; }
 #said.bad { color: var(--bad); }
 #said.good { color: var(--good); font-weight: 600; }
 code.secret { display: block; padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; user-select: all; margin: 8px 0 16px; }
+a { color: #1a56db; }
+h2 { font-size: 14px; letter-spacing: .04em; text-transform: uppercase; color: var(--dim); margin: 32px 0 8px; }
+.bad { color: var(--bad); }
+.good { color: var(--good); }
+button.small { padding: 6px 12px; border-radius: 8px; font-size: 14px; }
+button.plain { padding: 0; border: 0; color: #1a56db; text-decoration: underline; font-size: inherit; }
+.card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 0 0 12px; }
+.card .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.card .head strong { font-size: 17px; overflow-wrap: anywhere; }
+.card .head .grow { flex: 1; }
+.card dl { border-top: 0; margin: 6px 0 0; }
+.card dl div { padding: 4px 0; border-bottom: 0; display: grid; grid-template-columns: 96px 1fr; gap: 8px; }
+.card dd { margin: 0; }
+.tag { font-size: 12px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--dim); }
+label { display: block; color: var(--dim); font-size: 14px; margin: 0 0 4px; }
+input { font: inherit; width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: inherit; }
+@media (prefers-color-scheme: dark) { a, button.plain { color: #7aa7ff; } }
 "#;
 
 /// What both pages' scripts share: the encoding passkeys travel in, and a
@@ -101,8 +126,28 @@ async function post(step, body) {
   if (!answer.ok) throw new Error((read.error && read.error.message) || 'the gateway answered ' + answer.status);
   return read;
 }
+async function assertion(asked) {
+  asked.challenge = bytes(asked.challenge);
+  for (const allowed of asked.allowCredentials || []) allowed.id = bytes(allowed.id);
+  const passkey = await navigator.credentials.get({ publicKey: asked });
+  const response = passkey.response;
+  return {
+    id: passkey.id,
+    rawId: text(passkey.rawId),
+    type: passkey.type,
+    response: {
+      authenticatorData: text(response.authenticatorData),
+      clientDataJSON: text(response.clientDataJSON),
+      signature: text(response.signature),
+      userHandle: response.userHandle ? text(response.userHandle) : null,
+    },
+  };
+}
+function needsPasskeys() {
+  if (!window.PublicKeyCredential) say('This browser cannot use passkeys.', 'bad');
+}
 function why(error) {
-  if (error && error.name === 'NotAllowedError') return 'Nothing was approved: the passkey prompt was dismissed or timed out.';
+  if (error && error.name === 'NotAllowedError') return 'Nothing was done: the passkey prompt was dismissed or timed out.';
   if (error && error.name === 'SecurityError') return 'This page is not open at the address the passkeys belong to.';
   if (error && error.name === 'InvalidStateError') return 'This device already has a passkey for this gateway.';
   return (error && error.message) || String(error);
@@ -112,7 +157,6 @@ function wrongPlace(origin) {
   say('Open this page at ' + origin + ': the passkeys of this gateway belong to that address, and a browser will not use them here.', 'bad');
   return true;
 }
-if (!window.PublicKeyCredential) say('This browser cannot use passkeys.', 'bad');
 for (const stamp of document.querySelectorAll('time')) {
   stamp.textContent = new Date(Number(stamp.dataset.at) * 1000).toLocaleString();
 }
@@ -121,6 +165,7 @@ for (const stamp of document.querySelectorAll('time')) {
 const APPROVE: &str = r#"
 const approve = document.getElementById('approve');
 const deny = document.getElementById('deny');
+needsPasskeys();
 function finished() { for (const button of [approve, deny]) if (button) button.disabled = true; }
 function reveal(label, value) {
   const note = document.createElement('p');
@@ -135,22 +180,7 @@ if (approve) approve.addEventListener('click', async () => {
   approve.disabled = true;
   say('Waiting for the passkey…');
   try {
-    const asked = (await post('begin')).publicKey;
-    asked.challenge = bytes(asked.challenge);
-    for (const allowed of asked.allowCredentials || []) allowed.id = bytes(allowed.id);
-    const passkey = await navigator.credentials.get({ publicKey: asked });
-    const response = passkey.response;
-    const done = await post('finish', {
-      id: passkey.id,
-      rawId: text(passkey.rawId),
-      type: passkey.type,
-      response: {
-        authenticatorData: text(response.authenticatorData),
-        clientDataJSON: text(response.clientDataJSON),
-        signature: text(response.signature),
-        userHandle: response.userHandle ? text(response.userHandle) : null,
-      },
-    });
+    const done = await post('finish', await assertion((await post('begin')).publicKey));
     finished();
     if (done.state !== 'approved') {
       say('Approved, but the change could not be made: ' + (done.note || 'see the gateway log') + '.', 'bad');
@@ -186,6 +216,7 @@ if (deny) deny.addEventListener('click', async () => {
 
 const ENROL: &str = r#"
 const enrol = document.getElementById('enrol');
+needsPasskeys();
 if (enrol) enrol.addEventListener('click', async () => {
   enrol.disabled = true;
   say('Waiting for the passkey…');

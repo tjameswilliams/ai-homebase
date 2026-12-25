@@ -12,8 +12,9 @@ use clap::{Args, Parser, Subcommand};
 use homebase::gateway::{Gateway, StateLocation};
 use homebase::{Config, lifecycle, paths, server, service};
 use homebase_api::{
-    AddPasskey, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind, PendingChange,
-    PendingState, ProviderSpec, ProviderView, Role, Source, SurfaceSpec, UpdateProvider,
+    AddPasskey, AskPage, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind,
+    PendingChange, PendingState, ProviderSpec, ProviderView, Role, Source, SurfaceSpec,
+    UpdateProvider,
 };
 use homebase_client::{Client, Endpoint};
 
@@ -71,6 +72,19 @@ enum Cmd {
     /// Manage the keys clients use to call the gateway
     #[command(subcommand)]
     Client(ClientCmd),
+    /// Print a link that signs a browser in to the gateway's status page
+    ///
+    /// The page shows providers, balances, usage and the changes waiting
+    /// for approval, and changes nothing. The link works once, for fifteen
+    /// minutes; the browser then stays signed in for twelve hours. Once a
+    /// passkey is enrolled the page can be opened without a link, by
+    /// signing in with the passkey.
+    Web {
+        /// The address the gateway is opened at in a browser [default: where
+        /// its passkeys belong, else the address clients use, else localhost]
+        #[arg(long, value_name = "URL")]
+        at: Option<String>,
+    },
     /// Changes waiting for approval with a passkey
     #[command(subcommand)]
     Pending(PendingCmd),
@@ -175,6 +189,19 @@ enum ProviderCmd {
     },
     /// Store the provider's API key (prompted, or read from standard input)
     SetKey { name: String },
+    /// Print a link to a page where the provider's API key is entered
+    ///
+    /// For entering the key in a browser instead of this terminal: on
+    /// another device, or when an agent is driving the terminal. The key
+    /// goes from the page to the gateway and is never shown here. The link
+    /// works once, for fifteen minutes.
+    KeyPage {
+        name: String,
+        /// The address the gateway is opened at in a browser [default: where
+        /// its passkeys belong, else the address clients use, else localhost]
+        #[arg(long, value_name = "URL")]
+        at: Option<String>,
+    },
     /// Delete the stored API key
     ClearKey { name: String },
     /// Switch a provider on
@@ -758,6 +785,23 @@ async fn provider(cli: &Cli, command: ProviderCmd) -> Result<()> {
             };
             show(&client.update_provider(&name, &request).await?)?;
         }
+        ProviderCmd::KeyPage { name, at } => {
+            let link = client.key_page(&name, &AskPage { url: at }).await?;
+            if cli.json {
+                return print_json(&link);
+            }
+            // The link goes to standard output alone, as a new key does.
+            eprintln!(
+                "Open this link in a browser and enter the API key for {name} there.\n\
+                 It works once, until {}:\n",
+                when(link.expires_at)
+            );
+            println!("{}", link.url);
+            eprintln!(
+                "\nThe page shows where the key will be sent. A key that replaces one waits for\n\
+                 approval with a passkey, where one is enrolled."
+            );
+        }
         ProviderCmd::SetKey { name } => {
             // Fail before prompting if the provider does not exist.
             client.provider(&name).await?;
@@ -1245,6 +1289,21 @@ async fn run(mut cli: Cli) -> Result<()> {
         Cmd::Tailnet(command) => tailnet_cli::run(cli, &command).await,
         Cmd::Provider(command) => provider(cli, command).await,
         Cmd::Client(command) => client_keys(cli, command).await,
+        Cmd::Web { at } => {
+            let link = connect(cli)?.web_link(&AskPage { url: at }).await?;
+            if cli.json {
+                return print_json(&link);
+            }
+            // The link goes to standard output alone, as a new key does.
+            eprintln!(
+                "Open this link in a browser to see the gateway's status. It works once,\n\
+                 until {}, and the browser then stays signed in for twelve hours:\n",
+                when(link.expires_at)
+            );
+            println!("{}", link.url);
+            eprintln!("\nThe page only reads. Whoever opens the link first is the one signed in.");
+            Ok(())
+        }
         Cmd::Pending(command) => pending(cli, command).await,
         Cmd::Passkey(command) => passkeys(cli, command).await,
         Cmd::Status => status(cli).await,

@@ -37,10 +37,12 @@ use crate::templates;
 use crate::upstream::{ClientPair, Upstreams};
 
 mod approval;
+mod web;
 
 use approval::Operation;
 pub(crate) use approval::page_nonce;
 pub use approval::{Applied, PasskeyReset, reset_passkeys};
+pub use web::{KeyPage, KeyStored, SESSION_TTL, SessionView, SigninChallenge, is_this_machine};
 
 /// How long a provider's model list is reused before asking again.
 /// The `meta` key of the stored public URL.
@@ -151,6 +153,8 @@ pub struct Gateway {
     models: Mutex<HashMap<String, CachedModels>>,
     /// Enrolments and approvals under way in browsers.
     ceremonies: Mutex<approval::Ceremonies>,
+    /// Browser sessions and the links that lead to the gateway's pages.
+    web: Mutex<web::Web>,
     pub events: EventBus,
     closing: watch::Sender<bool>,
     started: Instant,
@@ -208,6 +212,7 @@ impl Gateway {
             reload_lock: Mutex::new(()),
             models: Mutex::new(HashMap::new()),
             ceremonies: Mutex::default(),
+            web: Mutex::default(),
             events: EventBus::new(),
             closing: watch::channel(false).0,
             started: Instant::now(),

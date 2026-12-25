@@ -636,6 +636,34 @@ pub struct PasskeyView {
     pub used_at: Option<i64>,
 }
 
+/// A request for a link to one of the gateway's pages.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskPage {
+    /// The address the gateway is opened at in a browser, when it is not
+    /// the one the gateway would choose: where its passkeys belong, else
+    /// the address clients are told to use, else this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// A link to a page that works once, for a short time. Whoever opens it
+/// may do what the page is for, so it is not written to logs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct PageLink {
+    pub url: String,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for PageLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageLink")
+            .field("url", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// A request to enrol a passkey.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddPasskey {

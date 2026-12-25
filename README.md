@@ -44,12 +44,13 @@ Version 0.1. It runs on Linux and macOS.
 | Works and is tested | Planned |
 |---|---|
 | Streaming proxy for the OpenAI and Anthropic formats and for custom APIs, including WebSockets | Desktop app |
-| Provider registry, encrypted key store, client keys with roles | Status web page |
+| Provider registry, encrypted key store, client keys with roles | |
 | Usage metering, request log, prepaid balances | |
 | Command line, full-screen terminal interface, admin API | |
 | MCP server, so agents can read balances and usage and manage providers | |
 | Service installation (systemd, launchd), Tailscale Serve setup | |
 | Approval of sensitive changes with a passkey | |
+| Status page in a browser, and a page for entering a provider key | |
 
 Until a passkey is enrolled, the command line, the terminal interface and an
 agent holding an `admin` key apply every change directly. See
@@ -409,7 +410,8 @@ waiting and gives the page where you approve it. See
   results leave out even the last characters and fingerprint that the admin
   API shows a person. After registering a provider, the agent is told to ask
   you to run `homebase provider set-key <name>` in your own terminal. Do not
-  paste keys into a conversation.
+  paste keys into a conversation. No tool hands out a link to the
+  [page where a key is entered](#entering-a-key-in-a-browser) either.
 - **Redirect a key.** Moving a provider to another host leaves its key
   unusable there until you enter it again, the same as everywhere else.
 - **Create or remove client keys**, or change the gateway's address.
@@ -591,6 +593,74 @@ What this does and does not protect:
   as the user who owns it. Running it with `sudo` on a system install has
   not been tried.
 
+## Status page
+
+`/ui/` on the gateway's address shows, in a browser, what `homebase status`,
+`balance` and `usage` show at a terminal: each provider with its key's last
+characters, balance and the last 24 hours of use, the changes waiting for
+approval with a link to approve each, and the gateway's own settings. It
+reloads every half minute while it is in view.
+
+The page never takes a client key. A browser is signed in one of two ways:
+
+- **With a passkey** enrolled for approvals, at the address it was enrolled
+  at. This is the way to open the page from a phone.
+- **With a link** from the machine the gateway runs on:
+
+  ```bash
+  homebase web                     # prints a link; add --at https://... to name the address
+  ```
+
+  The link works once, for fifteen minutes, and whoever opens it first is
+  the one signed in. Asking for one takes the `read` role.
+
+Either way the browser stays signed in for twelve hours, or until you sign
+out, the gateway restarts, or (for a passkey) that passkey is removed. A
+signed-in browser reads; it cannot change a provider, a client key or a
+setting, and it does not see a key. Approving a change still asks for the
+passkey each time.
+
+### Entering a key in a browser
+
+A provider's key can be typed into a page instead of a terminal, which is
+how to enter one from a phone:
+
+```bash
+homebase provider key-page deepseek   # prints a link, for an `admin` caller
+```
+
+A browser signed in with a passkey gets the same page from the **Enter key**
+or **Replace key** button beside each provider; one signed in with a link
+does not. The page names the provider and the addresses its key will be sent
+to, and has one field. The key goes from the page to the gateway and is
+sealed there, by the same rule as `provider set-key`: a first key is stored
+at once, and one that replaces another waits for a passkey when approvals
+are on. The link works for one key, within fifteen minutes.
+
+What to know before relying on these pages:
+
+- Links are only made for an HTTPS address or for this machine
+  (`http://localhost`, `127.0.0.1`), because the link and the session cookie
+  would otherwise cross the network in the clear. `homebase web --at
+  http://10.0.0.5:8787` is refused.
+- A link is the whole permission. Anyone who obtains a key-page link in its
+  fifteen minutes can enter a key for that provider. They cannot read the
+  one that is there or change where it is sent; with no passkey enrolled
+  they can replace it.
+- Anyone who can reach the gateway can see the sign-in page, and from it
+  whether a passkey is enrolled. Nothing else is shown before signing in.
+- Sessions and unused links are kept in memory, so a restart signs every
+  browser out. At most 32 browsers are signed in at once; the oldest gives
+  way.
+- A provider declared in the configuration file takes its key from there,
+  and has no key page.
+- The tests drive these pages as a browser would, with a passkey
+  implemented in software. In a real browser they have been tried on a Mac
+  at `http://localhost`, with a link and with a simulated passkey: signing
+  in, entering a first key, and replacing it through an approval. Signing
+  in with a real passkey, from a phone, or at a tailnet HTTPS address has
+  not been tried.
+
 ## Where keys live
 
 Provider keys are sealed with AES-256-GCM under a master key and stored in the
@@ -701,6 +771,7 @@ typed client in `homebase-client`.
 | `PATCH /providers/{name}` | operate to enable or disable, admin to change URLs | |
 | `DELETE /providers/{name}` | admin | remove a provider and its key |
 | `PUT`, `DELETE /providers/{name}/key` | admin | set or clear the key |
+| `POST /providers/{name}/key/page` | admin | a one-time link to the page where its key is entered |
 | `GET /providers/{name}/models` | read | model list, cached five minutes |
 | `POST /providers/{name}/test` | operate | check that the provider answers |
 | `GET /providers/{name}/client-config` | read | harness settings |
@@ -716,6 +787,7 @@ typed client in `homebase-client`.
 | `DELETE /pending/{id}` | admin | take back a waiting change |
 | `GET /passkeys` | read | the enrolled passkeys |
 | `POST /passkeys`, `DELETE /passkeys/{name}` | admin | ask to enrol or remove one; the first only on the admin socket |
+| `POST /web/link` | read | a one-time link that signs a browser in to the status page |
 | `GET /events` | read | server-sent events; resumes with `Last-Event-ID` |
 
 ## Tests
@@ -754,6 +826,15 @@ a replayed answer, another key, an answer made for a page at another address
 and one with nobody verified are each refused and change nothing; that a
 change is decided once; that a key waiting to be stored appears nowhere; and
 that routine changes still apply at once.
+
+The status page and the key page are driven the same way, with a cookie
+kept as a browser keeps it. The tests check that nothing is shown without a
+session; that a link signs in once and a passkey only when it is enrolled,
+verified and answering its own challenge; that the cookie is hidden from
+scripts and marked for HTTPS anywhere but on this machine; that a browser
+signed in with a link cannot ask for a key page; that a first key entered on
+the page is stored and a replacement waits for approval; and that a session
+ends when its passkey is removed.
 
 The MCP server is driven by the official SDK's own client, in the current
 protocol style and the older one, over HTTP and through `homebase mcp
