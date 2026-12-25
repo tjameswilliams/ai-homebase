@@ -20,6 +20,8 @@ pub enum Intent {
     Open(String),
     /// Put this text on the clipboard.
     Copy(String),
+    /// Ask which gateway to show.
+    ChooseGateway,
 }
 
 /// What the footer says while there is nothing else to say.
@@ -37,13 +39,18 @@ pub fn draw(ui: &mut Ui, model: &Model) -> Vec<Intent> {
     egui::Panel::bottom("footer").show(ui, |ui| footer(ui, model));
     egui::CentralPanel::default().show(ui, |ui| {
         if let (None, Link::Lost(why)) = (&model.status, &model.link) {
-            return message(
+            message(
                 ui,
                 format!(
                     "The gateway at {} cannot be reached: {why}. It is tried again every few seconds.",
                     model.endpoint
                 ),
             );
+            ui.add_space(8.0);
+            if ui.button("Connect to another gateway").clicked() {
+                asked.push(Intent::ChooseGateway);
+            }
+            return;
         }
         match model.tab {
             Tab::Providers => providers(ui, model, &mut asked),
@@ -241,6 +248,9 @@ fn header(ui: &mut Ui, model: &Model, asked: &mut Asked) {
         ui.label(RichText::new(&model.endpoint).weak());
         if let Some(status) = &model.status {
             ui.label(RichText::new(format!("gateway {}", status.version)).weak());
+        }
+        if ui.small_button("Change gateway").clicked() {
+            asked.push(Intent::ChooseGateway);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Refresh").clicked() {

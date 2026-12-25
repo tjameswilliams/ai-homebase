@@ -20,10 +20,14 @@ homebase-client = { version = "0.4.0", path = "../client" }
 homebase-app-state = { version = "0.4.0", path = "../app-state" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+# The system's keychain, for a client key the reader asks to have kept.
+keyring = "4.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 egui = { version = "0.38", default-features = false }
 egui_kittest = { version = "0.38", default-features = false }
-serde_json = "1"
+tempfile = "3.27.0"

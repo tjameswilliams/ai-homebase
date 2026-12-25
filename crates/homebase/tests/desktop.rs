@@ -19,6 +19,8 @@ use homebase_api::{
 };
 use homebase_client::{Client, Endpoint};
 use homebase_desktop::app::App;
+use homebase_desktop::connect::{self, Asked, Form, Memory, Start};
+use homebase_desktop::remember::{self, Keys as _, MemoryKeys, Remembered};
 
 type Window = Harness<'static, App>;
 
@@ -78,6 +80,24 @@ fn press(window: &mut Window, label: &str) {
         Some(button) => button.click(),
         None => window.get_by_label(label).click(),
     }
+    draw(window);
+}
+
+/// Put `text` in place of what the text box named `label` holds.
+#[track_caller]
+fn replace(window: &mut Window, label: &str, text: &str) {
+    window
+        .query_all_by(|node| {
+            matches!(node.role(), Role::TextInput | Role::PasswordInput)
+                && node.label().as_deref() == Some(label)
+        })
+        .next()
+        .unwrap_or_else(|| panic!("no text box named {label}"))
+        .focus();
+    draw(window);
+    window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    draw(window);
+    window.get_by(|node| node.is_focused()).type_text(text);
     draw(window);
 }
 
@@ -358,4 +378,188 @@ async fn a_change_that_waits_is_followed_from_the_window() {
             .all(|change| change.state != homebase_api::PendingState::Pending)
     );
     assert!(local.clients().await.unwrap().is_empty());
+}
+
+/// A keychain that is not there, as on a Linux machine without a keyring
+/// service.
+struct NoKeychain;
+
+impl remember::Keys for NoKeychain {
+    fn get(&self, _: &str) -> Result<Option<homebase_app_state::SecretText>, String> {
+        Err("no keychain here".into())
+    }
+    fn keep(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("no keychain here".into())
+    }
+    fn forget(&self, _: &str) -> Result<(), String> {
+        Err("no keychain here".into())
+    }
+}
+
+/// Started with nothing to go by, the window asks for a gateway, says why
+/// one does not let it in, and remembers the one that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_is_asked_for_and_remembered() {
+    let running = spawn_with_socket(Config::default()).await;
+    let local = Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap();
+    let key_of = |name: &'static str, role: KeyRole| {
+        let local = &local;
+        async move {
+            let create = CreateClient {
+                name: name.into(),
+                role,
+            };
+            local.create_client(&create).await.unwrap().key
+        }
+    };
+    let weak = key_of("caller", KeyRole::Inference).await;
+    let good = key_of("window", KeyRole::Admin).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let keys = std::sync::Arc::new(MemoryKeys::default());
+    let memory = Memory {
+        file: Some(folder.path().join("gateway.json")),
+        keys: keys.clone(),
+    };
+    let open = |start: Start| -> Window {
+        let memory = memory.clone();
+        Harness::builder()
+            .with_size(egui::vec2(1120.0, 720.0))
+            .build_eframe(move |creation| App::start(&creation.egui_ctx, start, memory))
+    };
+    let nothing_here = || {
+        let mut form = Form::here(&folder.path().join("no-gateway.sock"));
+        form.why = Some("No gateway was found on this machine.".into());
+        Start::Ask(form)
+    };
+
+    let mut window = open(nothing_here());
+    until(&mut window, "No gateway was found on this machine.").await;
+    // The socket it would have used is not there, and it says so.
+    press(&mut window, "Connect");
+    until(&mut window, "could not reach the gateway").await;
+
+    // A gateway on another machine, by its address. Without a key:
+    press(&mut window, "On another machine");
+    fill(&mut window, "Address", &format!("{}/", running.url()));
+    press(&mut window, "Connect");
+    until(&mut window, "This gateway asks for a client key").await;
+    // With a key that is not one of its keys:
+    fill(&mut window, "Client key", "hb_not-a-key");
+    press(&mut window, "Connect");
+    until(&mut window, "the gateway client key was not recognised").await;
+    // With one that may only call providers:
+    replace(&mut window, "Client key", &weak);
+    press(&mut window, "Connect");
+    until(&mut window, "This window needs one with the role read").await;
+    assert!(keys.get(&running.url()).unwrap().is_none());
+    assert_eq!(remember::load(memory.file.as_ref().unwrap()), None);
+
+    // With one that may look, the gateway is shown, and remembered.
+    replace(&mut window, "Client key", &good);
+    press(&mut window, "Connect");
+    until(&mut window, "No providers yet.").await;
+    let words = said(&window);
+    assert!(says(&words, &running.url()), "{words:?}");
+    assert!(!says(&words, &good), "the window says the key: {words:?}");
+    assert_eq!(
+        remember::load(memory.file.as_ref().unwrap()),
+        Some(Remembered::Address {
+            url: running.url(),
+            keep_key: true
+        })
+    );
+    assert_eq!(keys.get(&running.url()).unwrap().unwrap().expose(), good);
+    let file = std::fs::read_to_string(memory.file.as_ref().unwrap()).unwrap();
+    assert!(!file.contains(&good), "the key is in the file");
+
+    // What the window does there is done as that key.
+    press(&mut window, "Client keys");
+    until(&mut window, "caller").await;
+    drop(window);
+
+    // The next time it opens it goes there by itself, with the kept key.
+    let none = |_: &str| None;
+    let remembered = remember::load(memory.file.as_ref().unwrap());
+    let mut window = open(connect::start(&Asked::default(), &none, remembered));
+    until(&mut window, "No providers yet.").await;
+
+    // The reader can go elsewhere, or think better of it.
+    press(&mut window, "Change gateway");
+    until(&mut window, "Connect to a gateway").await;
+    let words = said(&window);
+    assert!(says(&words, &running.url()), "{words:?}");
+    press(&mut window, "Cancel");
+    until(&mut window, "No providers yet.").await;
+
+    // Connecting again without keeping the key takes the kept one away;
+    // the gateway is still remembered, and next time the key is asked for.
+    press(&mut window, "Change gateway");
+    fill(&mut window, "Client key", &good);
+    press(&mut window, "Keep the key in this computer's keychain");
+    press(&mut window, "Connect");
+    until(&mut window, "No providers yet.").await;
+    assert!(keys.get(&running.url()).unwrap().is_none());
+    drop(window);
+    let remembered = remember::load(memory.file.as_ref().unwrap());
+    assert_eq!(
+        remembered,
+        Some(Remembered::Address {
+            url: running.url(),
+            keep_key: false
+        })
+    );
+    let mut window = open(connect::start(&Asked::default(), &none, remembered));
+    until(&mut window, "This gateway asks for a client key").await;
+    let words = said(&window);
+    assert!(says(&words, &running.url()), "{words:?}");
+
+    // A machine whose keychain does not work: the key cannot be kept, and
+    // the reader gets in without keeping it.
+    let broken = Memory {
+        file: None,
+        keys: std::sync::Arc::new(NoKeychain),
+    };
+    let mut elsewhere = Harness::builder()
+        .with_size(egui::vec2(1120.0, 720.0))
+        .build_eframe(|creation| {
+            App::start(
+                &creation.egui_ctx,
+                Start::Try(Form::elsewhere(&running.url())),
+                broken,
+            )
+        });
+    until(
+        &mut elsewhere,
+        "the keychain could not be read for a kept one",
+    )
+    .await;
+    fill(&mut elsewhere, "Client key", &good);
+    press(&mut elsewhere, "Connect");
+    until(
+        &mut elsewhere,
+        "the keychain did not take it: no keychain here",
+    )
+    .await;
+    press(&mut elsewhere, "Keep the key in this computer's keychain");
+    press(&mut elsewhere, "Connect");
+    until(&mut elsewhere, "No providers yet.").await;
+    drop(elsewhere);
+
+    // A gateway on this machine is reached by its socket, and remembered
+    // in place of the address.
+    press(&mut window, "On this machine");
+    replace(
+        &mut window,
+        "Admin socket",
+        running.socket.as_ref().unwrap().to_str().unwrap(),
+    );
+    press(&mut window, "Connect");
+    until(&mut window, "No providers yet.").await;
+    assert_eq!(
+        remember::load(memory.file.as_ref().unwrap()),
+        Some(Remembered::Socket {
+            path: running.socket.clone().unwrap()
+        })
+    );
 }

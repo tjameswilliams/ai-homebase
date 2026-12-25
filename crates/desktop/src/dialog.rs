@@ -260,7 +260,7 @@ fn pick_template(ui: &mut Ui, model: &Model, tall: f32, asked: &mut Asked) {
 }
 
 /// Whether enter was pressed in a text box that has just been left.
-fn entered(ui: &Ui, text_box: &egui::Response) -> bool {
+pub(crate) fn entered(ui: &Ui, text_box: &egui::Response) -> bool {
     text_box.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
 }
 
@@ -350,35 +350,49 @@ fn draw_form(ui: &mut Ui, form: &Form, tall: f32, fresh: bool, asked: &mut Asked
     );
 }
 
+/// A text box for a secret. It shows a dot for each character, never the
+/// secret, and gives nothing to copy. Returns the box, and the new text
+/// when it was edited.
+pub(crate) fn secret_box(
+    ui: &mut Ui,
+    id: egui::Id,
+    held: &SecretText,
+    width: f32,
+) -> (egui::Response, Option<String>) {
+    let mut text = Wiped(held.expose().to_owned());
+    let text_box = ui.add(
+        egui::TextEdit::singleline(&mut text.0)
+            .id(id)
+            .password(true)
+            .desired_width(width),
+    );
+    // It would otherwise keep every earlier state of the secret, to undo to.
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+        state.clear_undoer();
+        state.store(ui.ctx(), id);
+    }
+    let edited = text_box.changed().then(|| std::mem::take(&mut text.0));
+    (text_box, edited)
+}
+
+/// How much of a secret there is, which is all that is said about it.
+pub(crate) fn length(held: &SecretText) -> String {
+    match held.len() {
+        0 => String::new(),
+        1 => "1 character".to_owned(),
+        n => format!("{n} characters"),
+    }
+}
+
 fn key_entry(ui: &mut Ui, provider: &str, input: &SecretText, fresh: bool, asked: &mut Asked) {
     ui.heading(format!("API key for {provider}"));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let label = ui.label("Key");
-        // The text box shows a dot for each character, never the key, and
-        // gives nothing to copy.
-        let mut text = Wiped(input.expose().to_owned());
-        let text_box = ui
-            .add(
-                egui::TextEdit::singleline(&mut text.0)
-                    .id(key_box())
-                    .password(true)
-                    .desired_width(360.0),
-            )
-            .labelled_by(label.id);
-        // It would otherwise keep every earlier state of the key, to undo to.
-        if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), key_box()) {
-            state.clear_undoer();
-            state.store(ui.ctx(), key_box());
-        }
-        if text_box.changed() {
-            ask(
-                asked,
-                Action::Fill {
-                    field: 0,
-                    text: std::mem::take(&mut text.0),
-                },
-            );
+        let (text_box, edited) = secret_box(ui, key_box(), input, 360.0);
+        let text_box = text_box.labelled_by(label.id);
+        if let Some(text) = edited {
+            ask(asked, Action::Fill { field: 0, text });
         }
         if fresh {
             text_box.request_focus();
@@ -386,12 +400,7 @@ fn key_entry(ui: &mut Ui, provider: &str, input: &SecretText, fresh: bool, asked
         if entered(ui, &text_box) {
             ask(asked, Action::Confirm);
         }
-        let count = match input.len() {
-            0 => String::new(),
-            1 => "1 character".to_owned(),
-            n => format!("{n} characters"),
-        };
-        ui.label(toned(ui, count, Tone::Dim));
+        ui.label(toned(ui, length(input), Tone::Dim));
     });
     ui.add_space(6.0);
     wrapped(

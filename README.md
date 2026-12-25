@@ -522,18 +522,50 @@ things. Some of what that means in the window:
   beside a dialog does nothing, so a slip does not throw away what was
   typed.
 
-It finds the gateway as the `homebase` command does, with one difference:
+Started with nothing else to go by, it shows the gateway on this machine.
+When there is none it says so and asks for one: the admin socket of a
+gateway on this machine, or the address of one elsewhere with a client key.
+**Change gateway**, beside the address at the top, asks again at any time,
+and so does **Connect to another gateway** when the one it was showing
+cannot be reached.
 
 ```bash
-homebase-desktop                                   # the gateway on this machine
+homebase-desktop                                   # the last gateway, else the one here, else it asks
 homebase-desktop --socket /run/homebase/homebase.sock
-HOMEBASE_TOKEN=<key> homebase-desktop --url https://<gateway>   # a client key
+homebase-desktop --url https://<gateway>           # with the key kept for it, else it asks
+HOMEBASE_TOKEN=<key> homebase-desktop --url https://<gateway>
 ```
 
+What the form does with what it is given:
+
+- It tries the gateway before it leaves the form, and says why it was not
+  let in: nothing answered (after 15 seconds at most), the key is not one
+  of the gateway's, or the key may only call providers. What was typed
+  stays.
+- The client key is typed into a box that shows dots, as a provider key is.
+  With **Keep the key in this computer's keychain** ticked, a key the
+  gateway accepts is kept in the login keychain on macOS and in the Secret
+  Service (GNOME Keyring, KWallet) on Linux, under the gateway's address,
+  and used the next time. Unticked, a key kept for that address is taken
+  away and the key is asked for each time. A key is never written to a
+  file.
+- The gateway it connected to is remembered in
+  `~/Library/Application Support/homebase-desktop/gateway.json` on macOS
+  and `~/.config/homebase-desktop/gateway.json` on Linux: the socket's path
+  or the address, and whether the key is kept. Delete the file to forget
+  it. A gateway named on the command line or in `HOMEBASE_SOCKET` or
+  `HOMEBASE_URL` comes before it.
+- An address that starts with `http://` and is not this machine gets a
+  warning that the key crosses the network unencrypted unless something
+  else protects the connection, as a tailnet does. It is your call; the
+  form does not refuse it.
+- On a machine without a working keychain the key cannot be kept; the form
+  says so, and connects once the box is unticked.
+
 It reads no config file, so a gateway whose socket is somewhere unusual has
-to be named with `--socket` or `HOMEBASE_SOCKET`. With a system service it
-needs the same access to the admin socket as every other command. Over
-`--url`, the client key's role decides what the gateway lets the window do:
+to be named once, in the form or with `--socket`. With a system service it
+needs the same access to the admin socket as every other command. At an
+address, the client key's role decides what the gateway lets the window do:
 `read` to look, `operate` to check and switch providers too, `admin` for
 everything. The buttons are all there whatever the role; what the gateway
 refuses is said at the bottom of the window.
@@ -546,12 +578,16 @@ What to know before relying on it:
 - It was written and tried on macOS. On Linux it builds and its tests pass
   in CI, but it has not been run there; it needs X11 or Wayland and OpenGL
   libraries when it runs, and nothing extra to build.
-- Launched without a terminal it has nowhere to say that no gateway was
-  found, so start it from one until it can ask for an address itself.
+- A key kept in the macOS keychain belongs to the program that put it
+  there. A build from source is not signed, so after rebuilding macOS may
+  ask for your login password before it hands the key over; the form waits
+  for that. Keeping a key was tried against the real macOS keychain with a
+  made-up key, and not against a Linux keyring.
 - The tests drive the program's own window code against a running gateway,
   without a window on a screen: they click and type through the tree a
-  screen reader gets. The program itself was started against a real gateway
-  and stayed up through a change, but nobody has yet clicked through the
+  screen reader gets, with a stand-in for the keychain. The program itself
+  was started against a real gateway and stayed up through a change, and
+  started with no gateway to find, but nobody has yet clicked through the
   window on a screen.
 
 ## Who may call it
@@ -894,12 +930,18 @@ logic behind the window and no gateway: that each view says what the model
 holds, in the words the terminal interface uses; that each view offers the
 buttons that fit what is selected and no others; and that every dialog asks
 the gateway for the right thing, with a key that can never be read off the
-window. In `crates/homebase/tests/desktop.rs` the program's own app object
-manages a running gateway from an empty registry to an empty registry, and
-follows a change that waits for a passkey until a simulated browser approves
-it. After changing how something is drawn, look at it: this writes a picture
-of every view and dialog, light and dark, under `target/tmp/pictures` (it
-needs a graphics adapter, and compares the pictures with nothing):
+window; and that the form that asks for a gateway says what is wrong with
+what was typed. In `crates/homebase/tests/desktop.rs` the program's own app
+object manages a running gateway from an empty registry to an empty
+registry, follows a change that waits for a passkey until a simulated
+browser approves it, and, started with no gateway, is refused for each
+reason the form names, then connects, remembers the gateway and goes back
+to it. The keychain is a stand-in there; one test that is not run by
+default (`cargo test -p homebase-desktop -- --ignored keychain`) keeps and
+removes a made-up key in the real one. After changing how something is
+drawn, look at it: this writes a picture of every view, dialog and form,
+light and dark, under `target/tmp/pictures` (it needs a graphics adapter,
+and compares the pictures with nothing):
 
 ```bash
 cargo test -p homebase-desktop --features pictures -- --ignored pictures
@@ -950,7 +992,7 @@ refuses.
 | `crates/client` | typed admin client over the socket or HTTP |
 | `crates/app-state` | what an interface knows, does and says, with nothing about how it is drawn; shared by the terminal interface and the desktop window |
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
-| `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding the gateway and drawing only |
+| `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
 | `packaging/` | the systemd unit, as generated by `service install`; the Debian package scripts, the apt repository builder and the Homebrew formula generator |

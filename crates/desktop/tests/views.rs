@@ -16,6 +16,8 @@ use homebase_app_state::{
     Action, Command, Link, Loadable, Modal, Model, ModelsState, Msg, Outcome, Period, Tab,
     UsageSheet, describe, update,
 };
+use homebase_desktop::ask;
+use homebase_desktop::connect::{Edit, Form, Place};
 use homebase_desktop::view::{self, Intent};
 use serde_json::json;
 
@@ -499,6 +501,19 @@ fn clicks_come_back_as_what_was_asked_for() {
     // The view already in front is not asked for again.
     assert_eq!(shown(&providers, Some("Providers")).1, []);
     assert_eq!(shown(&providers, Some("Refresh")).1, act(Action::Refresh));
+    assert_eq!(
+        shown(&providers, Some("Change gateway")).1,
+        [Intent::ChooseGateway]
+    );
+    // A gateway that was never reached is not the end: another can be named.
+    let mut away = Model::new("/run/homebase/homebase.sock", NOW);
+    away.link = Link::Lost("No such file or directory".into());
+    let (words, asked) = shown(&away, Some("Connect to another gateway"));
+    has(
+        &words,
+        &["cannot be reached: No such file or directory. It is tried again"],
+    );
+    assert_eq!(asked, [Intent::ChooseGateway]);
     assert_eq!(shown(&providers, Some("acme")).1, act(Action::Select(1)));
     assert_eq!(
         shown(&providers, Some("List its models")).1,
@@ -664,6 +679,7 @@ fn each_view_offers_what_fits_what_is_selected() {
         for button in buttons(&on(tab)) {
             assert!(
                 button == "Refresh"
+                    || button == "Change gateway"
                     || Tab::ALL.iter().any(|t| button.starts_with(t.title()))
                     || button.starts_with("the last ")
                     || button == "today (UTC)",
@@ -705,6 +721,7 @@ fn window(model: Model) -> Window {
                         }
                         Intent::Copy(text) => desk.copied.push(text),
                         Intent::Open(url) => panic!("nothing here opens {url}"),
+                        Intent::ChooseGateway => panic!("nothing here asks for a gateway"),
                     }
                 }
             },
@@ -1136,6 +1153,205 @@ fn a_client_key_is_made_and_shown_once_and_a_harness_is_set_up() {
     assert_eq!(window.state().model.modal, None::<Modal>);
 }
 
+// ---------------------------------------------------------------------------
+// The form that asks for a gateway
+// ---------------------------------------------------------------------------
+
+/// The form with what a window does with it, short of trying the gateway:
+/// edits are applied, and what is wrong with the form is said.
+struct Asking {
+    form: Form,
+    can_go_back: bool,
+    tried: usize,
+    went_back: bool,
+}
+
+type FormWindow = Harness<'static, Asking>;
+
+fn asking(form: Form, can_go_back: bool) -> FormWindow {
+    let state = Asking {
+        form,
+        can_go_back,
+        tried: 0,
+        went_back: false,
+    };
+    let mut window = Harness::builder()
+        .with_size(egui::vec2(1120.0, 720.0))
+        .build_ui_state(
+            |ui, state: &mut Asking| {
+                for asked in ask::draw(ui, &state.form, state.can_go_back) {
+                    match asked {
+                        ask::Asked::Edit(edit) => state.form.edit(edit),
+                        ask::Asked::Connect => match state.form.target() {
+                            Ok(_) => state.tried += 1,
+                            Err(error) => state.form.error = Some(error),
+                        },
+                        ask::Asked::Cancel => state.went_back = true,
+                    }
+                }
+            },
+            state,
+        );
+    window.run();
+    window
+}
+
+/// Everything a harness's window says.
+fn says<S>(window: &Harness<'_, S>) -> Vec<String> {
+    window
+        .root()
+        .query_all_by(|_| true)
+        .filter_map(|node| {
+            let node = node.accesskit_node();
+            node.label().or_else(|| node.value())
+        })
+        .map(|words| words.replace(" \n", " ").replace('\n', " "))
+        .collect()
+}
+
+#[track_caller]
+fn click(window: &mut FormWindow, label: &str) {
+    match window.query_by_role_and_label(egui::accesskit::Role::Button, label) {
+        Some(button) => button.click(),
+        None => window.get_by_label(label).click(),
+    }
+    window.run();
+}
+
+#[track_caller]
+fn write(window: &mut FormWindow, label: &str, text: &str) {
+    use egui::accesskit::Role;
+    window
+        .query_all_by(|node| {
+            matches!(node.role(), Role::TextInput | Role::PasswordInput)
+                && node.label().as_deref() == Some(label)
+        })
+        .next()
+        .unwrap_or_else(|| panic!("no text box named {label}"))
+        .focus();
+    window.run();
+    window.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    window.run();
+    window.get_by(|node| node.is_focused()).type_text(text);
+    window.run();
+}
+
+#[test]
+fn the_form_asks_for_a_gateway_and_says_what_is_wrong() {
+    let mut form = Form::here(std::path::Path::new("/run/homebase/homebase.sock"));
+    form.why = Some("No gateway was found on this machine.".into());
+    let mut window = asking(form, false);
+    let words = says(&window);
+    has(
+        &words,
+        &[
+            "Connect to a gateway",
+            "No gateway was found on this machine.",
+            "Admin socket",
+            "/run/homebase/homebase.sock",
+            "Connect",
+        ],
+    );
+    // There is nothing to go back to, and nothing about an address yet.
+    for absent in ["Cancel", "Client key", "Address"] {
+        assert!(!words.iter().any(|w| w == absent), "{absent} in {words:?}");
+    }
+
+    // A socket: the path as typed is what is tried.
+    write(&mut window, "Admin socket", "/tmp/elsewhere.sock");
+    click(&mut window, "Connect");
+    assert_eq!(window.state().tried, 1);
+    assert_eq!(window.state().form.socket, "/tmp/elsewhere.sock");
+
+    // Another machine: an address and a key.
+    click(&mut window, "On another machine");
+    assert_eq!(window.state().form.place, Place::Elsewhere);
+    has(
+        &says(&window),
+        &[
+            "Address",
+            "Client key",
+            "Keep the key in this computer's keychain",
+        ],
+    );
+    click(&mut window, "Connect");
+    has(&says(&window), &["give the gateway's address"]);
+    write(&mut window, "Address", "mega:8787");
+    click(&mut window, "Connect");
+    has(
+        &says(&window),
+        &["write the address with https:// in front"],
+    );
+    assert_eq!(window.state().tried, 1, "nothing was tried meanwhile");
+
+    // An address that is not encrypted is pointed out, and is the reader's
+    // call.
+    write(&mut window, "Address", "http://mega:8787");
+    let words = says(&window);
+    has(&words, &["This address is not encrypted."]);
+    assert!(!words.iter().any(|w| w.contains("https:// in front")));
+    write(&mut window, "Address", "https://gateway.example.ts.net");
+    assert!(!says(&window).iter().any(|w| w.contains("not encrypted")));
+
+    // The key is counted and never said.
+    write(&mut window, "Client key", "hb_made-up-key-0123");
+    let words = says(&window);
+    has(&words, &["19 characters"]);
+    assert!(
+        !words.iter().any(|w| w.contains("hb_made")),
+        "the key can be read off the window: {words:?}"
+    );
+    assert_eq!(window.state().form.key.expose(), "hb_made-up-key-0123");
+    assert!(window.state().form.keep_key);
+    click(&mut window, "Keep the key in this computer's keychain");
+    assert!(!window.state().form.keep_key);
+
+    // Enter in a text box is one attempt.
+    write(&mut window, "Address", "https://gateway.example.ts.net");
+    window.key_press(egui::Key::Enter);
+    window.run();
+    assert_eq!(window.state().tried, 2);
+}
+
+#[test]
+fn the_form_waits_while_it_tries_and_lets_the_reader_go_back() {
+    let mut form = Form::elsewhere("https://gateway.example.ts.net");
+    form.error = Some("the gateway client key was not recognised".into());
+    let mut window = asking(form.clone(), true);
+    has(
+        &says(&window),
+        &["the gateway client key was not recognised", "Cancel"],
+    );
+    // What was said about the last attempt goes with the next edit.
+    write(&mut window, "Client key", "hb_another");
+    assert!(!says(&window).iter().any(|w| w.contains("not recognised")));
+    click(&mut window, "Cancel");
+    assert!(window.state().went_back);
+
+    // While an attempt is under way there is nothing to press but the way
+    // back, and nothing can be typed.
+    form.trying = true;
+    form.error = None;
+    let mut window = asking(form, true);
+    let words = says(&window);
+    has(&words, &["Connecting…"]);
+    assert!(!words.iter().any(|w| w == "Connect"), "{words:?}");
+    click(&mut window, "Connecting…");
+    click(&mut window, "On this machine");
+    assert_eq!(window.state().tried, 0);
+    assert_eq!(window.state().form.place, Place::Elsewhere);
+    assert_eq!(
+        window.state().form,
+        {
+            let mut same = Form::elsewhere("https://gateway.example.ts.net");
+            same.trying = true;
+            same
+        },
+        "an edit got through while the form was trying"
+    );
+    let _ = Edit::KeepKey(true);
+}
+
 /// Not a check: pictures of every view, light and dark, for a person to
 /// look at after changing how something is drawn. They are written under
 /// the build's temporary folder and compared with nothing.
@@ -1248,6 +1464,36 @@ fn pictures_of_every_view() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         for (name, model) in &dialogs {
             picture(theme, name, model);
+        }
+    }
+
+    // The form that asks for a gateway.
+    let mut nothing = Form::here(std::path::Path::new(
+        "/Users/someone/Library/Application Support/homebase/homebase.sock",
+    ));
+    nothing.why = Some("No gateway was found on this machine.".into());
+    let mut refused = Form::elsewhere("http://mega:8787");
+    refused.edit(Edit::Key("hb_made-up-key-0123".into()));
+    refused.error = Some("the gateway client key was not recognised".into());
+    let mut trying = Form::elsewhere("https://gateway.example.ts.net");
+    trying.trying = true;
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        for (name, form, back) in [
+            ("ask-here", &nothing, false),
+            ("ask-refused", &refused, true),
+            ("ask-trying", &trying, false),
+        ] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1120.0, 720.0))
+                .with_pixels_per_point(2.0)
+                .wgpu()
+                .build_ui(|ui| {
+                    ui.ctx().set_theme(theme);
+                    ask::draw(ui, form, back);
+                });
+            harness.run();
+            let name = format!("{theme:?}-{name}.png").to_lowercase();
+            harness.render().unwrap().save(folder.join(&name)).unwrap();
         }
     }
     println!("pictures are in {}", folder.display());
