@@ -1,8 +1,8 @@
 //! Text for values that every interface shows the same way.
 
 use homebase_api::{
-    BalanceSource, BalanceView, Change, Decimal, Money, ProviderSpec, ProviderView, RequestSummary,
-    Source, Usage, UsageRow,
+    ALL_MCP_SERVERS, AuthSpec, BalanceSource, BalanceView, Change, Decimal, McpServerView, Money,
+    NamedAuth, ProviderSpec, ProviderView, RequestSummary, Source, Usage, UsageRow,
 };
 
 /// How long ago `then` was, as seen at `now` (both Unix seconds).
@@ -104,6 +104,40 @@ pub fn key_summary(provider: &ProviderView) -> String {
         (None, true) => "config".to_owned(),
         (None, false) => "none".to_owned(),
     }
+}
+
+/// One word or two about an MCP server's key.
+pub fn mcp_key_summary(server: &McpServerView) -> String {
+    match (&server.key, server.has_key) {
+        (Some(key), _) if !key.unbound_surfaces.is_empty() => "re-enter".to_owned(),
+        (Some(key), _) if key.hint.is_empty() => "set".to_owned(),
+        (Some(key), _) => format!("...{}", key.hint),
+        (None, true) => "config".to_owned(),
+        (None, false) => "none".to_owned(),
+    }
+}
+
+/// The header an MCP server's key is sent in.
+pub fn key_header(auth: Option<&AuthSpec>) -> String {
+    match auth {
+        None | Some(AuthSpec::Named(NamedAuth::Bearer)) => "Authorization: Bearer".to_owned(),
+        Some(AuthSpec::Named(NamedAuth::XApiKey)) => "x-api-key".to_owned(),
+        Some(AuthSpec::Named(NamedAuth::Both)) => "Authorization: Bearer and x-api-key".to_owned(),
+        Some(AuthSpec::Named(NamedAuth::None)) => "none: no key is sent".to_owned(),
+        Some(AuthSpec::Custom {
+            header,
+            scheme: Some(scheme),
+        }) => format!("{header}: {scheme}"),
+        Some(AuthSpec::Custom { header, .. }) => header.clone(),
+    }
+}
+
+/// The MCP servers a client key may reach, as a person writes them.
+pub fn grants(mcp: &[String]) -> String {
+    if mcp.iter().any(|name| name == ALL_MCP_SERVERS) {
+        return "all".to_owned();
+    }
+    mcp.join(", ")
 }
 
 pub fn source(source: Source) -> &'static str {

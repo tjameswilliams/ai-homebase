@@ -1,0 +1,20 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: "render(&none, 100, 16)"
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
+" 1 Providers   2 Usage   3 Keys   4 Activity   5 Audit   6 Status   7 Approvals   8 MCP             "
+"┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────┐"
+"│ No MCP servers yet. One registered here is a remote MCP server that takes a fixed key: the       │"
+"│ gateway holds the key, and harnesses reach the server at /mcp/<name> with a client key that was  │"
+"│ granted it. Servers that sign each person in with OAuth stay configured in each harness. Press a │"
+"│ to add one.                                                                                      │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                                    "
+" a add · e edit · s set key · space on/off · t check · c connect · d remove · ? help · q quit       "

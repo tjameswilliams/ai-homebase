@@ -8,13 +8,13 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use homebase_api::{
     Approvals, AuditEntry, BalanceSource, BalanceView, ClientConfig, ClientView, CreatedClient,
-    Detail, Event, EventKind, KeyView, Money, PendingChange, PendingState, ProviderSpec,
-    ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status, SurfaceSpec,
-    TemplateView, Usage, UsageBy, UsageReport, UsageRow,
+    Detail, Event, EventKind, KeyView, McpServerSpec, McpServerView, McpTestResult, Money,
+    PendingChange, PendingState, ProviderSpec, ProviderView, RequestSummary, Role, Settings,
+    Snippet, Source, Status, SurfaceSpec, TemplateView, Usage, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    Action, Command, Link, Loadable, Modal, Model, ModelsState, Msg, Outcome, Period, Tab,
-    UsageSheet, describe, update,
+    Action, Command, Link, Loadable, McpTestState, Modal, Model, ModelsState, Msg, Outcome, Period,
+    Tab, UsageSheet, describe, update,
 };
 use homebase_desktop::ask;
 use homebase_desktop::connect::{Edit, Form, Place};
@@ -103,8 +103,8 @@ fn sample() -> Model {
         providers: 3,
         providers_enabled: 2,
         clients: 2,
-        mcp_servers: 0,
-        mcp_servers_enabled: 0,
+        mcp_servers: 2,
+        mcp_servers_enabled: 1,
         master_key_source: "systemd credential".into(),
         persistent: true,
         event_seq: 42,
@@ -196,9 +196,53 @@ fn sample() -> Model {
             source: Source::Stored,
             prefix: "hb_c0de".into(),
             created_at: NOW - 3 * 3600,
-            mcp: Vec::new(),
+            mcp: vec!["notes".into()],
         },
     ]);
+    // One MCP server in use, and one the config file declares.
+    model.mcp_servers = vec![
+        McpServerView {
+            name: "notes".into(),
+            source: Source::Stored,
+            enabled: true,
+            spec: McpServerSpec::new("https://mcp.notes.example/mcp"),
+            has_key: true,
+            key: Some(KeyView {
+                hint: "9f3c".into(),
+                fingerprint: "77aa01bc".into(),
+                set_at: NOW - 86_400,
+                origins: vec!["https://mcp.notes.example".into()],
+                unbound_surfaces: Vec::new(),
+            }),
+            created_at: NOW - 86_400,
+            updated_at: NOW - 86_400,
+        },
+        McpServerView {
+            name: "search".into(),
+            source: Source::Config,
+            enabled: false,
+            spec: McpServerSpec::new("https://search.example/api/mcp"),
+            has_key: true,
+            key: None,
+            created_at: 0,
+            updated_at: 0,
+        },
+    ];
+    model.mcp_tests.insert(
+        "notes".into(),
+        McpTestState::Done {
+            result: McpTestResult {
+                server: "notes".into(),
+                ok: true,
+                latency_ms: 231,
+                protocol: Some("2026-07-28".into()),
+                implementation: Some("notes-mcp 2.1.0".into()),
+                tools: Some(7),
+                error: None,
+            },
+            at: NOW - 40,
+        },
+    );
     model.activity = [
         request(2, "acme", 502, true),
         request(1, "deepseek", 200, true),
@@ -670,6 +714,39 @@ fn each_view_offers_what_fits_what_is_selected() {
     model.clients = Loadable::Forbidden("needs the role admin".into());
     offers(&model, &[], &["New client key"]);
 
+    // The MCP servers a key reaches are chosen on the key, where it can be.
+    let mut model = on(Tab::Clients);
+    offers(&model, &[], &["MCP servers for ci"]);
+    model.selected.client = 1;
+    offers(&model, &["MCP servers for macbook"], &[]);
+
+    // An MCP server the config file declares is checked here and changed
+    // there.
+    let mut model = on(Tab::Mcp);
+    offers(
+        &model,
+        &[
+            "Add an MCP server",
+            "Check all",
+            "Check",
+            "Connect a harness",
+            "Replace the key",
+            "Delete the key",
+            "Disable",
+            "Edit",
+            "Remove",
+        ],
+        &["Store a key", "Enable"],
+    );
+    model.selected.mcp = 1;
+    offers(
+        &model,
+        &["Add an MCP server", "Check", "Connect a harness"],
+        &["Replace the key", "Store a key", "Enable", "Edit", "Remove"],
+    );
+    model.mcp_servers.clear();
+    offers(&model, &["Add an MCP server"], &["Check all", "Check"]);
+
     // Only a change that still waits can be taken back.
     let mut model = on(Tab::Approvals);
     offers(&model, &["Take back this change"], &[]);
@@ -1055,6 +1132,200 @@ fn a_key_is_typed_without_being_shown() {
         asked(&mut window).as_slice(),
         [Command::WithdrawPending(id)] if id == "feedbeef"
     ));
+}
+
+#[test]
+fn an_mcp_server_is_registered_keyed_and_granted_through_the_window() {
+    const KEY: &str = "mcp-test-0123456789";
+    let mut window = window(on(Tab::Mcp));
+    has(
+        &said(&window),
+        &[
+            "MCP servers",
+            "ok 7 tools",
+            "/mcp/notes",
+            "https://mcp.notes.example/mcp",
+            "Authorization: Bearer",
+            "sent only to https://mcp.notes.example",
+            "the client key macbook",
+            "ok · 7 tools · notes-mcp 2.1.0 · protocol 2026-07-28 · 231 ms · 40s ago",
+        ],
+    );
+
+    // Adding one is a form, checked before anything is sent.
+    press(&mut window, "Add an MCP server");
+    fill(&mut window, "Name", "notes");
+    press(&mut window, "Add the MCP server");
+    has(&said(&window), &["the name notes is already in use"]);
+    fill(&mut window, "Name", "tools");
+    press(&mut window, "Add the MCP server");
+    has(&said(&window), &["give the server's address"]);
+    assert!(asked(&mut window).is_empty());
+    fill(&mut window, "Address", "https://tools.example/mcp");
+    fill(&mut window, "Key header", "x-api-key");
+    press(&mut window, "Add the MCP server");
+    let commands = asked(&mut window);
+    let [Command::CreateMcpServer(create)] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(create.name, "tools");
+    assert_eq!(create.spec.url, "https://tools.example/mcp");
+    assert_eq!(
+        serde_json::to_value(&create.spec.auth).unwrap(),
+        json!("x-api-key")
+    );
+    let mut added = window.state().model.mcp_servers[0].clone();
+    added.name = "tools".into();
+    added.spec = create.spec.clone();
+    added.has_key = false;
+    added.key = None;
+    deliver(
+        &mut window,
+        Outcome::McpServerSaved {
+            server: added,
+            what: "added",
+        },
+    );
+    asked(&mut window);
+    // It is the one shown now, with what is still to do.
+    has(
+        &said(&window),
+        &[
+            "tools added.",
+            "/mcp/tools",
+            "none stored; store one with the button above",
+            "no client key: nothing can call it yet.",
+        ],
+    );
+
+    // Its key is typed without being shown.
+    press(&mut window, "Store a key");
+    has(
+        &said(&window),
+        &[
+            "Key for the MCP server tools",
+            "only send it to this server's current address",
+        ],
+    );
+    fill(&mut window, "Key", &format!("{KEY}\n"));
+    let words = said(&window);
+    has(&words, &["19 characters"]);
+    assert!(
+        !words.iter().any(|w| w.contains("mcp-test")),
+        "the key can be read off the window: {words:?}"
+    );
+    press(&mut window, "Store the key");
+    let commands = asked(&mut window);
+    let [Command::SetMcpKey { name, key }] = commands.as_slice() else {
+        panic!("unexpected commands");
+    };
+    assert_eq!((name.as_str(), key.expose()), ("tools", KEY));
+
+    // A check that fails says why, in the gateway's words.
+    press(&mut window, "Check");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::TestMcp(name)] if name == "tools"
+    ));
+    has(&said(&window), &["checking…"]);
+    deliver(
+        &mut window,
+        Outcome::McpTested {
+            server: "tools".into(),
+            result: Ok(McpTestResult {
+                server: "tools".into(),
+                ok: false,
+                latency_ms: 90,
+                protocol: None,
+                implementation: None,
+                tools: None,
+                error: Some("the MCP server rejected the stored key".into()),
+            }),
+        },
+    );
+    has(
+        &said(&window),
+        &["failed", "tools: the MCP server rejected the stored key"],
+    );
+
+    // Settings for a harness come from the gateway.
+    press(&mut window, "Connect a harness");
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::McpClientConfig(name)] if name == "tools"
+    ));
+    deliver(
+        &mut window,
+        Outcome::McpClientConfig {
+            server: "tools".into(),
+            result: Ok(ClientConfig {
+                provider: "tools".into(),
+                gateway_url: "https://gateway.example.ts.net:8787".into(),
+                snippets: vec![Snippet {
+                    harness: "claude-code".into(),
+                    title: "Claude Code".into(),
+                    language: "sh".into(),
+                    content: "claude mcp add --transport http tools https://gateway.example.ts.net:8787/mcp/tools".into(),
+                }],
+                notes: Vec::new(),
+            }),
+        },
+    );
+    has(&said(&window), &["Connect to tools", "Claude Code"]);
+    press(&mut window, "Copy these settings");
+    assert!(window.state().copied[0].contains("/mcp/tools"));
+    press(&mut window, "Close");
+
+    // Removing asks first, and says what goes with it.
+    press(&mut window, "Remove");
+    has(
+        &said(&window),
+        &[
+            "Remove the MCP server tools?",
+            "every client key loses its grant of it",
+        ],
+    );
+    window
+        .query_all_by_role_and_label(egui::accesskit::Role::Button, "Remove")
+        .last()
+        .unwrap()
+        .click();
+    window.run();
+    assert!(matches!(
+        asked(&mut window).as_slice(),
+        [Command::RemoveMcpServer(name)] if name == "tools"
+    ));
+
+    // Which servers a client key reaches is set on the key.
+    press(&mut window, "Client keys");
+    has(&said(&window), &["MCP servers", "notes"]);
+    press(&mut window, "macbook");
+    press(&mut window, "MCP servers for macbook");
+    has(&said(&window), &["all for every one, now and later"]);
+    fill(&mut window, "MCP servers", "notes, nowhere");
+    press(&mut window, "Save");
+    has(&said(&window), &["there is no MCP server named nowhere"]);
+    assert!(asked(&mut window).is_empty());
+    fill(&mut window, "MCP servers", "all");
+    press(&mut window, "Save");
+    let commands = asked(&mut window);
+    let [Command::SetClientGrants { name, mcp }] = commands.as_slice() else {
+        panic!("unexpected commands: {commands:?}");
+    };
+    assert_eq!(
+        (name.as_str(), mcp.as_slice()),
+        ("macbook", &["*".to_owned()][..])
+    );
+    // A grant waits for a passkey where one is enrolled.
+    let mut held = window.state().model.pending[0].clone();
+    held.id = "9ran7".into();
+    held.summary = "Let the client key \"macbook\" reach every MCP server".into();
+    deliver(&mut window, Outcome::Held(held));
+    assert_eq!(window.state().model.tab, Tab::Approvals);
+    has(
+        &said(&window),
+        &["Let the client key \"macbook\" reach every MCP server"],
+    );
 }
 
 #[test]

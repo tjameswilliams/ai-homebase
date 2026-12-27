@@ -47,7 +47,7 @@ fn normal(code: KeyCode) -> Option<Action> {
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Tab => Action::NextTab,
         KeyCode::BackTab => Action::PrevTab,
-        KeyCode::Char(c @ '1'..='7') => Action::GoTab(Tab::ALL[c as usize - '1' as usize]),
+        KeyCode::Char(c @ '1'..='8') => Action::GoTab(Tab::ALL[c as usize - '1' as usize]),
         KeyCode::Up | KeyCode::Char('k') => Action::Up,
         KeyCode::Down | KeyCode::Char('j') => Action::Down,
         KeyCode::Left | KeyCode::Char('h') => Action::Left,
@@ -108,7 +108,13 @@ pub fn hints(model: &Model, width: u16) -> &'static str {
             Tab::Usage => {
                 "p other period · up/down move · tab next view · r reload · ? all keys · q quit"
             }
-            Tab::Clients => "a new key · d remove · tab next view · ? all keys · q quit",
+            Tab::Clients => {
+                "a new key · e MCP servers it reaches · d remove · tab next view · ? all keys · q quit"
+            }
+            Tab::Mcp if width >= 100 => {
+                "a add · e edit · s set key · space on/off · t check · c connect · d remove · ? help · q quit"
+            }
+            Tab::Mcp => "a add · s set key · t check · c connect · ? all keys · q quit",
             Tab::Approvals => {
                 "d take back · up/down move · tab next view · r reload · ? all keys · q quit"
             }
@@ -117,30 +123,68 @@ pub fn hints(model: &Model, width: u16) -> &'static str {
     }
 }
 
-/// Everything, for the help dialog: (keys, what they do).
-pub const HELP: &[(&str, &str)] = &[
-    ("tab / shift-tab, 1-7", "switch view"),
+/// The keys that work in every view: (keys, what they do).
+const EVERYWHERE: &[(&str, &str)] = &[
+    ("tab / shift-tab, 1-8", "switch view"),
     ("up/down, j/k, pgup/pgdn", "move through the list"),
     ("g / G", "first / last row"),
     ("r", "reload everything"),
-    ("T", "test every enabled provider"),
-    ("p", "usage: today, 24 hours, 7 or 30 days"),
     ("q / ctrl-c", "quit"),
-    ("", ""),
-    ("Providers", ""),
-    ("a", "add a provider"),
-    ("e", "edit base URLs and timeouts"),
-    ("s", "enter or replace the API key"),
-    ("x", "delete the stored API key"),
-    ("space", "switch the provider on or off"),
-    ("t", "test it: one model-listing request"),
-    ("m", "list its models"),
-    ("b", "ask the provider for its balance now"),
-    ("B", "enter a balance read off its website"),
-    ("c / enter", "settings for Claude Code, Codex, ..."),
-    ("d", "remove it"),
-    ("", ""),
-    ("Client keys, Approvals", ""),
-    ("a", "create a client key; it is shown once"),
-    ("d", "remove a key / take back a waiting change"),
 ];
+
+/// The keys of one view, under its name. Empty where a view has none of
+/// its own.
+fn of_view(tab: Tab) -> &'static [(&'static str, &'static str)] {
+    match tab {
+        Tab::Providers => &[
+            ("a", "add a provider"),
+            ("e", "edit base URLs and timeouts"),
+            ("s", "enter or replace the API key"),
+            ("x", "delete the stored API key"),
+            ("space", "switch the provider on or off"),
+            ("t", "test it: one model-listing request"),
+            ("T", "test every enabled provider"),
+            ("m", "list its models"),
+            ("b", "ask the provider for its balance now"),
+            ("B", "enter a balance read off its website"),
+            ("c / enter", "settings for Claude Code, Codex, ..."),
+            ("d", "remove it"),
+        ],
+        Tab::Usage => &[("p", "today, 24 hours, 7 or 30 days")],
+        Tab::Clients => &[
+            ("a", "create a client key; it is shown once"),
+            ("e", "choose the MCP servers the key may reach"),
+            ("d", "remove the key"),
+        ],
+        Tab::Approvals => &[("d", "take back a waiting change")],
+        Tab::Mcp => &[
+            ("a", "add an MCP server"),
+            ("e", "edit its address, key header, timeouts"),
+            ("s", "enter or replace its key"),
+            ("x", "delete the stored key"),
+            ("space", "switch the server on or off"),
+            ("t", "check that it answers and takes its key"),
+            ("T", "check every enabled server"),
+            ("c / enter", "settings for Claude Code and opencode"),
+            ("d", "remove it, and every grant of it"),
+        ],
+        Tab::Activity | Tab::Audit | Tab::Status => &[],
+    }
+}
+
+/// What the help dialog lists while `tab` is shown: the keys that work
+/// everywhere, then that view's own. A line with no second part is a
+/// heading; an empty one is a gap.
+pub fn help(tab: Tab) -> Vec<(&'static str, &'static str)> {
+    let mut lines = EVERYWHERE.to_vec();
+    let own = of_view(tab);
+    if !own.is_empty() {
+        lines.push(("", ""));
+        lines.push((tab.title(), ""));
+        lines.extend(own);
+    }
+    lines
+}
+
+/// What the help dialog says last.
+pub const HELP_FOOT: &str = "Each view has keys of its own: press ? on it.";

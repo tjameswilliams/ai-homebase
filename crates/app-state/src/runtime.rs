@@ -143,6 +143,20 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
             Err(e) => failed("providers", e),
         }
     };
+    let mcp_servers = || async {
+        match client.mcp_servers().await {
+            Ok(servers) => Loaded::McpServers(servers),
+            // A gateway from before it proxied MCP servers has none.
+            Err(Error::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                Loaded::McpServers(Vec::new())
+            }
+            Err(e) => failed("MCP servers", e),
+        }
+    };
+    let mcp_saved = |result: Result<_, Error>, name: &str, what: &'static str| match result {
+        Ok(server) => Outcome::McpServerSaved { server, what },
+        Err(e) => not_made(format!("MCP server {name}"), e),
+    };
     let clients = || async {
         match client.clients().await {
             Ok(clients) => Loaded::Clients(clients),
@@ -189,11 +203,13 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
                 Ok(settings) => Loaded::Settings(settings),
                 Err(e) => failed("settings", e),
             });
+            loaded(mcp_servers().await);
             loaded(clients().await);
             loaded(audit().await);
             loaded(pending().await);
             loaded(balances().await);
         }
+        Command::LoadMcpServers => loaded(mcp_servers().await),
         Command::LoadStatus => loaded(status().await),
         Command::LoadProviders => loaded(providers().await),
         Command::LoadClients => loaded(clients().await),
@@ -295,6 +311,58 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
             Ok(()) => Outcome::ClientRemoved(name),
             Err(e) => not_made(format!("client key {name}"), e),
         }),
+        Command::SetClientGrants { name, mcp } => {
+            done(match client.set_client_grants(&name, &mcp).await {
+                Ok(client) => Outcome::ClientGranted(client),
+                Err(e) => not_made(format!("client key {name}"), e),
+            });
+        }
+        Command::CreateMcpServer(request) => {
+            done(mcp_saved(
+                client.create_mcp_server(&request).await,
+                &request.name,
+                "added",
+            ));
+        }
+        Command::UpdateMcpServer { name, update, what } => {
+            done(mcp_saved(
+                client.update_mcp_server(&name, &update).await,
+                &name,
+                what,
+            ));
+        }
+        Command::SetMcpKey { name, key } => {
+            done(mcp_saved(
+                client.set_mcp_key(&name, key.expose()).await,
+                &name,
+                "key stored",
+            ));
+        }
+        Command::ClearMcpKey(name) => {
+            done(mcp_saved(
+                client.clear_mcp_key(&name).await,
+                &name,
+                "key deleted",
+            ));
+        }
+        Command::RemoveMcpServer(name) => done(match client.remove_mcp_server(&name).await {
+            Ok(()) => Outcome::McpServerRemoved(name),
+            Err(e) => not_made(format!("MCP server {name}"), e),
+        }),
+        Command::TestMcp(server) => {
+            let result = client
+                .test_mcp_server(&server)
+                .await
+                .map_err(|e| e.to_string());
+            done(Outcome::McpTested { server, result });
+        }
+        Command::McpClientConfig(server) => {
+            let result = client
+                .mcp_client_config(&server, None)
+                .await
+                .map_err(|e| e.to_string());
+            done(Outcome::McpClientConfig { server, result });
+        }
         Command::WithdrawPending(id) => done(match client.withdraw_pending(&id).await {
             Ok(change) => Outcome::Withdrawn(change),
             Err(e) => Outcome::Failed {

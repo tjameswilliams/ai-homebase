@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use homebase_api::{
-    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, PendingChange,
-    PendingState, ProviderSpec, ProviderView, Role, Settings, Status, TemplateView, TestResult,
-    UsageReport,
+    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, McpServerSpec,
+    McpServerView, McpTestResult, PendingChange, PendingState, ProviderSpec, ProviderView, Role,
+    Settings, Status, TemplateView, TestResult, UsageReport,
 };
 
 /// How many events the activity view keeps.
@@ -22,10 +22,13 @@ pub enum Tab {
     Status,
     /// Changes waiting for a passkey, and what became of earlier ones.
     Approvals,
+    /// Remote MCP servers the gateway proxies. Last, so that the views
+    /// before it keep the numbers people know them by.
+    Mcp,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Providers,
         Tab::Usage,
         Tab::Clients,
@@ -33,6 +36,7 @@ impl Tab {
         Tab::Audit,
         Tab::Status,
         Tab::Approvals,
+        Tab::Mcp,
     ];
 
     pub fn title(self) -> &'static str {
@@ -44,6 +48,7 @@ impl Tab {
             Tab::Audit => "Audit log",
             Tab::Status => "Status",
             Tab::Approvals => "Approvals",
+            Tab::Mcp => "MCP servers",
         }
     }
 
@@ -52,6 +57,7 @@ impl Tab {
         match self {
             Tab::Clients => "Keys",
             Tab::Audit => "Audit",
+            Tab::Mcp => "MCP",
             other => other.title(),
         }
     }
@@ -183,6 +189,22 @@ pub enum TestState {
     Failed { error: String, at: i64 },
 }
 
+/// The last check of a proxied MCP server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpTestState {
+    Running,
+    Done { result: McpTestResult, at: i64 },
+    Failed { error: String, at: i64 },
+}
+
+/// Which registry a name is from. The two keep their names apart, so a
+/// provider and an MCP server may share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Provider,
+    McpServer,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelsState {
     Loading,
@@ -254,6 +276,15 @@ pub enum FormPurpose {
         original: ProviderSpec,
     },
     AddClient,
+    /// Which MCP servers a client key may reach.
+    ClientGrants {
+        name: String,
+    },
+    AddMcpServer,
+    EditMcpServer {
+        name: String,
+        original: McpServerSpec,
+    },
     /// A balance read off the provider's own site, for one that does not
     /// report it.
     StartingBalance {
@@ -281,6 +312,8 @@ pub enum Confirmed {
     RemoveClient(String),
     /// Take back the waiting change with this id.
     WithdrawPending(String),
+    RemoveMcpServer(String),
+    ClearMcpKey(String),
 }
 
 /// A dialog in front of the tabs. It takes all input while it is open.
@@ -292,7 +325,9 @@ pub enum Modal {
         selected: usize,
     },
     Form(Form),
+    /// A key being typed, for the provider or MCP server `provider` names.
     KeyEntry {
+        kind: Kind,
         provider: String,
         input: SecretText,
     },
@@ -301,8 +336,9 @@ pub enum Modal {
         detail: String,
         action: Confirmed,
     },
-    /// Settings that point a harness at a provider.
+    /// Settings that point a harness at a provider, or at an MCP server.
     Connect {
+        kind: Kind,
         provider: String,
         config: Option<ClientConfig>,
         selected: usize,
@@ -338,6 +374,7 @@ pub struct Selections {
     pub audit: usize,
     pub usage: usize,
     pub approval: usize,
+    pub mcp: usize,
 }
 
 #[derive(Debug)]
@@ -348,6 +385,9 @@ pub struct Model {
     pub status: Option<Status>,
     pub settings: Option<Settings>,
     pub providers: Vec<ProviderView>,
+    /// Remote MCP servers the gateway proxies.
+    pub mcp_servers: Vec<McpServerView>,
+    pub mcp_tests: BTreeMap<String, McpTestState>,
     pub templates: Vec<TemplateView>,
     pub clients: Loadable<Vec<ClientView>>,
     pub audit: Vec<AuditEntry>,
@@ -357,6 +397,8 @@ pub struct Model {
     /// Newest first.
     pub activity: VecDeque<Event>,
     pub stats: BTreeMap<String, ProviderStats>,
+    /// The same for calls to proxied MCP servers, which have their own names.
+    pub mcp_stats: BTreeMap<String, ProviderStats>,
     pub tests: BTreeMap<String, TestState>,
     pub models: BTreeMap<String, ModelsState>,
     /// The balance of each provider, as last told by the gateway.
@@ -389,12 +431,15 @@ impl Model {
             status: None,
             settings: None,
             providers: Vec::new(),
+            mcp_servers: Vec::new(),
+            mcp_tests: BTreeMap::new(),
             templates: Vec::new(),
             clients: Loadable::Loading,
             audit: Vec::new(),
             pending: Vec::new(),
             activity: VecDeque::new(),
             stats: BTreeMap::new(),
+            mcp_stats: BTreeMap::new(),
             tests: BTreeMap::new(),
             models: BTreeMap::new(),
             balances: BTreeMap::new(),
@@ -415,6 +460,10 @@ impl Model {
 
     pub fn selected_provider(&self) -> Option<&ProviderView> {
         self.providers.get(self.selected.provider)
+    }
+
+    pub fn selected_mcp_server(&self) -> Option<&McpServerView> {
+        self.mcp_servers.get(self.selected.mcp)
     }
 
     pub fn client_list(&self) -> &[ClientView] {
@@ -502,6 +551,7 @@ impl Model {
             Tab::Audit => self.audit.len(),
             Tab::Status => 0,
             Tab::Approvals => self.pending.len(),
+            Tab::Mcp => self.mcp_servers.len(),
         }
     }
 
@@ -514,6 +564,7 @@ impl Model {
             Tab::Audit => Some(&mut self.selected.audit),
             Tab::Status => None,
             Tab::Approvals => Some(&mut self.selected.approval),
+            Tab::Mcp => Some(&mut self.selected.mcp),
         }
     }
 
@@ -542,14 +593,22 @@ impl Model {
     /// Record an event from the feed in the activity list and the counters.
     pub(crate) fn record(&mut self, event: Event) {
         if let EventKind::RequestFinished(request) = &event.kind {
-            let stats = self.stats.entry(request.provider.clone()).or_default();
+            // A call to an MCP server moves no usage figure and no balance.
+            let mcp = request.surface == "mcp";
+            let stats = if mcp {
+                &mut self.mcp_stats
+            } else {
+                &mut self.stats
+            }
+            .entry(request.provider.clone())
+            .or_default();
             stats.requests += 1;
             stats.bytes += request.bytes;
             stats.last_ms = request.ms;
             if request.status >= 400 || !request.completed {
                 stats.failed += 1;
             }
-            self.unsettled = true;
+            self.unsettled |= !mcp;
         }
         // Keep the reader's place when they have moved off the newest line.
         if self.selected.activity > 0 && self.activity.len() < ACTIVITY_LIMIT {

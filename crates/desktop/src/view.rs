@@ -5,7 +5,9 @@
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder, TableRow};
-use homebase_api::{BalanceSource, EventKind, PendingState, ProviderView, Source, UsageRow};
+use homebase_api::{
+    BalanceSource, EventKind, McpServerView, PendingState, ProviderView, Source, UsageRow,
+};
 use homebase_app_state::describe::{self, Hint, Line, Lines, Tone};
 use homebase_app_state::{Action, Link, Loadable, Model, NoticeKind, Period, Tab, format};
 
@@ -60,6 +62,7 @@ pub fn draw(ui: &mut Ui, model: &Model) -> Vec<Intent> {
             Tab::Audit => audit(ui, model, &mut asked),
             Tab::Status => status(ui, model),
             Tab::Approvals => approvals(ui, model, &mut asked),
+            Tab::Mcp => mcp_servers(ui, model, &mut asked),
         }
     });
     match &model.modal {
@@ -105,6 +108,9 @@ fn how_to(hint: Hint) -> &'static str {
             " Enter what its website shows with the button above; the gateway then subtracts what it meters."
         }
         Hint::SeeApprovals => ": see Approvals",
+        Hint::GrantToClient => {
+            " Grant it to one under Client keys, with the button that names the key."
+        }
     }
 }
 
@@ -424,6 +430,116 @@ fn provider_buttons(ui: &mut Ui, model: &Model, provider: &ProviderView, asked: 
 }
 
 // ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+fn mcp_servers(ui: &mut Ui, model: &Model, asked: &mut Asked) {
+    if model.mcp_servers.is_empty() {
+        message(ui, describe::no_mcp_servers(model));
+        if model.status.is_none() {
+            return;
+        }
+        ui.add_space(6.0);
+        return act(ui, asked, "Add an MCP server", Action::Add);
+    }
+    egui::Panel::left("mcp-server-list")
+        .resizable(true)
+        .default_size(420.0)
+        .show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                act(ui, asked, "Add an MCP server", Action::Add);
+                act(ui, asked, "Check all", Action::TestAll);
+            });
+            ui.add_space(2.0);
+            let clicked = table(
+                ui,
+                "mcp-servers",
+                &[
+                    ("Name", flexible()),
+                    ("On", fixed(34.0)),
+                    ("Key", fixed(70.0)),
+                    ("Check", fixed(100.0)),
+                    ("Calls", fixed(56.0)),
+                ],
+                model.mcp_servers.len(),
+                model.selected.mcp,
+                |index, row| {
+                    let s = &model.mcp_servers[index];
+                    cell(row, &s.name, Tone::Plain);
+                    if s.enabled {
+                        cell(row, "on", Tone::Good);
+                    } else {
+                        cell(row, "off", Tone::Dim);
+                    }
+                    let key = format::mcp_key_summary(s);
+                    let key_tone = match key.as_str() {
+                        "re-enter" => Tone::Warn,
+                        "none" => Tone::Dim,
+                        _ => Tone::Plain,
+                    };
+                    cell(row, key, key_tone);
+                    let (check, tone) = describe::mcp_check_summary(model, &s.name);
+                    cell(row, check, tone);
+                    let calls = model
+                        .mcp_stats
+                        .get(&s.name)
+                        .map_or_else(|| "-".to_owned(), |s| s.requests.to_string());
+                    cell(row, calls, Tone::Plain);
+                },
+            );
+            select(asked, clicked);
+        });
+    egui::CentralPanel::default().show(ui, |ui| {
+        let Some(server) = model.selected_mcp_server() else {
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading(&server.name);
+            ui.add_space(4.0);
+            mcp_server_buttons(ui, server, asked);
+            ui.add_space(8.0);
+            sheet(ui, &describe::mcp_server(model, server));
+        });
+    });
+}
+
+/// What can be done with the selected MCP server.
+fn mcp_server_buttons(ui: &mut Ui, server: &McpServerView, asked: &mut Asked) {
+    // What asks and changes nothing here.
+    ui.horizontal_wrapped(|ui| {
+        act(ui, asked, "Check", Action::Test);
+        act(ui, asked, "Connect a harness", Action::Connect);
+    });
+    ui.add_space(4.0);
+    if server.source == Source::Config {
+        return wrapped(
+            ui,
+            format!(
+                "{} is declared in the gateway's config file. Its address, its key and whether it is on are changed there.",
+                server.name
+            ),
+            Tone::Dim,
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let key = if server.key.is_some() {
+            "Replace the key"
+        } else {
+            "Store a key"
+        };
+        act(ui, asked, key, Action::SetKey);
+        if server.key.is_some() {
+            act(ui, asked, "Delete the key", Action::ClearKey);
+        }
+        let switch = if server.enabled { "Disable" } else { "Enable" };
+        act(ui, asked, switch, Action::ToggleEnabled);
+        act(ui, asked, "Edit", Action::Edit);
+        act(ui, asked, "Remove", Action::Remove);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Usage
 // ---------------------------------------------------------------------------
 
@@ -552,10 +668,16 @@ fn clients(ui: &mut Ui, model: &Model, asked: &mut Asked) {
     }
     ui.horizontal(|ui| {
         act(ui, asked, "New client key", Action::Add);
-        // A key the config file declares is removed there.
+        // A key the config file declares is changed and removed there.
         if let Some(client) = model.selected_client()
             && client.source != Source::Config
         {
+            act(
+                ui,
+                asked,
+                &format!("MCP servers for {}", client.name),
+                Action::Edit,
+            );
             act(
                 ui,
                 asked,
@@ -574,6 +696,7 @@ fn clients(ui: &mut Ui, model: &Model, asked: &mut Asked) {
             ("Key starts", fixed(120.0)),
             ("Kept in", fixed(90.0)),
             ("Created", fixed(100.0)),
+            ("MCP servers", fixed(200.0)),
         ],
         list.len(),
         model.selected.client,
@@ -584,6 +707,11 @@ fn clients(ui: &mut Ui, model: &Model, asked: &mut Asked) {
             cell(row, format!("{}…", c.prefix), Tone::Plain);
             cell(row, format::source(c.source), Tone::Plain);
             cell(row, format::ago(model.now, c.created_at), Tone::Plain);
+            if c.mcp.is_empty() {
+                cell(row, "-", Tone::Dim);
+            } else {
+                cell(row, format::grants(&c.mcp), Tone::Plain);
+            }
         },
     );
     select(asked, clicked);

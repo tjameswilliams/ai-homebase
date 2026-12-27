@@ -52,7 +52,7 @@ Version 0.1. It runs on Linux and macOS.
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
-| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to | Views of them in the terminal interface, the desktop window and the status page; tools for agents |
+| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to, with a view of them in the terminal interface and the desktop window | Cards for them on the status page; tools for agents |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -550,16 +550,19 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 |---|---|---|
 | 1 Providers | each provider, its key state, balance, last check and request count; details, usage and models of the selected one | `a` add, `e` edit, `s` set key, `x` delete key, `space` on/off, `t` test, `T` test all, `m` models, `b` read the balance now, `B` enter a starting balance, `c` client settings, `d` remove |
 | 2 Usage | requests, tokens, characters, audio, images and estimated cost by provider and model | `p` today, 24 hours, 7 days or 30 days |
-| 3 Client keys | names, roles and the first characters of each key | `a` create (the key is shown once), `d` remove |
+| 3 Client keys | names, roles, the first characters of each key and the MCP servers it may reach | `a` create (the key is shown once), `e` choose the MCP servers it reaches, `d` remove |
 | 4 Activity | requests as they finish (with token counts in a wide window), and changes, since the interface was opened | |
 | 5 Audit log | who changed what, with the selected entry in full | |
 | 6 Status | version, uptime, addresses, open access, key storage, whether approvals are on | |
 | 7 Approvals | changes waiting for a passkey, each with the page to approve it on, and what became of earlier ones | `d` take back a waiting change |
+| 8 MCP servers | each [proxied MCP server](#proxying-mcp-servers), its key state, last check and calls; the address, the client keys that reach it and the check of the selected one | `a` add, `e` edit, `s` set key, `x` delete key, `space` on/off, `t` check, `T` check all, `c` client settings, `d` remove |
 
 In the Providers list an estimated balance is marked `~`, an old reading
 `old`, and the detail pane spells out where the figure comes from.
 
-`tab` or `1`-`7` switches view, `?` lists every key, `q` quits. Changes made
+`tab` or `1`-`8` switches view, `?` lists the keys of the view it is
+pressed on, `q` quits. In a window too narrow for them the view titles lose
+their numbers, which go on working. Changes made
 elsewhere (the CLI, another terminal, the API) appear by themselves, because
 the interface follows the gateway's event feed.
 
@@ -569,9 +572,10 @@ browser. The tab counts what is waiting, as in `7 Approvals (2)`, and a
 change approved or denied elsewhere moves down the list by itself. Nothing
 is approved from the terminal.
 
-A provider key typed or pasted into the key dialog is never drawn: the
-dialog shows only how many characters it holds. Removing a provider, a
-client key or a stored key asks first, and only `y` confirms. Enter keys in
+A provider's or MCP server's key typed or pasted into the key dialog is
+never drawn: the dialog shows only how many characters it holds. Removing a
+provider, an MCP server, a client key or a stored key asks first, and only
+`y` confirms. Enter keys in
 a terminal you opened yourself, not in one an agent is driving.
 
 The interface needs a window of at least 70 x 16.
@@ -590,8 +594,9 @@ keep; the release tarballs for macOS hold the same app. On Linux,
 
 A window with the views of the terminal interface: providers with their
 keys' last characters, balances and checks, usage by provider and model for
-a day, a week or a month, client keys, activity as it happens, the audit
-log, the gateway's status, and the changes waiting for approval. It follows
+a day, a week or a month, client keys with the MCP servers each may reach,
+activity as it happens, the audit log, the gateway's status, the changes
+waiting for approval, and the proxied MCP servers. It follows
 the gateway's event feed, so it stays current by itself.
 
 It does what the terminal interface does, with a button where that has a
@@ -601,19 +606,23 @@ key:
 |---|---|
 | Providers | Add a provider (from a template, or by giving its addresses), Check all |
 | The selected provider | Check, List its models, Connect a harness, Read balance now or Enter a balance, Store or Replace the key, Delete the key, Enable or Disable, Edit, Remove |
-| Client keys | New client key, Remove |
+| Client keys | New client key, MCP servers for the selected key, Remove |
 | Approvals | Open the approval page, Copy the link, Take back this change |
+| MCP servers | Add an MCP server, Check all |
+| The selected MCP server | Check, Connect a harness, Store or Replace the key, Delete the key, Enable or Disable, Edit, Remove |
 
 Both interfaces are drawn from the same logic in `crates/app-state`, so
 they ask the same questions, refuse the same answers and say the same
 things. Some of what that means in the window:
 
-- A button is offered only where it can work. A provider or client key the
-  config file declares has no buttons that change it, and a provider that
+- A button is offered only where it can work. A provider, MCP server or
+  client key the config file declares has no buttons that change it, and a
+  provider that
   reports its own balance is not offered a place to type one.
-- Removing a provider or a client key, deleting a key and taking back a
-  change each ask first.
-- A provider key is typed into a box that shows a dot for each character.
+- Removing a provider, an MCP server or a client key, deleting a key and
+  taking back a change each ask first.
+- A provider's or MCP server's key is typed into a box that shows a dot for
+  each character.
   The window never displays it and gives nothing to copy from that box.
   While it is being typed the key is in the program's memory, as it is in
   the terminal interface's. The window overwrites its own copies and keeps

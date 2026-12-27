@@ -1,0 +1,26 @@
+---
+source: crates/homebase/tests/tui.rs
+expression: screen
+---
+" homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
+" 1 Providers   2 Usage   3 Keys   4 Activity   5 Audit   6 Status   7 Approvals   8 MCP             "
+"┌ MCP servers (2) ─────────────────────────────────────────────────────────────────────────────────┐"
+"│  Name                                                           On  Key      Check          Calls│"
+"│  notes                                                          on  ...9f3c  ok 7 tools     12   │"
+"│> search                                                         off none     -              -    │"
+"└─────────────┌ Key for the MCP server search ───────────────────────────────────────┐─────────────┘"
+"┌ search ─────│ Key  •••••••••••••••••••••••••  25 characters                        │─────────────┐"
+"│ State       │                                                                      │             │"
+"│ Clients use │ Paste or type the key, then press enter. It is never displayed, here │             │"
+"│ Address     │ or anywhere else: the gateway seals it and will only send it to this │             │"
+"│ Key header  │ server's current address.                                            │             │"
+"│ Key         │                                                                      │             │"
+"│ Reached by  │                                                                      │keys view    │"
+"│             └──────────────────────────────────────────────────────────────────────┘             │"
+"│ Timeouts     idle 60 s                                                                           │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"│                                                                                                  │"
+"└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+"                                                                                                    "
+" enter store the key · esc cancel                                                                   "

@@ -14,13 +14,14 @@ use homebase::tui::{keys, view};
 use homebase_api::{
     AddPasskey, Anchor, Approvals, AuditEntry, BalanceKind, BalancePart, BalanceSource,
     BalanceSpec, BalanceView, Change, ClientConfig, ClientView, CreateClient, CreateProvider,
-    Detail, EstimateView, Event, EventKind, KeyView, Money, PendingChange, PendingState,
-    ProviderSpec, ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status,
-    SurfaceSpec, TemplateView, TestResult, UpdateProvider, Usage, UsageBy, UsageReport, UsageRow,
+    Detail, EstimateView, Event, EventKind, KeyView, McpServerSpec, McpServerView, McpTestResult,
+    Money, NamedAuth, PendingChange, PendingState, ProviderSpec, ProviderView, RequestSummary,
+    Role, Settings, Snippet, Source, Status, SurfaceSpec, TemplateView, TestResult, UpdateProvider,
+    Usage, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    Action, Link, Loadable, Loaded, Modal, Model, ModelsState, Msg, Outcome, Period, Session, Tab,
-    TestState, UsageSheet, update,
+    Action, Link, Loadable, Loaded, McpTestState, Modal, Model, ModelsState, Msg, Outcome, Period,
+    ProviderStats, Session, Tab, TestState, UsageSheet, update,
 };
 use homebase_client::{Client, Endpoint};
 use ratatui::Terminal;
@@ -133,8 +134,8 @@ fn sample() -> Model {
         providers: 4,
         providers_enabled: 3,
         clients: 2,
-        mcp_servers: 0,
-        mcp_servers_enabled: 0,
+        mcp_servers: 2,
+        mcp_servers_enabled: 1,
         master_key_source: "systemd credential".into(),
         persistent: true,
         event_seq: 42,
@@ -231,9 +232,67 @@ fn sample() -> Model {
             source: Source::Stored,
             prefix: "hb_c0de".into(),
             created_at: NOW - 3 * 3600,
-            mcp: Vec::new(),
+            mcp: vec!["notes".into()],
         },
     ]);
+
+    // One MCP server in use, and one that was only just registered.
+    model.mcp_servers = vec![
+        McpServerView {
+            name: "notes".into(),
+            source: Source::Stored,
+            enabled: true,
+            spec: McpServerSpec::new("https://mcp.notes.example/mcp"),
+            has_key: true,
+            key: Some(KeyView {
+                hint: "9f3c".into(),
+                fingerprint: "77aa01bc".into(),
+                set_at: NOW - 86_400,
+                origins: vec!["https://mcp.notes.example".into()],
+                unbound_surfaces: Vec::new(),
+            }),
+            created_at: NOW - 86_400,
+            updated_at: NOW - 86_400,
+        },
+        McpServerView {
+            name: "search".into(),
+            source: Source::Stored,
+            enabled: false,
+            spec: McpServerSpec {
+                auth: Some(homebase_api::AuthSpec::Named(NamedAuth::XApiKey)),
+                idle_timeout_secs: Some(60.0),
+                ..McpServerSpec::new("https://search.example/api/mcp")
+            },
+            has_key: false,
+            key: None,
+            created_at: NOW - 600,
+            updated_at: NOW - 600,
+        },
+    ];
+    model.mcp_tests.insert(
+        "notes".into(),
+        McpTestState::Done {
+            result: McpTestResult {
+                server: "notes".into(),
+                ok: true,
+                latency_ms: 231,
+                protocol: Some("2026-07-28".into()),
+                implementation: Some("notes-mcp 2.1.0".into()),
+                tools: Some(7),
+                error: None,
+            },
+            at: NOW - 40,
+        },
+    );
+    model.mcp_stats.insert(
+        "notes".into(),
+        ProviderStats {
+            requests: 12,
+            failed: 1,
+            bytes: 48_211,
+            last_ms: 180,
+        },
+    );
 
     model.tests.insert(
         "deepseek".into(),
@@ -567,16 +626,23 @@ fn the_approvals_view_looks_like_this() {
     act(&mut model, Action::GoTab(Tab::Providers));
     let screen = render(&model, 100, 26);
     assert!(screen.contains("7 Approvals (1)"), "{screen}");
-    // Every tab title fits the narrowest window the layout is made for.
+    // Every tab title fits the narrowest window the layout is made for,
+    // where the titles give up their numbers to stay on the line.
     let narrowest = render(&model, view::MIN_SIZE.0, 20);
     let tabs = narrowest.lines().nth(1).unwrap();
     for title in [
-        "1 Providers",
-        "3 Keys",
-        "5 Audit",
-        "6 Status",
-        "7 Approvals (1)",
+        "Providers",
+        "Keys",
+        "Audit",
+        "Status",
+        "Approvals (1)",
+        "MCP",
     ] {
+        assert!(tabs.contains(title), "{title:?} in {tabs}");
+    }
+    let roomier = render(&model, 80, 20);
+    let tabs = roomier.lines().nth(1).unwrap();
+    for title in ["1 Providers", "3 Keys", "7 Approvals (1)", "8 MCP"] {
         assert!(tabs.contains(title), "{title:?} in {tabs}");
     }
 }
@@ -650,9 +716,26 @@ fn the_views_look_like_this() {
 #[test]
 fn the_dialogs_look_like_this() {
     let mut model = sample();
+    // The keys that work everywhere and this view's own, in a window of
+    // the usual height.
     act(&mut model, Action::Help);
-    insta::assert_snapshot!("help", render(&model, 100, 30));
+    insta::assert_snapshot!("help", render(&model, 100, 24));
     act(&mut model, Action::Cancel);
+    // No line of any view's help is cut short or dropped off the end.
+    for tab in Tab::ALL {
+        act(&mut model, Action::GoTab(tab));
+        act(&mut model, Action::Help);
+        let screen = render(&model, 80, 24);
+        for (key, what) in keys::help(tab) {
+            assert!(
+                screen.contains(key) && screen.contains(what),
+                "{what}\n{screen}"
+            );
+        }
+        assert!(screen.contains(keys::HELP_FOOT), "{screen}");
+        act(&mut model, Action::Cancel);
+    }
+    act(&mut model, Action::GoTab(Tab::Providers));
 
     act(&mut model, Action::Add);
     act(&mut model, Action::Down);
@@ -744,6 +827,92 @@ fn the_dialogs_look_like_this() {
 }
 
 #[test]
+fn the_mcp_servers_view_looks_like_this() {
+    let mut model = sample();
+    act(&mut model, Action::GoTab(Tab::Mcp));
+    insta::assert_snapshot!("mcp_servers_wide", render(&model, 124, 20));
+    insta::assert_snapshot!("mcp_servers_narrow", render(&model, 80, 24));
+    // One with no key, switched off, that no client key reaches yet.
+    act(&mut model, Action::Down);
+    insta::assert_snapshot!("mcp_servers_just_added", render(&model, 100, 22));
+
+    // Its key moved out from under it.
+    let mut moved = sample();
+    moved.mcp_servers[0].spec.url = "https://notes.example/mcp".into();
+    moved.mcp_servers[0]
+        .key
+        .as_mut()
+        .unwrap()
+        .unbound_surfaces
+        .push("url".into());
+    act(&mut moved, Action::GoTab(Tab::Mcp));
+    let screen = render(&moved, 100, 22);
+    assert!(screen.contains("re-enter"), "{screen}");
+    assert!(screen.contains("NOT sent: the address changed"), "{screen}");
+    act(&mut moved, Action::GoTab(Tab::Status));
+    let screen = render(&moved, 100, 30);
+    assert!(
+        screen.contains("The stored key of the MCP server notes is not being sent"),
+        "{screen}"
+    );
+
+    let mut none = sample();
+    none.mcp_servers.clear();
+    act(&mut none, Action::GoTab(Tab::Mcp));
+    insta::assert_snapshot!("mcp_servers_none", render(&none, 100, 16));
+
+    // Every view stays on the bar, down to the narrowest window.
+    for width in [70, 71, 72, 80, 100, 124] {
+        let bar = render(&none, width, 16);
+        let bar = bar.lines().nth(1).unwrap();
+        assert!(bar.contains("MCP") && bar.contains("Providers"), "{bar}");
+    }
+
+    // Adding one: a form, checked before anything is sent.
+    act(&mut model, Action::Add);
+    for c in "notes".chars() {
+        act(&mut model, Action::Input(c));
+    }
+    act(&mut model, Action::Confirm);
+    insta::assert_snapshot!("mcp_add_with_error", render(&model, 100, 22));
+    act(&mut model, Action::Cancel);
+    act(&mut model, Action::Edit);
+    insta::assert_snapshot!("mcp_edit", render(&model, 100, 22));
+    act(&mut model, Action::Cancel);
+    act(&mut model, Action::Remove);
+    insta::assert_snapshot!("mcp_confirm_remove", render(&model, 100, 22));
+    act(&mut model, Action::Cancel);
+
+    // Its key is typed as a provider's is: never drawn.
+    const KEY: &str = "mcp-live-looking-4Hq8sWz2";
+    act(&mut model, Action::SetKey);
+    act(&mut model, Action::Paste(format!(" {KEY}\n")));
+    let screen = render(&model, 100, 22);
+    insta::assert_snapshot!("mcp_key_entry", screen);
+    for piece in [KEY, &KEY[..6], &KEY[KEY.len() - 4..]] {
+        assert!(!screen.contains(piece), "the screen shows part of the key");
+    }
+    act(&mut model, Action::Cancel);
+
+    // Which servers a client key reaches is set on the key.
+    act(&mut model, Action::GoTab(Tab::Clients));
+    act(&mut model, Action::Edit);
+    let screen = render(&model, 100, 16);
+    assert!(
+        screen.contains("declared in the gateway's config file"),
+        "{screen}"
+    );
+    assert!(model.modal.is_none());
+    act(&mut model, Action::Down);
+    act(&mut model, Action::Edit);
+    for c in ", serch".chars() {
+        act(&mut model, Action::Input(c));
+    }
+    act(&mut model, Action::Confirm);
+    insta::assert_snapshot!("client_grants_with_error", render(&model, 100, 18));
+}
+
+#[test]
 fn a_key_being_entered_is_never_drawn() {
     const KEY: &str = "sk-live-looking-7Q2xXvB81kPz";
     let mut model = sample();
@@ -806,7 +975,11 @@ fn keys_mean_what_the_help_says() {
         keys::action(key(KeyCode::Char('7')), Normal),
         Some(Action::GoTab(Tab::Approvals))
     );
-    assert_eq!(keys::action(key(KeyCode::Char('8')), Normal), None);
+    assert_eq!(
+        keys::action(key(KeyCode::Char('8')), Normal),
+        Some(Action::GoTab(Tab::Mcp))
+    );
+    assert_eq!(keys::action(key(KeyCode::Char('9')), Normal), None);
     assert_eq!(
         keys::action(key(KeyCode::Char('b')), Normal),
         Some(Action::Balance)
@@ -1373,4 +1546,166 @@ async fn an_interface_that_sleeps_is_woken_by_news() {
     tokio::time::timeout(Duration::from_secs(5), stopped)
         .await
         .expect("the session kept waking an interface that is gone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mcp_server_is_managed_from_the_keyboard() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let mut ui = Driver {
+        session: Session::start(socket_client(&running)),
+        screens: VecDeque::new(),
+    };
+    ui.until("everything has loaded", |m| {
+        m.link == Link::Live && m.status.is_some() && m.clients == Loadable::Ready(Vec::new())
+    })
+    .await;
+    ui.press(KeyCode::Char('8'));
+    assert!(ui.draw().contains("No MCP servers yet"));
+
+    // Add one: a, name, address, enter.
+    ui.press(KeyCode::Char('a'));
+    ui.type_text("tools");
+    ui.press(KeyCode::Tab);
+    ui.type_text(&format!("http://{}/echo", mock.addr));
+    ui.press(KeyCode::Enter);
+    ui.until("the server is listed", |m| m.mcp_servers.len() == 1)
+        .await;
+    let screen = ui.draw();
+    assert!(screen.contains("/mcp/tools"), "{screen}");
+    assert!(
+        screen.contains("none stored (press s to enter one)"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("no client key: nothing can call it yet"),
+        "{screen}"
+    );
+
+    // Its key: s, paste, enter. Only how long it is appears.
+    ui.press(KeyCode::Char('s'));
+    ui.session.act(Action::Paste(format!("{UPSTREAM_KEY}\n")));
+    assert!(
+        ui.draw()
+            .contains(&format!("{} characters", UPSTREAM_KEY.len()))
+    );
+    ui.press(KeyCode::Enter);
+    ui.until("the key is stored", |m| m.mcp_servers[0].has_key)
+        .await;
+    assert!(
+        ui.draw()
+            .contains(&format!("sent only to http://{}", mock.addr))
+    );
+
+    // The mock answers, but not as an MCP server, and the check says so.
+    ui.press(KeyCode::Char('t'));
+    ui.until("the check has run", |m| {
+        matches!(m.mcp_tests.get("tools"), Some(McpTestState::Done { .. }))
+    })
+    .await;
+    let Some(McpTestState::Done { result, .. }) = ui.session.model.mcp_tests.get("tools") else {
+        unreachable!()
+    };
+    assert!(!result.ok && result.error.is_some());
+    assert!(ui.draw().contains("failed"));
+
+    // A client key, and the server granted to it: 3, a, name, enter; e.
+    ui.press(KeyCode::Char('3'));
+    ui.press(KeyCode::Char('a'));
+    ui.type_text("laptop");
+    ui.press(KeyCode::Enter);
+    ui.until("the new key is shown", |m| {
+        matches!(m.modal, Some(Modal::NewClientKey { .. }))
+    })
+    .await;
+    let Some(Modal::NewClientKey { key, .. }) = &ui.session.model.modal else {
+        unreachable!()
+    };
+    let client_key = key.expose().to_owned();
+    ui.press(KeyCode::Enter);
+    ui.until("the key is listed", |m| m.client_list().len() == 1)
+        .await;
+    let call = || async {
+        reqwest::Client::new()
+            .post(format!("{}/mcp/tools", running.url()))
+            .bearer_auth(&client_key)
+            .header("content-type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(call().await, 403);
+
+    ui.press(KeyCode::Char('e'));
+    ui.type_text("tols");
+    ui.press(KeyCode::Enter);
+    assert!(
+        ui.draw()
+            .contains("there is no MCP server named tols; there is: tools")
+    );
+    ui.press(KeyCode::Backspace);
+    ui.press(KeyCode::Backspace);
+    ui.type_text("ols");
+    ui.press(KeyCode::Enter);
+    ui.until("the grant is listed", |m| {
+        m.client_list()[0].mcp == ["tools"]
+    })
+    .await;
+    assert!(ui.draw().contains("client key laptop reaches: tools"));
+    assert_eq!(call().await, 200);
+
+    // The call shows on the server's own view, and not as a provider's.
+    ui.press(KeyCode::Char('8'));
+    ui.until("the call is counted", |m| {
+        m.mcp_stats.get("tools").is_some_and(|s| s.requests == 1)
+    })
+    .await;
+    let screen = ui.draw();
+    assert!(screen.contains("the client key laptop"), "{screen}");
+    assert!(screen.contains("1 calls (0 failed)"), "{screen}");
+    assert!(ui.session.model.stats.is_empty());
+    ui.press(KeyCode::Char('4'));
+    assert!(ui.draw().contains("POST tools/list"));
+    ui.press(KeyCode::Char('8'));
+
+    // Settings for a harness.
+    ui.press(KeyCode::Char('c'));
+    ui.until("client settings arrive", |m| {
+        matches!(&m.modal, Some(Modal::Connect { config: Some(c), .. }) if !c.snippets.is_empty())
+    })
+    .await;
+    assert!(ui.draw().contains("/mcp/tools"));
+    ui.press(KeyCode::Esc);
+
+    // Off, and the grant goes with the server when it is removed.
+    ui.press(KeyCode::Char(' '));
+    ui.until("it is switched off", |m| !m.mcp_servers[0].enabled)
+        .await;
+    assert_eq!(call().await, 503);
+    ui.press(KeyCode::Char('x'));
+    ui.press(KeyCode::Char('y'));
+    ui.until("the key is deleted", |m| !m.mcp_servers[0].has_key)
+        .await;
+    ui.press(KeyCode::Char('d'));
+    assert!(ui.draw().contains("Remove the MCP server tools?"));
+    ui.press(KeyCode::Char('y'));
+    ui.until("it is gone, and the grant with it", |m| {
+        m.mcp_servers.is_empty() && m.client_list()[0].mcp.is_empty()
+    })
+    .await;
+    assert!(ui.draw().contains("No MCP servers yet"));
+
+    // One added by someone else appears by itself.
+    socket_client(&running)
+        .create_mcp_server(&homebase_api::CreateMcpServer {
+            name: "other".into(),
+            spec: McpServerSpec::new("https://other.example/mcp"),
+            enabled: None,
+        })
+        .await
+        .unwrap();
+    ui.until("the other server appears", |m| m.mcp_servers.len() == 1)
+        .await;
 }

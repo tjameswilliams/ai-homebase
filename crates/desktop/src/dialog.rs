@@ -6,7 +6,7 @@
 use eframe::egui::{self, Align, Key, Layout, RichText, Ui};
 use homebase_app_state::describe::Tone;
 use homebase_app_state::{
-    Action, Confirmed, FieldKind, Form, FormPurpose, Modal, Model, SecretText, format,
+    Action, Confirmed, FieldKind, Form, FormPurpose, Kind, Modal, Model, SecretText, format,
 };
 
 use crate::view::{Asked, Intent, toned, wrapped};
@@ -51,9 +51,27 @@ fn identity(modal: &Modal) -> egui::Id {
         Modal::Help => ("help", ""),
         Modal::PickTemplate { .. } => ("pick", ""),
         Modal::Form(form) => ("form", form.title.as_str()),
-        Modal::KeyEntry { provider, .. } => ("key", provider.as_str()),
+        Modal::KeyEntry {
+            kind: Kind::Provider,
+            provider,
+            ..
+        } => ("key", provider.as_str()),
+        Modal::KeyEntry {
+            kind: Kind::McpServer,
+            provider,
+            ..
+        } => ("mcp-key", provider.as_str()),
         Modal::Confirm { question, .. } => ("confirm", question.as_str()),
-        Modal::Connect { provider, .. } => ("connect", provider.as_str()),
+        Modal::Connect {
+            kind: Kind::Provider,
+            provider,
+            ..
+        } => ("connect", provider.as_str()),
+        Modal::Connect {
+            kind: Kind::McpServer,
+            provider,
+            ..
+        } => ("mcp-connect", provider.as_str()),
         Modal::NewClientKey { name, .. } => ("new-key", name.as_str()),
     })
 }
@@ -83,7 +101,11 @@ pub(crate) fn draw(ctx: &egui::Context, model: &Model, modal: &Modal, asked: &mu
             }
             Modal::PickTemplate { .. } => pick_template(ui, model, tall, asked),
             Modal::Form(form) => draw_form(ui, form, tall, fresh, asked),
-            Modal::KeyEntry { provider, input } => key_entry(ui, provider, input, fresh, asked),
+            Modal::KeyEntry {
+                kind,
+                provider,
+                input,
+            } => key_entry(ui, *kind, provider, input, fresh, asked),
             Modal::Confirm {
                 question,
                 detail,
@@ -93,8 +115,10 @@ pub(crate) fn draw(ctx: &egui::Context, model: &Model, modal: &Modal, asked: &mu
                 ui.add_space(4.0);
                 wrapped(ui, detail, Tone::Plain);
                 let yes = match action {
-                    Confirmed::RemoveProvider(_) | Confirmed::RemoveClient(_) => "Remove",
-                    Confirmed::ClearKey(_) => "Delete the key",
+                    Confirmed::RemoveProvider(_)
+                    | Confirmed::RemoveClient(_)
+                    | Confirmed::RemoveMcpServer(_) => "Remove",
+                    Confirmed::ClearKey(_) | Confirmed::ClearMcpKey(_) => "Delete the key",
                     Confirmed::WithdrawPending(_) => "Take it back",
                 };
                 buttons(
@@ -107,6 +131,7 @@ pub(crate) fn draw(ctx: &egui::Context, model: &Model, modal: &Modal, asked: &mu
                 provider,
                 config,
                 selected,
+                ..
             } => {
                 ui.heading(format!("Connect to {provider}"));
                 let Some(config) = config else {
@@ -341,7 +366,10 @@ fn draw_form(ui: &mut Ui, form: &Form, tall: f32, fresh: bool, asked: &mut Asked
         FormPurpose::AddFromTemplate { .. } | FormPurpose::AddCustom => "Add the provider",
         FormPurpose::Edit { .. } => "Save",
         FormPurpose::AddClient => "Create the key",
-        FormPurpose::StartingBalance { .. } => "Save",
+        FormPurpose::AddMcpServer => "Add the MCP server",
+        FormPurpose::ClientGrants { .. }
+        | FormPurpose::EditMcpServer { .. }
+        | FormPurpose::StartingBalance { .. } => "Save",
     };
     buttons(
         ui,
@@ -384,8 +412,25 @@ pub(crate) fn length(held: &SecretText) -> String {
     }
 }
 
-fn key_entry(ui: &mut Ui, provider: &str, input: &SecretText, fresh: bool, asked: &mut Asked) {
-    ui.heading(format!("API key for {provider}"));
+fn key_entry(
+    ui: &mut Ui,
+    kind: Kind,
+    provider: &str,
+    input: &SecretText,
+    fresh: bool,
+    asked: &mut Asked,
+) {
+    let (title, sent_to) = match kind {
+        Kind::Provider => (
+            format!("API key for {provider}"),
+            "this provider's current addresses",
+        ),
+        Kind::McpServer => (
+            format!("Key for the MCP server {provider}"),
+            "this server's current address",
+        ),
+    };
+    ui.heading(title);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let label = ui.label("Key");
@@ -405,7 +450,9 @@ fn key_entry(ui: &mut Ui, provider: &str, input: &SecretText, fresh: bool, asked
     ui.add_space(6.0);
     wrapped(
         ui,
-        "Paste or type the key, then store it. It is never displayed, here or anywhere else: the gateway seals it and will only send it to this provider's current addresses.",
+        format!(
+            "Paste or type the key, then store it. It is never displayed, here or anywhere else: the gateway seals it and will only send it to {sent_to}."
+        ),
         Tone::Dim,
     );
     buttons(

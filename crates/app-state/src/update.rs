@@ -2,15 +2,16 @@
 //! and a message, so it can be tested without a gateway or a screen.
 
 use homebase_api::{
-    AuditEntry, AuthSpec, BalanceSource, BalanceView, Change, ClientConfig, ClientView,
-    CreateClient, CreateProvider, CreatedClient, Decimal, Event, EventKind, ModelsView,
-    PendingChange, PendingState, ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source,
-    Status, SurfaceSpec, TemplateView, TestResult, UpdateProvider, UsageReport,
+    ALL_MCP_SERVERS, AuditEntry, AuthSpec, BalanceSource, BalanceView, Change, ClientConfig,
+    ClientView, CreateClient, CreateMcpServer, CreateProvider, CreatedClient, Decimal, Event,
+    EventKind, McpServerSpec, McpServerView, McpTestResult, ModelsView, NamedAuth, PendingChange,
+    PendingState, ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source, Status,
+    SurfaceSpec, TemplateView, TestResult, UpdateMcpServer, UpdateProvider, UsageReport,
 };
 
 use crate::model::{
-    Confirmed, Field, FieldKind, Form, FormPurpose, Link, Loadable, Modal, Model, ModelsState,
-    NoticeKind, Period, SecretText, Tab, TestState, UsageSheet,
+    Confirmed, Field, FieldKind, Form, FormPurpose, Kind, Link, Loadable, McpTestState, Modal,
+    Model, ModelsState, NoticeKind, Period, SecretText, Tab, TestState, UsageSheet,
 };
 
 /// What the user asked for, whatever key or button said so.
@@ -73,6 +74,7 @@ pub enum Loaded {
     Status(Status),
     Settings(Settings),
     Providers(Vec<ProviderView>),
+    McpServers(Vec<McpServerView>),
     Templates(Vec<TemplateView>),
     Clients(Vec<ClientView>),
     /// The key this client presents may not list client keys.
@@ -107,6 +109,21 @@ pub enum Outcome {
     },
     ClientCreated(CreatedClient),
     ClientRemoved(String),
+    /// The MCP servers a client key may reach were changed.
+    ClientGranted(ClientView),
+    McpServerSaved {
+        server: McpServerView,
+        what: &'static str,
+    },
+    McpServerRemoved(String),
+    McpTested {
+        server: String,
+        result: Result<McpTestResult, String>,
+    },
+    McpClientConfig {
+        server: String,
+        result: Result<ClientConfig, String>,
+    },
     /// The gateway took the change and did not make it: it waits for a
     /// passkey.
     Held(PendingChange),
@@ -148,6 +165,7 @@ pub enum Msg {
 pub enum Command {
     LoadAll,
     LoadProviders,
+    LoadMcpServers,
     LoadClients,
     LoadStatus,
     LoadAudit,
@@ -184,6 +202,25 @@ pub enum Command {
     ClientConfig(String),
     CreateClient(CreateClient),
     RemoveClient(String),
+    /// Replace the list of MCP servers a client key may reach.
+    SetClientGrants {
+        name: String,
+        mcp: Vec<String>,
+    },
+    CreateMcpServer(CreateMcpServer),
+    UpdateMcpServer {
+        name: String,
+        update: UpdateMcpServer,
+        what: &'static str,
+    },
+    RemoveMcpServer(String),
+    SetMcpKey {
+        name: String,
+        key: SecretText,
+    },
+    ClearMcpKey(String),
+    TestMcp(String),
+    McpClientConfig(String),
     /// Take back the waiting change with this id.
     WithdrawPending(String),
 }
@@ -299,6 +336,15 @@ fn on_loaded(model: &mut Model, loaded: Loaded) {
                 model.selected.provider = index;
             }
         }
+        Loaded::McpServers(servers) => {
+            let selected = model.selected_mcp_server().map(|s| s.name.clone());
+            model.mcp_servers = servers;
+            if let Some(index) =
+                selected.and_then(|name| model.mcp_servers.iter().position(|s| s.name == name))
+            {
+                model.selected.mcp = index;
+            }
+        }
         Loaded::Clients(clients) => {
             let selected = model.selected_client().map(|c| c.name.clone());
             model.clients = Loadable::Ready(clients);
@@ -372,12 +418,19 @@ fn on_event(model: &mut Model, event: Event) -> Vec<Command> {
         ],
         // Events were missed; nothing held here can be trusted.
         EventKind::Reset => return vec![Command::LoadAll],
-        // Removing a server takes its grants away from client keys.
-        EventKind::McpServerChanged { .. } => vec![
-            Command::LoadClients,
-            Command::LoadStatus,
-            Command::LoadAudit,
-        ],
+        EventKind::McpServerChanged { name, change } => {
+            if *change == Change::Removed {
+                model.mcp_tests.remove(name);
+                model.mcp_stats.remove(name);
+            }
+            // Removing a server takes its grants away from client keys.
+            vec![
+                Command::LoadMcpServers,
+                Command::LoadClients,
+                Command::LoadStatus,
+                Command::LoadAudit,
+            ]
+        }
         // From a newer gateway: nothing this build shows depends on it.
         EventKind::Unknown => Vec::new(),
     };
@@ -453,6 +506,83 @@ fn on_done(model: &mut Model, outcome: Outcome) -> Vec<Command> {
             model.say(NoticeKind::Info, format!("client key {name} removed"));
             return vec![Command::LoadClients];
         }
+        Outcome::ClientGranted(client) => {
+            model.say(
+                NoticeKind::Info,
+                if client.mcp.is_empty() {
+                    format!("client key {} reaches no MCP server now", client.name)
+                } else {
+                    format!(
+                        "client key {} reaches: {}",
+                        client.name,
+                        crate::format::grants(&client.mcp)
+                    )
+                },
+            );
+            return vec![Command::LoadClients];
+        }
+        Outcome::McpServerSaved { server, what } => {
+            let name = server.name.clone();
+            let needs_key = what == "added" && !server.has_key;
+            match model.mcp_servers.iter().position(|s| s.name == name) {
+                Some(index) => model.mcp_servers[index] = server,
+                None => {
+                    model.mcp_servers.push(server);
+                    model.mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+            }
+            if let Some(index) = model.mcp_servers.iter().position(|s| s.name == name) {
+                model.selected.mcp = index;
+            }
+            model.say(
+                NoticeKind::Info,
+                if needs_key {
+                    format!(
+                        "{name} added. Enter its key if it needs one, then grant it to a client key on the Client keys view."
+                    )
+                } else {
+                    format!("{name}: {what}")
+                },
+            );
+        }
+        Outcome::McpServerRemoved(name) => {
+            model.mcp_servers.retain(|s| s.name != name);
+            model.mcp_tests.remove(&name);
+            model.mcp_stats.remove(&name);
+            model.clamp_selections();
+            model.say(NoticeKind::Info, format!("{name} removed"));
+            return vec![Command::LoadClients];
+        }
+        Outcome::McpTested { server, result } => {
+            let state = match result {
+                Ok(result) => {
+                    if !result.ok {
+                        model.say(
+                            NoticeKind::Error,
+                            format!(
+                                "{server}: {}",
+                                result.error.as_deref().unwrap_or("the check failed")
+                            ),
+                        );
+                    }
+                    McpTestState::Done {
+                        result,
+                        at: model.now,
+                    }
+                }
+                Err(error) => {
+                    model.say(NoticeKind::Error, format!("{server}: {error}"));
+                    McpTestState::Failed {
+                        error,
+                        at: model.now,
+                    }
+                }
+            };
+            model.mcp_tests.insert(server, state);
+        }
+        Outcome::McpClientConfig { server, result } => {
+            connect_loaded(model, Kind::McpServer, server, result);
+        }
         Outcome::Held(change) => {
             // Not made, and not refused: show where it is approved.
             let id = change.id.clone();
@@ -512,30 +642,38 @@ fn on_done(model: &mut Model, outcome: Outcome) -> Vec<Command> {
             model.models.insert(provider, state);
         }
         Outcome::ClientConfig { provider, result } => {
-            if let Some(Modal::Connect {
-                provider: open,
-                config,
-                selected,
-            }) = &mut model.modal
-                && *open == provider
-            {
-                match result {
-                    Ok(loaded) => {
-                        *selected = 0;
-                        *config = Some(loaded);
-                    }
-                    Err(error) => {
-                        model.modal = None;
-                        model.say(NoticeKind::Error, format!("{provider}: {error}"));
-                    }
-                }
-            }
+            connect_loaded(model, Kind::Provider, provider, result);
         }
         Outcome::Failed { what, error } => {
             model.say(NoticeKind::Error, format!("{what}: {error}"));
         }
     }
     Vec::new()
+}
+
+/// Settings for a harness arrived: show them, if the dialog that asked is
+/// still the one that is open.
+fn connect_loaded(model: &mut Model, of: Kind, name: String, result: Result<ClientConfig, String>) {
+    if let Some(Modal::Connect {
+        kind,
+        provider: open,
+        config,
+        selected,
+    }) = &mut model.modal
+        && *kind == of
+        && *open == name
+    {
+        match result {
+            Ok(loaded) => {
+                *selected = 0;
+                *config = Some(loaded);
+            }
+            Err(error) => {
+                model.modal = None;
+                model.say(NoticeKind::Error, format!("{name}: {error}"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +698,21 @@ fn on_action(model: &mut Model, action: Action) -> Vec<Command> {
         | Action::Top
         | Action::Bottom
         | Action::Select(_) => move_selection(model, &action),
+        Action::TestAll if model.tab == Tab::Mcp => {
+            let names: Vec<String> = model
+                .mcp_servers
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.name.clone())
+                .collect();
+            return names
+                .into_iter()
+                .map(|name| {
+                    model.mcp_tests.insert(name.clone(), McpTestState::Running);
+                    Command::TestMcp(name)
+                })
+                .collect();
+        }
         Action::TestAll => {
             let names: Vec<String> = model
                 .providers
@@ -591,6 +744,7 @@ fn on_action(model: &mut Model, action: Action) -> Vec<Command> {
             Tab::Providers => return on_provider_action(model, action),
             Tab::Clients => return on_client_action(model, action),
             Tab::Approvals => on_approval_action(model, action),
+            Tab::Mcp => return on_mcp_action(model, action),
             _ => {}
         },
     }
@@ -680,6 +834,7 @@ fn on_provider_action(model: &mut Model, action: Action) -> Vec<Command> {
         Action::SetKey => {
             if let Some(provider) = editable_provider(model) {
                 model.modal = Some(Modal::KeyEntry {
+                    kind: Kind::Provider,
                     provider: provider.name,
                     input: SecretText::default(),
                 });
@@ -791,6 +946,7 @@ fn on_provider_action(model: &mut Model, action: Action) -> Vec<Command> {
         Action::Connect | Action::Confirm => {
             if let Some(name) = model.selected_provider().map(|p| p.name.clone()) {
                 model.modal = Some(Modal::Connect {
+                    kind: Kind::Provider,
                     provider: name.clone(),
                     config: None,
                     selected: 0,
@@ -827,6 +983,31 @@ fn on_client_action(model: &mut Model, action: Action) -> Vec<Command> {
                 error: None,
             }));
         }
+        Action::Edit => {
+            if let Some(client) = model.selected_client().cloned() {
+                if client.source == Source::Config {
+                    model.say(
+                        NoticeKind::Error,
+                        format!(
+                            "{} is declared in the gateway's config file; the MCP servers it reaches are set there",
+                            client.name
+                        ),
+                    );
+                } else {
+                    model.modal = Some(Modal::Form(Form {
+                        title: format!("MCP servers for {}", client.name),
+                        fields: vec![Field::text(
+                            GRANTS,
+                            crate::format::grants(&client.mcp),
+                            "names of proxied MCP servers, separated by commas; all for every one, now and later; empty for none",
+                        )],
+                        focus: 0,
+                        purpose: FormPurpose::ClientGrants { name: client.name },
+                        error: None,
+                    }));
+                }
+            }
+        }
         Action::Remove => {
             if let Some(client) = model.selected_client().cloned() {
                 if client.source == Source::Config {
@@ -851,6 +1032,113 @@ fn on_client_action(model: &mut Model, action: Action) -> Vec<Command> {
     Vec::new()
 }
 
+/// The selected MCP server, if it can be changed from here.
+fn editable_mcp_server(model: &mut Model) -> Option<McpServerView> {
+    let server = model.selected_mcp_server()?.clone();
+    if server.source == Source::Config {
+        model.say(
+            NoticeKind::Error,
+            format!(
+                "{} is declared in the gateway's config file and can only be changed there",
+                server.name
+            ),
+        );
+        return None;
+    }
+    Some(server)
+}
+
+fn on_mcp_action(model: &mut Model, action: Action) -> Vec<Command> {
+    match action {
+        Action::Add => {
+            model.modal = Some(Modal::Form(mcp_form(
+                "Add an MCP server".into(),
+                FormPurpose::AddMcpServer,
+                &McpServerSpec::new(""),
+            )));
+        }
+        Action::Edit => {
+            if let Some(server) = editable_mcp_server(model) {
+                model.modal = Some(Modal::Form(mcp_form(
+                    format!("Edit {}", server.name),
+                    FormPurpose::EditMcpServer {
+                        name: server.name.clone(),
+                        original: server.spec.clone(),
+                    },
+                    &server.spec,
+                )));
+            }
+        }
+        Action::Remove => {
+            if let Some(server) = editable_mcp_server(model) {
+                model.modal = Some(Modal::Confirm {
+                    question: format!("Remove the MCP server {}?", server.name),
+                    detail: "Its stored key is deleted with it, and every client key loses its grant of it. Harnesses using it start getting errors at once.".into(),
+                    action: Confirmed::RemoveMcpServer(server.name),
+                });
+            }
+        }
+        Action::SetKey => {
+            if let Some(server) = editable_mcp_server(model) {
+                model.modal = Some(Modal::KeyEntry {
+                    kind: Kind::McpServer,
+                    provider: server.name,
+                    input: SecretText::default(),
+                });
+            }
+        }
+        Action::ClearKey => {
+            if let Some(server) = editable_mcp_server(model) {
+                if server.key.is_none() {
+                    model.say(
+                        NoticeKind::Info,
+                        format!("{} has no stored key", server.name),
+                    );
+                } else {
+                    model.modal = Some(Modal::Confirm {
+                        question: format!("Delete the stored key of {}?", server.name),
+                        detail: "Calls to it go out without a key until a new one is entered."
+                            .into(),
+                        action: Confirmed::ClearMcpKey(server.name),
+                    });
+                }
+            }
+        }
+        Action::ToggleEnabled => {
+            if let Some(server) = editable_mcp_server(model) {
+                let enable = !server.enabled;
+                return vec![Command::UpdateMcpServer {
+                    name: server.name,
+                    update: UpdateMcpServer {
+                        spec: None,
+                        enabled: Some(enable),
+                    },
+                    what: if enable { "enabled" } else { "disabled" },
+                }];
+            }
+        }
+        Action::Test => {
+            if let Some(name) = model.selected_mcp_server().map(|s| s.name.clone()) {
+                model.mcp_tests.insert(name.clone(), McpTestState::Running);
+                return vec![Command::TestMcp(name)];
+            }
+        }
+        Action::Connect | Action::Confirm => {
+            if let Some(name) = model.selected_mcp_server().map(|s| s.name.clone()) {
+                model.modal = Some(Modal::Connect {
+                    kind: Kind::McpServer,
+                    provider: name.clone(),
+                    config: None,
+                    selected: 0,
+                });
+                return vec![Command::McpClientConfig(name)];
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
 // ---------------------------------------------------------------------------
 // Forms
 // ---------------------------------------------------------------------------
@@ -866,6 +1154,132 @@ const BALANCE: &str = "Balance";
 const CURRENCY: &str = "Currency";
 const FIRST_BYTE: &str = "First-byte timeout";
 const IDLE: &str = "Idle timeout";
+const GRANTS: &str = "MCP servers";
+const ADDRESS: &str = "Address";
+const KEY_HEADER: &str = "Key header";
+
+fn mcp_form(title: String, purpose: FormPurpose, spec: &McpServerSpec) -> Form {
+    let secs = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
+    let header = match &spec.auth {
+        None => String::new(),
+        Some(AuthSpec::Named(NamedAuth::Bearer)) => "bearer".into(),
+        Some(AuthSpec::Named(NamedAuth::XApiKey)) => "x-api-key".into(),
+        Some(AuthSpec::Named(NamedAuth::Both)) => "both".into(),
+        Some(AuthSpec::Named(NamedAuth::None)) => "none".into(),
+        Some(AuthSpec::Custom { header, .. }) => header.clone(),
+    };
+    let mut fields = Vec::new();
+    if matches!(purpose, FormPurpose::AddMcpServer) {
+        fields.push(Field::text(
+            NAME,
+            "",
+            "lower-case; harnesses reach the server at /mcp/<name>",
+        ));
+    }
+    fields.extend([
+        Field::text(
+            ADDRESS,
+            &spec.url,
+            "the server's one endpoint, e.g. https://mcp.example.com/mcp",
+        ),
+        Field::text(
+            KEY_HEADER,
+            header,
+            "empty sends Authorization: Bearer; or x-api-key, another header's name, or none",
+        ),
+        Field::text(
+            FIRST_BYTE,
+            secs(spec.first_byte_timeout_secs),
+            "seconds; default 300",
+        ),
+        Field::text(
+            IDLE,
+            secs(spec.idle_timeout_secs),
+            "seconds of silence allowed in an answer; default 300; 0 disables",
+        ),
+    ]);
+    Form {
+        title,
+        fields,
+        focus: 0,
+        purpose,
+        error: None,
+    }
+}
+
+/// Lay an MCP server form over the description it started from, so that
+/// what the form does not show (a scheme before the key) is kept.
+fn mcp_spec_from_form(form: &Form, mut spec: McpServerSpec) -> Result<McpServerSpec, String> {
+    let url = value(form, ADDRESS);
+    if url.is_empty() {
+        return Err("give the server's address".into());
+    }
+    spec.url = url.to_owned();
+    let header = value(form, KEY_HEADER);
+    spec.auth = match header.to_ascii_lowercase().as_str() {
+        "" => None,
+        "bearer" => Some(AuthSpec::Named(NamedAuth::Bearer)),
+        "x-api-key" => Some(AuthSpec::Named(NamedAuth::XApiKey)),
+        "both" => Some(AuthSpec::Named(NamedAuth::Both)),
+        "none" => Some(AuthSpec::Named(NamedAuth::None)),
+        _ => match spec.auth {
+            // The same header as before keeps its scheme.
+            Some(AuthSpec::Custom {
+                header: held,
+                scheme,
+            }) if held.eq_ignore_ascii_case(header) => Some(AuthSpec::Custom {
+                header: held,
+                scheme,
+            }),
+            _ => Some(AuthSpec::Custom {
+                header: header.to_owned(),
+                scheme: None,
+            }),
+        },
+    };
+    spec.first_byte_timeout_secs = seconds(form, FIRST_BYTE)?;
+    spec.idle_timeout_secs = seconds(form, IDLE)?;
+    Ok(spec)
+}
+
+/// A number of seconds from a form, or nothing where the field is empty.
+fn seconds(form: &Form, label: &str) -> Result<Option<f64>, String> {
+    match value(form, label) {
+        "" => Ok(None),
+        text => match text.parse::<f64>() {
+            Ok(v) if v >= 0.0 && v.is_finite() => Ok(Some(v)),
+            _ => Err(format!("{label} must be a number of seconds")),
+        },
+    }
+}
+
+/// The MCP servers a form names, as the gateway takes them.
+fn grants_from_form(model: &Model, form: &Form) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in value(form, GRANTS)
+        .split([',', ' '])
+        .filter(|name| !name.is_empty())
+    {
+        if name == "all" || name == ALL_MCP_SERVERS {
+            return Ok(vec![ALL_MCP_SERVERS.to_owned()]);
+        }
+        if !model.mcp_servers.iter().any(|s| s.name == name) {
+            let known: Vec<&str> = model.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+            return Err(if known.is_empty() {
+                format!("there is no MCP server named {name}; none is registered yet")
+            } else {
+                format!(
+                    "there is no MCP server named {name}; there is: {}",
+                    known.join(", ")
+                )
+            });
+        }
+        if !names.iter().any(|held| held == name) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
 
 fn provider_form(title: String, purpose: FormPurpose, spec: &ProviderSpec) -> Form {
     let url = |surface: &Option<SurfaceSpec>| {
@@ -978,17 +1392,8 @@ fn spec_from_form(form: &Form, mut spec: ProviderSpec) -> Result<ProviderSpec, S
         (None, false) => return Err(format!("{RAW_HEADER} needs a {RAW}")),
         (None, true) => {}
     }
-    let secs = |label: &str| -> Result<Option<f64>, String> {
-        match value(form, label) {
-            "" => Ok(None),
-            text => match text.parse::<f64>() {
-                Ok(v) if v >= 0.0 && v.is_finite() => Ok(Some(v)),
-                _ => Err(format!("{label} must be a number of seconds")),
-            },
-        }
-    };
-    spec.first_byte_timeout_secs = secs(FIRST_BYTE)?;
-    spec.idle_timeout_secs = secs(IDLE)?;
+    spec.first_byte_timeout_secs = seconds(form, FIRST_BYTE)?;
+    spec.idle_timeout_secs = seconds(form, IDLE)?;
     if spec.surfaces().next().is_none() {
         return Err("give at least one base URL".into());
     }
@@ -1002,6 +1407,7 @@ fn new_name(model: &Model, form: &Form) -> Result<String, String> {
     }
     let taken = match form.purpose {
         FormPurpose::AddClient => model.client_list().iter().any(|c| c.name == name),
+        FormPurpose::AddMcpServer => model.mcp_servers.iter().any(|s| s.name == name),
         _ => model.providers.iter().any(|p| p.name == name),
     };
     if taken {
@@ -1063,6 +1469,23 @@ fn submit(model: &Model, form: &Form) -> Result<Command, String> {
                 .parse()
                 .map_err(|_| "choose a role".to_owned())?,
         }),
+        FormPurpose::ClientGrants { name } => Command::SetClientGrants {
+            name: name.clone(),
+            mcp: grants_from_form(model, form)?,
+        },
+        FormPurpose::AddMcpServer => Command::CreateMcpServer(CreateMcpServer {
+            name: new_name(model, form)?,
+            spec: mcp_spec_from_form(form, McpServerSpec::new(""))?,
+            enabled: None,
+        }),
+        FormPurpose::EditMcpServer { name, original } => Command::UpdateMcpServer {
+            name: name.clone(),
+            update: UpdateMcpServer {
+                spec: Some(mcp_spec_from_form(form, original.clone())?),
+                enabled: None,
+            },
+            what: "updated",
+        },
     })
 }
 
@@ -1186,6 +1609,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
             (Some(Modal::Form(form)), Vec::new())
         }
         Modal::KeyEntry {
+            kind,
             provider,
             mut input,
         } => {
@@ -1195,13 +1619,17 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                     model.say(NoticeKind::Error, "no key was entered");
                 }
                 Action::Confirm => {
-                    return (
-                        None,
-                        vec![Command::SetKey {
+                    let command = match kind {
+                        Kind::Provider => Command::SetKey {
                             name: provider,
                             key: input,
-                        }],
-                    );
+                        },
+                        Kind::McpServer => Command::SetMcpKey {
+                            name: provider,
+                            key: input,
+                        },
+                    };
+                    return (None, vec![command]);
                 }
                 Action::Input(c) if !c.is_control() && !c.is_whitespace() => {
                     input.push_str(c.encode_utf8(&mut [0; 4]));
@@ -1219,7 +1647,14 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                 }
                 _ => {}
             }
-            (Some(Modal::KeyEntry { provider, input }), Vec::new())
+            (
+                Some(Modal::KeyEntry {
+                    kind,
+                    provider,
+                    input,
+                }),
+                Vec::new(),
+            )
         }
         Modal::Confirm {
             question,
@@ -1232,6 +1667,8 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
                     Confirmed::ClearKey(name) => Command::ClearKey(name),
                     Confirmed::RemoveClient(name) => Command::RemoveClient(name),
                     Confirmed::WithdrawPending(id) => Command::WithdrawPending(id),
+                    Confirmed::RemoveMcpServer(name) => Command::RemoveMcpServer(name),
+                    Confirmed::ClearMcpKey(name) => Command::ClearMcpKey(name),
                 };
                 (None, vec![command])
             }
@@ -1246,6 +1683,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
             ),
         },
         Modal::Connect {
+            kind,
             provider,
             config,
             selected,
@@ -1260,6 +1698,7 @@ fn in_modal(model: &mut Model, modal: Modal, action: Action) -> (Option<Modal>, 
             };
             (
                 Some(Modal::Connect {
+                    kind,
                     provider,
                     config,
                     selected,

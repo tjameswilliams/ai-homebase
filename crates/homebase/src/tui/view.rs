@@ -3,7 +3,7 @@
 use homebase_api::{ClientConfig, EventKind, PendingState, Role, UsageRow};
 use homebase_app_state::describe::{self, Hint, Tone};
 use homebase_app_state::{
-    FieldKind, Form, Link, Loadable, Modal, Model, NoticeKind, SecretText, Tab, format,
+    FieldKind, Form, Kind, Link, Loadable, Modal, Model, NoticeKind, SecretText, Tab, format,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -58,6 +58,7 @@ fn how_to(hint: Hint) -> &'static str {
             " Press B to enter what its website shows; the gateway then subtracts what it meters."
         }
         Hint::SeeApprovals => ": see the Approvals view (7)",
+        Hint::GrantToClient => " Press e on a key in the Client keys view (3) to grant it.",
     }
 }
 
@@ -90,6 +91,7 @@ pub fn draw(frame: &mut Frame, model: &Model) {
         Tab::Audit => audit(frame, body, model),
         Tab::Status => status(frame, body, model),
         Tab::Approvals => approvals(frame, body, model),
+        Tab::Mcp => mcp_servers(frame, body, model),
     }
     if let Some(note) = &model.notice {
         let style = match note.kind {
@@ -108,10 +110,12 @@ pub fn draw(frame: &mut Frame, model: &Model) {
 }
 
 /// The views by number, as roomy as the window allows: whole titles, then
-/// short ones, then short ones with less space between them.
+/// short ones, then short ones with less space between them, and in the
+/// narrowest window the short titles without their numbers, so that no
+/// view drops off the end.
 fn tab_bar(model: &Model, width: u16) -> Tabs<'static> {
     let waiting = model.waiting();
-    let titles = |short: bool| -> Vec<String> {
+    let titles = |short: bool, numbered: bool| -> Vec<String> {
         Tab::ALL
             .iter()
             .enumerate()
@@ -121,20 +125,30 @@ fn tab_bar(model: &Model, width: u16) -> Tabs<'static> {
                 } else {
                     tab.title()
                 };
-                match tab {
+                let title = match tab {
                     // Something to do: say so wherever the reader is.
-                    Tab::Approvals if waiting > 0 => format!("{} {title} ({waiting})", i + 1),
-                    _ => format!("{} {title}", i + 1),
+                    Tab::Approvals if waiting > 0 => format!("{title} ({waiting})"),
+                    _ => title.to_owned(),
+                };
+                if numbered {
+                    format!("{} {title}", i + 1)
+                } else {
+                    title
                 }
             })
             .collect()
     };
-    let layouts = [(false, " ", " "), (true, " ", " "), (true, "", "  ")];
-    let last = (true, "", " ");
-    let (short, padding, divider) = layouts
+    let layouts = [
+        (false, true, " ", " "),
+        (true, true, " ", " "),
+        (true, true, "", "  "),
+        (true, true, "", " "),
+    ];
+    let last = (true, false, "", " ");
+    let (short, numbered, padding, divider) = layouts
         .into_iter()
-        .find(|(short, padding, divider)| {
-            let titles = titles(*short);
+        .find(|(short, numbered, padding, divider)| {
+            let titles = titles(*short, *numbered);
             let used: usize = titles
                 .iter()
                 .map(|title| title.chars().count() + 2 * padding.len())
@@ -143,7 +157,7 @@ fn tab_bar(model: &Model, width: u16) -> Tabs<'static> {
             used <= usize::from(width)
         })
         .unwrap_or(last);
-    Tabs::new(titles(short))
+    Tabs::new(titles(short, numbered))
         .select(model.tab.index())
         .highlight_style(bold().add_modifier(Modifier::REVERSED))
         .padding(padding, padding)
@@ -457,6 +471,81 @@ fn providers(frame: &mut Frame, area: Rect, model: &Model) {
 }
 
 // ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+fn mcp_servers(frame: &mut Frame, area: Rect, model: &Model) {
+    if model.mcp_servers.is_empty() {
+        let text = describe::no_mcp_servers(model);
+        return message(
+            frame,
+            area,
+            "MCP servers",
+            if model.status.is_none() {
+                text.to_owned()
+            } else {
+                format!("{text} Press a to add one.")
+            },
+        );
+    }
+    let [list, detail] = if area.width >= 120 {
+        Layout::horizontal([Constraint::Length(68), Constraint::Fill(1)]).areas(area)
+    } else {
+        let wanted = model.mcp_servers.len() as u16 + 3;
+        Layout::vertical([
+            Constraint::Length(wanted.min(area.height / 2)),
+            Constraint::Fill(1),
+        ])
+        .areas(area)
+    };
+    let rows = model.mcp_servers.iter().map(|s| {
+        let key = format::mcp_key_summary(s);
+        let key_style = match key.as_str() {
+            "re-enter" => warn(),
+            "none" => dim(),
+            _ => Style::new(),
+        };
+        let (check, tone) = describe::mcp_check_summary(model, &s.name);
+        Row::new([
+            Cell::from(s.name.clone()),
+            if s.enabled {
+                Cell::from("on").style(good())
+            } else {
+                Cell::from("off").style(dim())
+            },
+            Cell::from(key).style(key_style),
+            Cell::from(check).style(style_of(tone)),
+            Cell::from(
+                model
+                    .mcp_stats
+                    .get(&s.name)
+                    .map_or_else(|| "-".to_owned(), |s| s.requests.to_string()),
+            ),
+        ])
+    });
+    table(
+        frame,
+        list,
+        format!("MCP servers ({})", model.mcp_servers.len()),
+        &["Name", "On", "Key", "Check", "Calls"],
+        &[
+            Constraint::Fill(1),
+            Constraint::Length(3),
+            Constraint::Length(8),
+            Constraint::Length(14),
+            Constraint::Length(5),
+        ],
+        rows,
+        model.selected.mcp,
+    );
+    if let Some(server) = model.selected_mcp_server() {
+        let mut sheet = Sheet::new(detail);
+        sheet.lines(&describe::mcp_server(model, server));
+        sheet.draw(frame, detail, &server.name);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Usage
 // ---------------------------------------------------------------------------
 
@@ -645,24 +734,37 @@ fn clients(frame: &mut Frame, area: Rect, model: &Model) {
     }
     let rows = list.iter().map(|c| {
         Row::new([
-            c.name.clone(),
-            c.role.to_string(),
-            format!("{}…", c.prefix),
-            format::source(c.source).to_owned(),
-            format::ago(model.now, c.created_at),
+            Cell::from(c.name.clone()),
+            Cell::from(c.role.to_string()),
+            Cell::from(format!("{}…", c.prefix)),
+            Cell::from(format::source(c.source)),
+            Cell::from(format::ago(model.now, c.created_at)),
+            if c.mcp.is_empty() {
+                Cell::from("-").style(dim())
+            } else {
+                Cell::from(format::grants(&c.mcp))
+            },
         ])
     });
     table(
         frame,
         area,
         format!("Client keys ({})", list.len()),
-        &["Name", "Role", "Key starts", "Kept in", "Created"],
+        &[
+            "Name",
+            "Role",
+            "Key starts",
+            "Kept in",
+            "Created",
+            "MCP servers",
+        ],
         &[
             Constraint::Fill(1),
             Constraint::Length(10),
             Constraint::Length(14),
             Constraint::Length(9),
             Constraint::Length(10),
+            Constraint::Fill(1),
         ],
         rows,
         model.selected.client,
@@ -897,8 +999,12 @@ fn popup(frame: &mut Frame, area: Rect, title: &str, width: u16, height: u16) ->
 fn draw_modal(frame: &mut Frame, area: Rect, model: &Model, modal: &Modal) {
     match modal {
         Modal::Help => {
-            let inner = popup(frame, area, "Keys", 76, keys::HELP.len() as u16 + 2);
-            let lines: Vec<Line> = keys::HELP
+            let help = keys::help(model.tab);
+            // The last line stands apart where the window has a row to spare.
+            let roomy = usize::from(area.height) >= help.len() + 6;
+            let height = help.len() as u16 + if roomy { 4 } else { 3 };
+            let inner = popup(frame, area, "Keys", 76, height);
+            let mut lines: Vec<Line> = help
                 .iter()
                 .map(|(key, what)| match (key.is_empty(), what.is_empty()) {
                     (false, true) => Line::styled(*key, bold()),
@@ -908,11 +1014,19 @@ fn draw_modal(frame: &mut Frame, area: Rect, model: &Model, modal: &Modal) {
                     ]),
                 })
                 .collect();
+            if roomy {
+                lines.push(Line::default());
+            }
+            lines.push(Line::styled(keys::HELP_FOOT, dim()));
             frame.render_widget(Paragraph::new(lines), inner);
         }
         Modal::PickTemplate { selected } => pick_template(frame, area, model, *selected),
         Modal::Form(form) => draw_form(frame, area, form),
-        Modal::KeyEntry { provider, input } => key_entry(frame, area, provider, input),
+        Modal::KeyEntry {
+            kind,
+            provider,
+            input,
+        } => key_entry(frame, area, *kind, provider, input),
         Modal::Confirm {
             question, detail, ..
         } => {
@@ -935,6 +1049,7 @@ fn draw_modal(frame: &mut Frame, area: Rect, model: &Model, modal: &Modal) {
             provider,
             config,
             selected,
+            ..
         } => connect(frame, area, provider, config.as_ref(), *selected),
         Modal::NewClientKey { name, role, key } => new_client_key(frame, area, name, *role, key),
     }
@@ -1052,8 +1167,18 @@ fn draw_form(frame: &mut Frame, area: Rect, form: &Form) {
     frame.render_widget(Paragraph::new(notes).wrap(Wrap { trim: true }), below);
 }
 
-fn key_entry(frame: &mut Frame, area: Rect, provider: &str, input: &SecretText) {
-    let inner = popup(frame, area, &format!("API key for {provider}"), 72, 9);
+fn key_entry(frame: &mut Frame, area: Rect, kind: Kind, provider: &str, input: &SecretText) {
+    let (title, sent_to) = match kind {
+        Kind::Provider => (
+            format!("API key for {provider}"),
+            "this provider's current addresses",
+        ),
+        Kind::McpServer => (
+            format!("Key for the MCP server {provider}"),
+            "this server's current address",
+        ),
+    };
+    let inner = popup(frame, area, &title, 72, 9);
     // The key itself is never drawn: only how much of it there is.
     let dots = input.len().min(usize::from(inner.width.saturating_sub(30)));
     let count = match input.len() {
@@ -1069,7 +1194,9 @@ fn key_entry(frame: &mut Frame, area: Rect, provider: &str, input: &SecretText) 
         ]),
         Line::default(),
         Line::styled(
-            "Paste or type the key, then press enter. It is never displayed, here or anywhere else: the gateway seals it and will only send it to this provider's current addresses.",
+            format!(
+                "Paste or type the key, then press enter. It is never displayed, here or anywhere else: the gateway seals it and will only send it to {sent_to}."
+            ),
             dim(),
         ),
     ];

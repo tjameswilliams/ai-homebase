@@ -1,14 +1,14 @@
 //! The update function, exercised without a gateway or a screen.
 
 use homebase_api::{
-    Anchor, AuthSpec, BalanceKind, BalanceSource, BalanceSpec, BalanceView, Change, ClientView,
-    CreatedClient, EstimateView, Event, EventKind, KeyView, Money, PricingSpec, ProviderSpec,
-    ProviderView, RequestSummary, Role, Source, SurfaceSpec, TemplateView, TestResult, UsageBy,
-    UsageReport, UsageRow,
+    Anchor, AuthSpec, BalanceKind, BalanceSource, BalanceSpec, BalanceView, Change, ClientConfig,
+    ClientView, CreatedClient, EstimateView, Event, EventKind, KeyView, McpServerSpec,
+    McpServerView, Money, NamedAuth, PricingSpec, ProviderSpec, ProviderView, RequestSummary, Role,
+    Snippet, Source, SurfaceSpec, TemplateView, TestResult, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    ACTIVITY_LIMIT, Action, Command, FormPurpose, InputMode, Link, Loadable, Loaded, Modal, Model,
-    Msg, NoticeKind, Outcome, Period, Tab, TestState, update,
+    ACTIVITY_LIMIT, Action, Command, FormPurpose, InputMode, Link, Loadable, Loaded, McpTestState,
+    Modal, Model, Msg, NoticeKind, Outcome, Period, Tab, TestState, describe, update,
 };
 
 const NOW: i64 = 1_798_000_000;
@@ -1002,7 +1002,8 @@ fn change(id: &str, state: homebase_api::PendingState, asked: i64) -> homebase_a
 fn a_change_kept_for_approval_is_shown_where_it_can_be_approved() {
     use homebase_api::PendingState::{Approved, Denied, Pending};
     let mut model = model_with(&["deepseek", "openai"]);
-    assert_eq!(Tab::ALL.len(), 7);
+    // Approvals keeps the number people know it by: what came later is after it.
+    assert_eq!(Tab::ALL.len(), 8);
     assert_eq!(Tab::ALL[6], Tab::Approvals);
 
     // Waiting changes come first, newest first, then what was decided.
@@ -1263,4 +1264,395 @@ fn a_window_fills_fields_whole_and_chooses_by_clicking() {
         model.modal,
         Some(Modal::Connect { selected: 1, .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Proxied MCP servers
+// ---------------------------------------------------------------------------
+
+fn mcp_server(name: &str, source: Source) -> McpServerView {
+    McpServerView {
+        name: name.to_owned(),
+        source,
+        enabled: true,
+        spec: McpServerSpec::new(format!("https://{name}.example/mcp")),
+        has_key: false,
+        key: None,
+        created_at: NOW,
+        updated_at: NOW,
+    }
+}
+
+fn client(name: &str, source: Source, mcp: &[&str]) -> ClientView {
+    ClientView {
+        name: name.to_owned(),
+        role: Role::Inference,
+        source,
+        prefix: "hb_0000".into(),
+        created_at: NOW,
+        mcp: mcp.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
+fn model_with_mcp() -> Model {
+    let mut model = model_with(&["deepseek"]);
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::McpServers(vec![
+            mcp_server("declared", Source::Config),
+            mcp_server("notes", Source::Stored),
+        ])),
+    );
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Clients(vec![
+            client("ci", Source::Config, &[]),
+            client("laptop", Source::Stored, &["notes"]),
+        ])),
+    );
+    act(&mut model, Action::GoTab(Tab::Mcp));
+    model
+}
+
+#[test]
+fn an_mcp_server_is_added_changed_and_removed() {
+    let mut model = model_with_mcp();
+    assert_eq!(Tab::ALL[7], Tab::Mcp);
+
+    // What the config file declares is changed there, but can be checked.
+    for action in [
+        Action::Edit,
+        Action::Remove,
+        Action::SetKey,
+        Action::ClearKey,
+        Action::ToggleEnabled,
+    ] {
+        assert!(act(&mut model, action).is_empty());
+        assert!(model.modal.is_none());
+        assert!(model.notice.take().unwrap().text.contains("config file"));
+    }
+    assert!(matches!(
+        act(&mut model, Action::Test).as_slice(),
+        [Command::TestMcp(name)] if name == "declared"
+    ));
+    assert_eq!(model.mcp_tests["declared"], McpTestState::Running);
+
+    // A new one needs a free name and an address.
+    act(&mut model, Action::Add);
+    type_text(&mut model, "notes");
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    assert_eq!(
+        form(&model).error.as_deref(),
+        Some("the name notes is already in use")
+    );
+    // A provider of the same name is no obstacle: the names are apart.
+    clear_field(&mut model);
+    type_text(&mut model, "deepseek");
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    assert_eq!(
+        form(&model).error.as_deref(),
+        Some("give the server's address")
+    );
+    act(&mut model, Action::NextField);
+    type_text(&mut model, "https://tools.example/mcp");
+    act(&mut model, Action::NextField);
+    type_text(&mut model, "X-Tools-Key");
+    act(&mut model, Action::NextField);
+    type_text(&mut model, "soon");
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    assert_eq!(
+        form(&model).error.as_deref(),
+        Some("First-byte timeout must be a number of seconds")
+    );
+    clear_field(&mut model);
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::CreateMcpServer(create)] = commands.as_slice() else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(create.name, "deepseek");
+    assert_eq!(create.spec.url, "https://tools.example/mcp");
+    assert_eq!(
+        create.spec.auth,
+        Some(AuthSpec::Custom {
+            header: "X-Tools-Key".into(),
+            scheme: None
+        })
+    );
+    assert!(model.modal.is_none());
+
+    // Saved: it is listed in order and selected, with what to do next.
+    let mut saved = mcp_server("deepseek", Source::Stored);
+    saved.spec = create.spec.clone();
+    update(
+        &mut model,
+        Msg::Done(Outcome::McpServerSaved {
+            server: saved,
+            what: "added",
+        }),
+    );
+    let names: Vec<&str> = model.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["declared", "deepseek", "notes"]);
+    assert_eq!(model.selected_mcp_server().unwrap().name, "deepseek");
+    assert!(
+        model
+            .notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Enter its key")
+    );
+
+    // Editing keeps what the form does not show: a scheme before the key.
+    model.mcp_servers[1].spec.auth = Some(AuthSpec::Custom {
+        header: "X-Tools-Key".into(),
+        scheme: Some("Token".into()),
+    });
+    act(&mut model, Action::Edit);
+    assert_eq!(form(&model).fields[1].value, "X-Tools-Key");
+    let commands = act(&mut model, Action::Confirm);
+    let [
+        Command::UpdateMcpServer {
+            name,
+            update: sent,
+            what: "updated",
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(name, "deepseek");
+    assert_eq!(
+        sent.spec.as_ref().unwrap().auth,
+        Some(AuthSpec::Custom {
+            header: "X-Tools-Key".into(),
+            scheme: Some("Token".into())
+        })
+    );
+    // The words a person writes for the usual headers are understood.
+    act(&mut model, Action::Edit);
+    act(&mut model, Action::NextField);
+    clear_field(&mut model);
+    type_text(&mut model, "none");
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::UpdateMcpServer { update: sent, .. }] = commands.as_slice() else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(
+        sent.spec.as_ref().unwrap().auth,
+        Some(AuthSpec::Named(NamedAuth::None))
+    );
+
+    // Its key goes to the MCP server of that name, not the provider.
+    act(&mut model, Action::SetKey);
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    act(&mut model, Action::Paste(" a-key\n".into()));
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::SetMcpKey { name, key }] = commands.as_slice() else {
+        panic!("unexpected commands");
+    };
+    assert_eq!((name.as_str(), key.expose()), ("deepseek", "a-key"));
+    assert!(act(&mut model, Action::ClearKey).is_empty());
+    assert!(model.modal.is_none(), "there is no stored key to delete");
+
+    // Switching, checking, connecting.
+    assert!(matches!(
+        act(&mut model, Action::ToggleEnabled).as_slice(),
+        [Command::UpdateMcpServer { name, update, what: "disabled" }]
+            if name == "deepseek" && update.enabled == Some(false) && update.spec.is_none()
+    ));
+    let commands = act(&mut model, Action::TestAll);
+    assert_eq!(
+        commands.len(),
+        3,
+        "every enabled MCP server, and no provider"
+    );
+    assert!(commands.iter().all(|c| matches!(c, Command::TestMcp(_))));
+    assert!(matches!(
+        act(&mut model, Action::Connect).as_slice(),
+        [Command::McpClientConfig(name)] if name == "deepseek"
+    ));
+    // Settings for the provider of the same name are not these.
+    let config = |title: &str| ClientConfig {
+        provider: "deepseek".into(),
+        gateway_url: "http://127.0.0.1:8787".into(),
+        snippets: vec![Snippet {
+            harness: "claude-code".into(),
+            title: title.into(),
+            language: "sh".into(),
+            content: String::new(),
+        }],
+        notes: Vec::new(),
+    };
+    update(
+        &mut model,
+        Msg::Done(Outcome::ClientConfig {
+            provider: "deepseek".into(),
+            result: Ok(config("for the provider")),
+        }),
+    );
+    assert!(matches!(
+        &model.modal,
+        Some(Modal::Connect { config: None, .. })
+    ));
+    update(
+        &mut model,
+        Msg::Done(Outcome::McpClientConfig {
+            server: "deepseek".into(),
+            result: Ok(config("for the server")),
+        }),
+    );
+    assert!(matches!(
+        &model.modal,
+        Some(Modal::Connect { config: Some(c), .. }) if c.snippets[0].title == "for the server"
+    ));
+    act(&mut model, Action::Cancel);
+
+    // Removing asks first; when it is gone, so is what was known of it.
+    act(&mut model, Action::Remove);
+    assert!(matches!(
+        &model.modal,
+        Some(Modal::Confirm { question, .. }) if question == "Remove the MCP server deepseek?"
+    ));
+    assert!(matches!(
+        act(&mut model, Action::Confirm).as_slice(),
+        [Command::RemoveMcpServer(name)] if name == "deepseek"
+    ));
+    let commands = update(
+        &mut model,
+        Msg::Done(Outcome::McpServerRemoved("deepseek".into())),
+    );
+    assert!(matches!(commands.as_slice(), [Command::LoadClients]));
+    assert!(!model.mcp_tests.contains_key("deepseek"));
+    assert_eq!(model.mcp_servers.len(), 2);
+    // The provider of that name is untouched throughout.
+    assert_eq!(model.providers.len(), 1);
+}
+
+#[test]
+fn a_client_key_is_granted_mcp_servers() {
+    let mut model = model_with_mcp();
+    act(&mut model, Action::GoTab(Tab::Clients));
+
+    // A key the config file declares has its grants there.
+    assert!(act(&mut model, Action::Edit).is_empty());
+    assert!(model.modal.is_none());
+    assert!(model.notice.take().unwrap().text.contains("config file"));
+
+    act(&mut model, Action::Down);
+    act(&mut model, Action::Edit);
+    assert_eq!(form(&model).fields[0].value, "notes");
+    // A name that is not a server is more likely a slip than a plan.
+    type_text(&mut model, " nots");
+    assert!(act(&mut model, Action::Confirm).is_empty());
+    assert_eq!(
+        form(&model).error.as_deref(),
+        Some("there is no MCP server named nots; there is: declared, notes")
+    );
+    // Commas, spaces and repeats are all the same list.
+    clear_field(&mut model);
+    type_text(&mut model, "notes,declared  notes");
+    let commands = act(&mut model, Action::Confirm);
+    let [Command::SetClientGrants { name, mcp }] = commands.as_slice() else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(
+        (name.as_str(), mcp.as_slice()),
+        ("laptop", &["notes".to_owned(), "declared".to_owned()][..])
+    );
+
+    // `all` is every server, now and later; it is shown as written.
+    act(&mut model, Action::Edit);
+    clear_field(&mut model);
+    type_text(&mut model, "notes, all");
+    let commands = act(&mut model, Action::Confirm);
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::SetClientGrants { mcp, .. }] if mcp.as_slice() == ["*"]
+    ));
+    let commands = update(
+        &mut model,
+        Msg::Done(Outcome::ClientGranted(client(
+            "laptop",
+            Source::Stored,
+            &["*"],
+        ))),
+    );
+    assert!(matches!(commands.as_slice(), [Command::LoadClients]));
+    assert_eq!(
+        model.notice.as_ref().unwrap().text,
+        "client key laptop reaches: all"
+    );
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Clients(vec![
+            client("ci", Source::Config, &[]),
+            client("laptop", Source::Stored, &["*"]),
+        ])),
+    );
+    act(&mut model, Action::Edit);
+    assert_eq!(form(&model).fields[0].value, "all");
+    // Empty takes every grant away.
+    clear_field(&mut model);
+    assert!(matches!(
+        act(&mut model, Action::Confirm).as_slice(),
+        [Command::SetClientGrants { mcp, .. }] if mcp.is_empty()
+    ));
+
+    // The server's own view says who reaches it.
+    let notes = model.mcp_servers[1].clone();
+    let sheet = describe::mcp_server(&model, &notes).plain();
+    assert!(
+        sheet.contains("Reached by: the client key laptop"),
+        "{sheet}"
+    );
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::Clients(vec![client("ci", Source::Config, &[])])),
+    );
+    let sheet = describe::mcp_server(&model, &notes).plain();
+    assert!(
+        sheet.contains("no client key: nothing can call it yet"),
+        "{sheet}"
+    );
+}
+
+#[test]
+fn calls_to_an_mcp_server_are_counted_apart_from_a_providers() {
+    let mut model = model_with_mcp();
+    let mut call = request(1, "notes", 200, true);
+    let EventKind::RequestFinished(summary) = &mut call.kind else {
+        unreachable!()
+    };
+    summary.surface = "mcp".into();
+    assert!(update(&mut model, Msg::Event(call)).is_empty());
+    assert_eq!(model.mcp_stats["notes"].requests, 1);
+    assert!(model.stats.is_empty());
+    // It moved no usage figure and no balance, so nothing is read again.
+    assert!(!model.unsettled);
+    update(&mut model, Msg::Event(request(2, "deepseek", 200, true)));
+    assert_eq!(model.stats["deepseek"].requests, 1);
+    assert!(model.unsettled);
+
+    // A change to a server reloads the servers and the keys that reach them.
+    let commands = update(
+        &mut model,
+        Msg::Event(Event {
+            seq: 3,
+            ts_ms: 0,
+            kind: EventKind::McpServerChanged {
+                name: "notes".into(),
+                change: Change::Removed,
+            },
+        }),
+    );
+    assert!(matches!(
+        commands.as_slice(),
+        [
+            Command::LoadMcpServers,
+            Command::LoadClients,
+            Command::LoadStatus,
+            Command::LoadAudit
+        ]
+    ));
+    assert!(model.mcp_stats.is_empty());
 }

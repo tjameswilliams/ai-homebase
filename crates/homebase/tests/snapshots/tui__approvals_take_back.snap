@@ -3,7 +3,7 @@ source: crates/homebase/tests/tui.rs
 expression: "render(&model, 100, 26)"
 ---
 " homebase  unix:/run/homebase/homebase.sock  gateway 0.1.0                                     live "
-" 1 Providers   2 Usage   3 Client keys   4 Activity   5 Audit log   6 Status   7 Approvals (1)      "
+" 1 Providers   2 Usage   3 Keys   4 Activity   5 Audit   6 Status   7 Approvals (1)   8 MCP         "
 "┌ Approvals (1 waiting) ───────────────────────────────────────────────────────────────────────────┐"
 "│  State     Change                                                    Asked for by       When     │"
 "│> waiting   Change where the provider "openai" sends requests         client:agent (mcp) 4m ago   │"

@@ -7,12 +7,12 @@
 //! how to act on a line in its own terms ([`Hint`]).
 
 use homebase_api::{
-    AuditEntry, BalanceSource, Money, PendingChange, PendingState, ProviderView, RequestSummary,
-    UsageReport, UsageRow,
+    ALL_MCP_SERVERS, AuditEntry, BalanceSource, McpServerView, Money, PendingChange, PendingState,
+    ProviderView, RequestSummary, UsageReport, UsageRow,
 };
 
 use crate::format;
-use crate::model::{Link, Model, ModelsState, TestState};
+use crate::model::{Link, Loadable, McpTestState, Model, ModelsState, TestState};
 
 /// How much a piece of text matters, for an interface to colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub enum Hint {
     EnterStartingBalance,
     /// Look at the changes waiting for approval.
     SeeApprovals,
+    /// Say which client keys may reach an MCP server.
+    GrantToClient,
 }
 
 /// One line of a sheet of facts.
@@ -482,6 +484,168 @@ pub fn provider(model: &Model, p: &ProviderView) -> Lines {
 }
 
 // ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+/// The last check of an MCP server, for a list.
+pub fn mcp_check_summary(model: &Model, name: &str) -> (String, Tone) {
+    match model.mcp_tests.get(name) {
+        None => ("-".into(), Tone::Dim),
+        Some(McpTestState::Running) => ("checking…".into(), Tone::Warn),
+        Some(McpTestState::Done { result, .. }) if result.ok => (
+            match result.tools {
+                Some(tools) => format!("ok {tools} tools"),
+                None => "ok".into(),
+            },
+            Tone::Good,
+        ),
+        Some(McpTestState::Done { .. }) => ("failed".into(), Tone::Bad),
+        Some(McpTestState::Failed { .. }) => ("error".into(), Tone::Bad),
+    }
+}
+
+/// What to say where no MCP server is registered.
+pub fn no_mcp_servers(model: &Model) -> &'static str {
+    if model.status.is_none() {
+        "Loading…"
+    } else {
+        "No MCP servers yet. One registered here is a remote MCP server that takes a fixed key: the gateway holds the key, and harnesses reach the server at /mcp/<name> with a client key that was granted it. Servers that sign each person in with OAuth stay configured in each harness."
+    }
+}
+
+/// All that is known about one proxied MCP server.
+pub fn mcp_server(model: &Model, s: &McpServerView) -> Lines {
+    let mut sheet = Lines::default();
+    sheet.styled(
+        "State",
+        format!(
+            "{} · kept in the {}",
+            if s.enabled {
+                "switched on"
+            } else {
+                "switched off"
+            },
+            format::source(s.source)
+        ),
+        if s.enabled { Tone::Plain } else { Tone::Warn },
+    );
+    sheet.row("Clients use", format!("/mcp/{}", s.name));
+    sheet.row("Address", &s.spec.url);
+    sheet.row("Key header", format::key_header(s.spec.auth.as_ref()));
+    match &s.key {
+        Some(key) => {
+            sheet.row(
+                "Key",
+                format!(
+                    "ends in {} · fingerprint {} · stored {}",
+                    if key.hint.is_empty() { "?" } else { &key.hint },
+                    key.fingerprint,
+                    format::ago(model.now, key.set_at)
+                ),
+            );
+            if !key.origins.is_empty() {
+                sheet.row("", format!("sent only to {}", key.origins.join(", ")));
+            }
+            if !key.unbound_surfaces.is_empty() {
+                sheet.hinted(
+                    "",
+                    "NOT sent: the address changed after the key was entered.",
+                    Tone::Warn,
+                    Hint::EnterKeyAgain,
+                );
+            }
+        }
+        None if s.has_key => sheet.row("Key", "set in the gateway's config file"),
+        None => sheet.hinted("Key", "none stored", Tone::Dim, Hint::EnterKey),
+    }
+    // Who may call it. A key reaches a server only if it was granted it.
+    match &model.clients {
+        Loadable::Ready(clients) => {
+            let granted: Vec<&str> = clients
+                .iter()
+                .filter(|c| c.mcp.iter().any(|g| g == &s.name || g == ALL_MCP_SERVERS))
+                .map(|c| c.name.as_str())
+                .collect();
+            if granted.is_empty() {
+                sheet.hinted(
+                    "Reached by",
+                    "no client key: nothing can call it yet.",
+                    Tone::Warn,
+                    Hint::GrantToClient,
+                );
+            } else {
+                sheet.row(
+                    "Reached by",
+                    format!(
+                        "{} {}",
+                        if granted.len() == 1 {
+                            "the client key"
+                        } else {
+                            "the client keys"
+                        },
+                        granted.join(", ")
+                    ),
+                );
+            }
+        }
+        Loadable::Loading | Loadable::Forbidden(_) => {}
+    }
+    let mut timeouts = Vec::new();
+    if let Some(secs) = s.spec.connect_timeout_secs {
+        timeouts.push(format!("connect {secs} s"));
+    }
+    if let Some(secs) = s.spec.first_byte_timeout_secs {
+        timeouts.push(format!("first byte {secs} s"));
+    }
+    if let Some(secs) = s.spec.idle_timeout_secs {
+        timeouts.push(format!("idle {secs} s"));
+    }
+    if !timeouts.is_empty() {
+        sheet.row("Timeouts", timeouts.join(" · "));
+    }
+    match model.mcp_tests.get(&s.name) {
+        None => {}
+        Some(McpTestState::Running) => sheet.styled("Check", "checking…", Tone::Warn),
+        Some(McpTestState::Done { result, at }) => {
+            let mut parts = vec![if result.ok { "ok" } else { "failed" }.to_owned()];
+            if let Some(tools) = result.tools {
+                parts.push(format!("{tools} tools"));
+            }
+            if let Some(implementation) = &result.implementation {
+                parts.push(implementation.clone());
+            }
+            if let Some(protocol) = &result.protocol {
+                parts.push(format!("protocol {protocol}"));
+            }
+            parts.push(format::millis(result.latency_ms));
+            parts.push(format::ago(model.now, *at));
+            sheet.styled(
+                "Check",
+                parts.join(" · "),
+                if result.ok { Tone::Good } else { Tone::Bad },
+            );
+            if let Some(error) = &result.error {
+                sheet.styled("", error, Tone::Bad);
+            }
+        }
+        Some(McpTestState::Failed { error, .. }) => sheet.styled("Check", error, Tone::Bad),
+    }
+    if let Some(stats) = model.mcp_stats.get(&s.name) {
+        sheet.row(
+            "Traffic",
+            format!(
+                "{} calls ({} failed) · {} · last took {}",
+                stats.requests,
+                stats.failed,
+                format::bytes(stats.bytes),
+                format::millis(stats.last_ms)
+            ),
+        );
+    }
+    sheet
+}
+
+// ---------------------------------------------------------------------------
 // Usage
 // ---------------------------------------------------------------------------
 
@@ -626,6 +790,15 @@ pub fn status(model: &Model) -> Option<Lines> {
             status.providers, status.providers_enabled
         ),
     );
+    if status.mcp_servers > 0 {
+        sheet.row(
+            "MCP servers",
+            format!(
+                "{} ({} switched on)",
+                status.mcp_servers, status.mcp_servers_enabled
+            ),
+        );
+    }
     sheet.row("Client keys", status.clients.to_string());
     if status.open_access {
         sheet.styled(
@@ -692,6 +865,26 @@ pub fn status(model: &Model) -> Option<Lines> {
             Tone::Warn,
         );
     }
+    let unbound: Vec<&str> = model
+        .mcp_servers
+        .iter()
+        .filter(|s| {
+            s.key
+                .as_ref()
+                .is_some_and(|k| !k.unbound_surfaces.is_empty())
+        })
+        .map(|s| s.name.as_str())
+        .collect();
+    if !unbound.is_empty() {
+        sheet.gap();
+        sheet.text(
+            format!(
+                "The stored key of the MCP server {} is not being sent, because its address changed after the key was entered. Enter the key again on the MCP servers view.",
+                unbound.join(", ")
+            ),
+            Tone::Warn,
+        );
+    }
     Some(sheet)
 }
 
@@ -707,7 +900,7 @@ pub fn no_changes(model: &Model) -> &'static str {
             "Approvals are off: no passkey is enrolled, so every change is applied at once. To have sensitive changes wait for one, run `homebase passkey add <name>` on the machine the gateway runs on."
         }
         Some(_) => {
-            "Nothing is waiting. A change to where a provider sends requests, a replaced or deleted key, a removed provider, a new admin client key or a passkey change appears here, with the page to approve it on."
+            "Nothing is waiting. A change to where a provider sends requests, a replaced or deleted key, a removed provider, a new MCP server or a grant of one, a new admin client key or a passkey change appears here, with the page to approve it on."
         }
     }
 }
