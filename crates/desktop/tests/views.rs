@@ -189,6 +189,11 @@ fn sample() -> Model {
             prefix: "hb_52ab".into(),
             created_at: NOW - 86_400 * 40,
             mcp: Vec::new(),
+            allow: vec!["*".into()],
+            disabled: false,
+            expires_at: None,
+            note: None,
+            last_used_at: None,
         },
         ClientView {
             name: "macbook".into(),
@@ -197,6 +202,11 @@ fn sample() -> Model {
             prefix: "hb_c0de".into(),
             created_at: NOW - 3 * 3600,
             mcp: vec!["notes".into()],
+            allow: vec!["*".into()],
+            disabled: false,
+            expires_at: None,
+            note: None,
+            last_used_at: None,
         },
     ]);
     // One MCP server in use, and one the config file declares.

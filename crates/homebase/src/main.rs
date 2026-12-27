@@ -14,7 +14,7 @@ use homebase::{Config, lifecycle, paths, server, service};
 use homebase_api::{
     AddPasskey, AskPage, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind,
     PendingChange, PendingState, ProviderSpec, ProviderView, Role, Source, SurfaceSpec,
-    UpdateProvider,
+    UpdateClient, UpdateProvider,
 };
 use homebase_client::{Client, Endpoint};
 
@@ -315,9 +315,52 @@ enum ClientCmd {
         /// Proxied MCP servers the key may reach, or `all`
         #[arg(long, value_name = "SERVER", value_delimiter = ',')]
         mcp: Vec<String>,
+        /// What the key may send inference to: a provider, or
+        /// <provider>/<model>, where * in the model stands for any run of
+        /// characters. Repeat it, or separate rules with commas. Without
+        /// it the key reaches every provider and model.
+        #[arg(long, value_name = "RULE", value_delimiter = ',')]
+        allow: Vec<String>,
+        /// When the key stops working: 12h, 30d, a date (UTC) or Unix seconds
+        #[arg(long, value_name = "WHEN")]
+        expires: Option<String>,
+        /// Whose key it is, or what it is for
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
     },
+    /// Show one client key: what it may reach, its state and when it was used
+    Show { name: String },
     /// Revoke a client key
     Remove { name: String },
+    /// Show or change the providers and models a client key may use
+    ///
+    /// A rule is a provider, for every model there, or <provider>/<model>,
+    /// where * in the model stands for any run of characters: openai/gpt-5*.
+    /// `all` is every provider and model, including providers added later.
+    /// A key reaches only what a rule names. With a rule for some of a
+    /// provider's models, the gateway reads each request the key sends to
+    /// that provider before forwarding it, to find the model.
+    Scope {
+        client: String,
+        /// Add rules
+        #[arg(long, value_name = "RULE", value_delimiter = ',')]
+        add: Vec<String>,
+        /// Take rules away, written as `homebase client scope <client>` shows them
+        #[arg(long, value_name = "RULE", value_delimiter = ',')]
+        remove: Vec<String>,
+    },
+    /// Switch a client key off: it is refused until it is enabled again
+    Disable { name: String },
+    /// Switch a client key back on
+    Enable { name: String },
+    /// Set when a client key stops working
+    Expire {
+        name: String,
+        /// 12h, 30d, a date (UTC), Unix seconds, or `never`
+        when: String,
+    },
+    /// Set a client key's note, or remove it by giving none
+    Note { name: String, text: Option<String> },
     /// Let a client key reach proxied MCP servers (see `homebase mcp list`)
     ///
     /// Calls made with the key then use the server's stored key. `all`
@@ -908,6 +951,7 @@ async fn provider(cli: &Cli, command: ProviderCmd) -> Result<()> {
 
 async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
     let client = connect(cli)?;
+    let now = ledger_cli::unix_now();
     match command {
         ClientCmd::List => {
             let clients = client.clients().await?;
@@ -934,17 +978,51 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                         } else {
                             when(c.created_at)
                         },
+                        key_state(c, now),
+                        scope_in_words(&c.allow),
                         grants_in_words(&c.mcp),
                     ]
                 })
                 .collect();
-            table(&["NAME", "ROLE", "KEY", "CREATED", "MCP SERVERS"], &rows);
+            table(
+                &[
+                    "NAME",
+                    "ROLE",
+                    "KEY",
+                    "CREATED",
+                    "STATE",
+                    "MAY USE",
+                    "MCP SERVERS",
+                ],
+                &rows,
+            );
         }
-        ClientCmd::Add { name, role, mcp } => {
+        ClientCmd::Show { name } => {
+            let view = one_client(&client, &name).await?;
+            if cli.json {
+                return print_json(&view);
+            }
+            show_client(&view, now);
+        }
+        ClientCmd::Add {
+            name,
+            role,
+            mcp,
+            allow,
+            expires,
+            note,
+        } => {
+            let expires_at = expires
+                .as_deref()
+                .map(|text| ledger_cli::ahead(text, now).context("--expires"))
+                .transpose()?;
             let mut created = client
                 .create_client(&CreateClient {
                     name: name.clone(),
                     role,
+                    allow: (!allow.is_empty()).then(|| scope_rules(&allow)),
+                    expires_at,
+                    note,
                 })
                 .await?;
             // The key exists from here on, so it is printed before anything
@@ -959,6 +1037,15 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                 eprintln!(
                     "\nGive it to a client as HOMEBASE_CLIENT_KEY, or wherever it asks for an API key."
                 );
+            }
+            if !cli.json {
+                eprintln!(
+                    "\nIt may send inference to: {}",
+                    scope_in_words(&created.client.allow)
+                );
+                if let Some(at) = created.client.expires_at {
+                    eprintln!("It stops working: {}", when(at));
+                }
             }
             if !mcp.is_empty() {
                 let granted = client.set_client_grants(&name, &grant_names(&mcp)).await;
@@ -1014,8 +1101,171 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
             mcp.retain(|server| !taken.contains(server));
             show_grants(cli, &client.set_client_grants(&name, &mcp).await?)?;
         }
+        ClientCmd::Scope {
+            client: name,
+            add,
+            remove,
+        } => {
+            let mut view = one_client(&client, &name).await?;
+            if !add.is_empty() || !remove.is_empty() {
+                let mut allow = view.allow.clone();
+                let taken = scope_rules(&remove);
+                if let Some(missing) = taken.iter().find(|rule| !allow.contains(rule)) {
+                    bail!(
+                        "{name} has no rule {missing:?}; it may use: {}",
+                        scope_in_words(&allow)
+                    );
+                }
+                allow.retain(|rule| !taken.contains(rule));
+                allow.extend(scope_rules(&add));
+                view = client
+                    .update_client(
+                        &name,
+                        &UpdateClient {
+                            allow: Some(allow),
+                            ..UpdateClient::default()
+                        },
+                    )
+                    .await?;
+            }
+            if cli.json {
+                return print_json(&view);
+            }
+            println!("{} may use: {}", view.name, scope_in_words(&view.allow));
+        }
+        ClientCmd::Disable { name } => switch_client(cli, &client, &name, true).await?,
+        ClientCmd::Enable { name } => switch_client(cli, &client, &name, false).await?,
+        ClientCmd::Expire { name, when: text } => {
+            let expires_at = match text.trim() {
+                "never" => None,
+                text => Some(ledger_cli::ahead(text, now)?),
+            };
+            let view = client
+                .update_client(
+                    &name,
+                    &UpdateClient {
+                        expires_at: Some(expires_at),
+                        ..UpdateClient::default()
+                    },
+                )
+                .await?;
+            if cli.json {
+                return print_json(&view);
+            }
+            match view.expires_at {
+                Some(at) => println!("{} stops working {}", view.name, when(at)),
+                None => println!("{} does not expire", view.name),
+            }
+        }
+        ClientCmd::Note { name, text } => {
+            let view = client
+                .update_client(
+                    &name,
+                    &UpdateClient {
+                        note: Some(text),
+                        ..UpdateClient::default()
+                    },
+                )
+                .await?;
+            if cli.json {
+                return print_json(&view);
+            }
+            match &view.note {
+                Some(note) => println!("{}: {note}", view.name),
+                None => println!("{} has no note", view.name),
+            }
+        }
     }
     Ok(())
+}
+
+/// Switch a client key off or on, and say which it is now.
+async fn switch_client(cli: &Cli, client: &Client, name: &str, disabled: bool) -> Result<()> {
+    let view = client
+        .update_client(
+            name,
+            &UpdateClient {
+                disabled: Some(disabled),
+                ..UpdateClient::default()
+            },
+        )
+        .await?;
+    if cli.json {
+        return print_json(&view);
+    }
+    println!(
+        "{} is switched {}",
+        view.name,
+        if view.disabled { "off" } else { "on" }
+    );
+    Ok(())
+}
+
+/// Rules as typed, with `all` turned into the rule that means everything.
+fn scope_rules(rules: &[String]) -> Vec<String> {
+    rules
+        .iter()
+        .map(|rule| match rule.as_str() {
+            "all" => homebase_api::ALL_PROVIDERS.to_owned(),
+            other => other.to_owned(),
+        })
+        .collect()
+}
+
+fn scope_in_words(allow: &[String]) -> String {
+    if allow.iter().any(|rule| rule == homebase_api::ALL_PROVIDERS) {
+        "all".to_owned()
+    } else if allow.is_empty() {
+        "-".to_owned()
+    } else {
+        allow.join(", ")
+    }
+}
+
+/// Whether a key works now, in a word or two.
+fn key_state(client: &homebase_api::ClientView, now: i64) -> String {
+    if client.disabled {
+        "off".to_owned()
+    } else if client.expired(now) {
+        "expired".to_owned()
+    } else if let Some(at) = client.expires_at {
+        format!("until {}", when(at))
+    } else {
+        "on".to_owned()
+    }
+}
+
+async fn one_client(client: &Client, name: &str) -> Result<homebase_api::ClientView> {
+    client
+        .clients()
+        .await?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| anyhow!("there is no client key {name:?}"))
+}
+
+fn show_client(view: &homebase_api::ClientView, now: i64) {
+    let or_dash = |at: Option<i64>| at.map(when).unwrap_or_else(|| "-".to_owned());
+    println!("{}", view.name);
+    println!("  role:         {}", view.role);
+    println!(
+        "  key:          {}",
+        if view.prefix.is_empty() {
+            "from the config file".to_owned()
+        } else {
+            format!("{}...", view.prefix)
+        }
+    );
+    println!("  state:        {}", key_state(view, now));
+    println!("  may use:      {}", scope_in_words(&view.allow));
+    println!("  MCP servers:  {}", grants_in_words(&view.mcp));
+    println!(
+        "  created:      {}",
+        or_dash((view.created_at != 0).then_some(view.created_at))
+    );
+    println!("  expires:      {}", or_dash(view.expires_at));
+    println!("  last used:    {}", or_dash(view.last_used_at));
+    println!("  note:         {}", view.note.as_deref().unwrap_or("-"));
 }
 
 /// Server names as typed, with `all` turned into the name that means it.

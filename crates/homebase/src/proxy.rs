@@ -13,6 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Status
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
+use crate::admit;
 use crate::asked::{self, Endpoint, Watched};
 use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
@@ -20,6 +21,7 @@ use crate::gateway::{Gateway, ProviderEntry, Snapshot};
 use crate::mcp;
 use crate::route::{self, Route, RouteError, SurfaceKind};
 use crate::rpc;
+use crate::scope::Access;
 use crate::secret::Secret;
 use crate::session::{self, Tapped};
 use crate::unified;
@@ -85,7 +87,7 @@ pub(crate) fn gateway_error(
     resp
 }
 
-fn is_upgrade(headers: &HeaderMap) -> bool {
+pub(crate) fn is_upgrade(headers: &HeaderMap) -> bool {
     headers.contains_key(UPGRADE)
         && headers
             .get_all(CONNECTION)
@@ -340,6 +342,9 @@ async fn handle_mcp(
             )
         };
     };
+    if let Some(why) = client.unusable(crate::store::now()) {
+        return gateway_error(StatusCode::UNAUTHORIZED, why.kind(), why.message());
+    }
     let (name, below) = rest.split_once('/').unwrap_or((rest, ""));
     // The grant is checked before the name, so a key learns nothing about
     // servers it was not given.
@@ -506,9 +511,13 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         return handle_mcp(gateway, snapshot, req, &rest).await;
     }
 
-    let client_name = match snapshot.find_client(req.headers()) {
-        Some(client) => client.name.clone(),
-        None if snapshot.open_access && !came_through_a_proxy(req.headers()) => "-".to_owned(),
+    // Keyless access, where it exists, has no key to limit: `None`.
+    let client = match snapshot.find_client(req.headers()) {
+        Some(client) => match client.unusable(crate::store::now()) {
+            Some(why) => return gateway_error(StatusCode::UNAUTHORIZED, why.kind(), why.message()),
+            None => Some(client),
+        },
+        None if snapshot.open_access && !came_through_a_proxy(req.headers()) => None,
         None if presented_key(req.headers()).is_some() => {
             return gateway_error(
                 StatusCode::UNAUTHORIZED,
@@ -524,12 +533,14 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
             );
         }
     };
+    let client_name = client.map_or_else(|| "-".to_owned(), |client| client.name.clone());
+    let scope = client.map(|client| &client.scope);
 
     // The address for all providers: find the one this request means, and
     // carry on as if it had been sent there.
     if let Some(tail) = unified_tail(req.uri().path()) {
         let tail = tail.to_owned();
-        req = match unified::prepare(&gateway, &snapshot, req, &tail).await {
+        req = match unified::prepare(&gateway, &snapshot, scope, req, &tail).await {
             Ok(req) => req,
             Err(answer) => return answer,
         };
@@ -538,6 +549,23 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     let path = req.uri().path();
     let trimmed = path.strip_prefix('/').unwrap_or(path);
     let (name, tail) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    // What the key may reach is asked before whether the provider exists,
+    // so a key learns nothing here about providers it was not given.
+    let access = scope.map_or(Access::Every, |scope| scope.access(name));
+    if access == Access::Refused {
+        if snapshot.providers.contains_key(name) {
+            gateway.note_refused_request(
+                &client_name,
+                name,
+                "the client key may not reach this provider",
+            );
+        }
+        return gateway_error(
+            StatusCode::FORBIDDEN,
+            "provider_not_granted",
+            "this client key may not send requests to that provider; an administrator allows it with: homebase client scope <client> --add <provider>",
+        );
+    }
     let Some(entry) = snapshot.providers.get(name).cloned() else {
         return gateway_error(
             StatusCode::NOT_FOUND,
@@ -569,6 +597,25 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     let method = req.method().clone();
     // Some requests are the only place that says what was asked for.
     let endpoint = asked::endpoint(surface_kind, &method, tail);
+
+    // A key that may use only some of this provider's models: read the
+    // request first, and forward it only if it is for one of them. Every
+    // other request goes on unread.
+    if let Access::Matching(patterns) = access {
+        req = match admit::admit(patterns, surface_kind, &log_path[1..], req).await {
+            Ok(req) => req,
+            Err(refusal) => {
+                if let admit::Refusal::NotGranted(model) = &refusal {
+                    gateway.note_refused_request(
+                        &client_name,
+                        &provider_name,
+                        &format!("the client key may not use the model {model:?}"),
+                    );
+                }
+                return refusal.answer();
+            }
+        };
+    }
 
     let upgrade = is_upgrade(req.headers())
         .then(|| req.headers().get(UPGRADE).cloned())

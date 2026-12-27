@@ -1468,6 +1468,7 @@ fn submit(model: &Model, form: &Form) -> Result<Command, String> {
             role: value(form, ROLE)
                 .parse()
                 .map_err(|_| "choose a role".to_owned())?,
+            ..CreateClient::default()
         }),
         FormPurpose::ClientGrants { name } => Command::SetClientGrants {
             name: name.clone(),

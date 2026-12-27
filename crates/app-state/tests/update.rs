@@ -401,6 +401,11 @@ fn a_client_key_is_created_shown_once_and_removed() {
         prefix: "hb_1234".into(),
         created_at: NOW,
         mcp: Vec::new(),
+        allow: vec!["*".into()],
+        disabled: false,
+        expires_at: None,
+        note: None,
+        last_used_at: None,
     };
     let commands = update(
         &mut model,
@@ -1291,6 +1296,11 @@ fn client(name: &str, source: Source, mcp: &[&str]) -> ClientView {
         prefix: "hb_0000".into(),
         created_at: NOW,
         mcp: mcp.iter().map(|s| (*s).to_owned()).collect(),
+        allow: vec!["*".into()],
+        disabled: false,
+        expires_at: None,
+        note: None,
+        last_used_at: None,
     }
 }
 

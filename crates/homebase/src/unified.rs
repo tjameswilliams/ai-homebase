@@ -28,6 +28,7 @@ use serde_json::value::RawValue;
 use crate::form::{FormError, Kind, kind, model_field};
 use crate::gateway::{Gateway, Snapshot};
 use crate::proxy::gateway_error;
+use crate::scope::{Access, Scope};
 
 /// The path segment this address lives under. It is a reserved provider name.
 pub const PREFIX: &str = "v1";
@@ -46,8 +47,9 @@ fn split<'a>(snapshot: &Snapshot, model: &'a str) -> Option<(&'a str, &'a str)> 
     (!rest.is_empty() && snapshot.providers.contains_key(provider)).then_some((provider, rest))
 }
 
-/// The members of a JSON object, in order, each value kept as written.
-struct Members<'a>(Vec<(String, &'a RawValue)>);
+/// The members of a JSON object, in order, each value kept as written. A
+/// name is kept as it reads once its escapes are undone.
+pub(crate) struct Members<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de> serde::Deserialize<'de> for Members<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -158,16 +160,20 @@ fn unknown_model(model: &str) -> Response<Body> {
 }
 
 /// Turn a request for `/v1/<tail>` into the same request for one provider's
-/// `/<provider>/v1/<tail>`, or answer it here.
+/// `/<provider>/v1/<tail>`, or answer it here. `scope` is what the caller's
+/// key may reach, when it has a key: the list of models is the gateway's
+/// own answer, so it shows such a caller only those. Whether a request is
+/// let through is decided where every request is, once it has a provider.
 pub(crate) async fn prepare(
     gateway: &Arc<Gateway>,
     snapshot: &Snapshot,
+    scope: Option<&Scope>,
     req: Request<Body>,
     tail: &str,
 ) -> Result<Request<Body>, Response<Body>> {
     let tail = tail.trim_end_matches('/');
     if tail == "models" && req.method() == Method::GET {
-        return Err(list_models(gateway, snapshot).await);
+        return Err(list_models(gateway, snapshot, scope).await);
     }
     // One model: GET /v1/models/<provider>/<model>.
     if let Some(model) = tail.strip_prefix("models/") {
@@ -253,8 +259,15 @@ pub(crate) async fn prepare(
 ///
 /// The answer carries the fields of both the OpenAI and the Anthropic model
 /// list, so a client of either kind can read it. A provider that cannot be
-/// asked right now is left out and named in `x-homebase-skipped`.
-async fn list_models(gateway: &Arc<Gateway>, snapshot: &Snapshot) -> Response<Body> {
+/// asked right now is left out and named in `x-homebase-skipped`. A caller
+/// whose key reaches only some providers and models is shown only those,
+/// and a provider it cannot reach is not asked.
+async fn list_models(
+    gateway: &Arc<Gateway>,
+    snapshot: &Snapshot,
+    scope: Option<&Scope>,
+) -> Response<Body> {
+    let reaches = |provider: &str, model: &str| scope.is_none_or(|s| s.reaches(provider, model));
     let names: Vec<&String> = snapshot
         .providers
         .iter()
@@ -262,6 +275,7 @@ async fn list_models(gateway: &Arc<Gateway>, snapshot: &Snapshot) -> Response<Bo
             entry.enabled && (entry.provider.openai.is_some() || entry.provider.anthropic.is_some())
         })
         .map(|(name, _)| name)
+        .filter(|name| scope.is_none_or(|s| s.access(name) != Access::Refused))
         .collect();
     let listings = join_all(names.iter().map(|name| async move {
         match tokio::time::timeout(LISTING_TIMEOUT, gateway.models(name, false)).await {
@@ -276,17 +290,19 @@ async fn list_models(gateway: &Arc<Gateway>, snapshot: &Snapshot) -> Response<Bo
     let mut skipped = Vec::new();
     for (name, listing) in names.iter().zip(listings) {
         match listing {
-            Ok(models) => data.extend(models.into_iter().map(|model| {
-                serde_json::json!({
-                    "id": format!("{name}/{model}"),
-                    "object": "model",
-                    "type": "model",
-                    "display_name": format!("{model} ({name})"),
-                    "owned_by": name,
-                    "created": 0,
-                    "created_at": "1970-01-01T00:00:00Z",
-                })
-            })),
+            Ok(models) => data.extend(models.into_iter().filter(|model| reaches(name, model)).map(
+                |model| {
+                    serde_json::json!({
+                        "id": format!("{name}/{model}"),
+                        "object": "model",
+                        "type": "model",
+                        "display_name": format!("{model} ({name})"),
+                        "owned_by": name,
+                        "created": 0,
+                        "created_at": "1970-01-01T00:00:00Z",
+                    })
+                },
+            )),
             Err(error) => {
                 tracing::warn!(provider = %name, %error, "left out of the combined model list");
                 skipped.push(name.as_str());

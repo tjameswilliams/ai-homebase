@@ -12,14 +12,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use homebase_api::{
-    ALL_MCP_SERVERS, AuthSpec, BalanceSpec, McpServerSpec, NamedAuth, PricingSpec, ProviderSpec,
-    Role, SurfaceSpec,
+    ALL_MCP_SERVERS, ALL_PROVIDERS, AuthSpec, BalanceSpec, McpServerSpec, NamedAuth, PricingSpec,
+    ProviderSpec, Role, SurfaceSpec,
 };
 use http::HeaderName;
 use http::uri::{Authority, Scheme, Uri};
 use serde::Deserialize;
 
 use crate::balance::{self, BalanceProbe};
+use crate::scope::Scope;
 use crate::secret::Secret;
 
 /// Path prefixes the gateway keeps for itself; a provider may not use them.
@@ -77,6 +78,8 @@ pub struct ClientKey {
     pub role: Role,
     /// The MCP servers this key may reach, sorted.
     pub mcp: Vec<String>,
+    /// The providers and models this key may send inference to.
+    pub allow: Scope,
 }
 
 /// A provider as declared: its description and, separately, its credential.
@@ -331,6 +334,9 @@ struct FileClient {
     /// MCP servers this key may reach; `"*"` for all of them.
     #[serde(default)]
     mcp: Vec<String>,
+    /// The providers and models this key may send inference to. Left out:
+    /// all of them.
+    allow: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -429,11 +435,26 @@ impl Config {
                 })
                 .collect();
             let mcp = normalize_grants(&named).with_context(|| format!("client {:?}", c.name))?;
+            let allow = match &c.allow {
+                None => Scope::everything(),
+                Some(rules) => {
+                    // As for MCP servers, `all` means every provider.
+                    let rules: Vec<&str> = rules
+                        .iter()
+                        .map(|rule| match rule.as_str() {
+                            "all" => ALL_PROVIDERS,
+                            other => other,
+                        })
+                        .collect();
+                    Scope::parse(&rules).with_context(|| format!("client {:?}: allow", c.name))?
+                }
+            };
             clients.push(ClientKey {
                 name: c.name,
                 key,
                 role: c.role.unwrap_or(Role::Inference),
                 mcp,
+                allow,
             });
         }
 

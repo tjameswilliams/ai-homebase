@@ -334,21 +334,51 @@ impl Client {
         provider: Option<&str>,
         by: &[UsageBy],
     ) -> Result<UsageReport> {
+        self.usage_of(since, until, provider, None, by).await
+    }
+
+    /// As [`Client::usage`], for every client key or for the one named.
+    pub async fn usage_of(
+        &self,
+        since: i64,
+        until: i64,
+        provider: Option<&str>,
+        client: Option<&str>,
+        by: &[UsageBy],
+    ) -> Result<UsageReport> {
         let by: Vec<&str> = by.iter().map(|b| b.as_str()).collect();
         let mut path = format!("/usage?since={since}&until={until}&by={}", by.join(","));
         if let Some(provider) = provider {
             path.push_str("&provider=");
             path.push_str(provider);
         }
+        if let Some(client) = client {
+            path.push_str("&client=");
+            path.push_str(client);
+        }
         self.get(&path).await
     }
 
     /// The most recent requests in the gateway's log, newest first.
     pub async fn requests(&self, limit: u32, provider: Option<&str>) -> Result<Vec<RequestRecord>> {
+        self.requests_of(limit, provider, None).await
+    }
+
+    /// As [`Client::requests`], for every client key or for the one named.
+    pub async fn requests_of(
+        &self,
+        limit: u32,
+        provider: Option<&str>,
+        client: Option<&str>,
+    ) -> Result<Vec<RequestRecord>> {
         let mut path = format!("/requests?limit={limit}");
         if let Some(provider) = provider {
             path.push_str("&provider=");
             path.push_str(provider);
+        }
+        if let Some(client) = client {
+            path.push_str("&client=");
+            path.push_str(client);
         }
         self.get(&path).await
     }
@@ -387,8 +417,17 @@ impl Client {
 
     /// Replace the MCP servers a client key may reach.
     pub async fn set_client_grants(&self, name: &str, mcp: &[String]) -> Result<ClientView> {
-        let req = UpdateClient { mcp: mcp.to_vec() };
-        self.with_body(Method::PATCH, &format!("/clients/{name}"), &req)
+        let req = UpdateClient {
+            mcp: Some(mcp.to_vec()),
+            ..UpdateClient::default()
+        };
+        self.update_client(name, &req).await
+    }
+
+    /// Change a client key: what it may reach, whether it is switched off,
+    /// when it expires, its note. What `req` leaves out stays as it is.
+    pub async fn update_client(&self, name: &str, req: &UpdateClient) -> Result<ClientView> {
+        self.with_body(Method::PATCH, &format!("/clients/{name}"), req)
             .await
     }
 

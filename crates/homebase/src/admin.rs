@@ -173,7 +173,13 @@ pub(crate) async fn identify(
         }
     } else {
         let snapshot = gateway.snapshot();
-        match snapshot.find_client(req.headers()) {
+        let found = snapshot.find_client(req.headers());
+        // A key that is switched off or has expired is no key at all.
+        if let Some(why) = found.and_then(|client| client.unusable(crate::store::now())) {
+            return ApiError::new(StatusCode::UNAUTHORIZED, why.kind(), why.message())
+                .into_response();
+        }
+        match found {
             Some(client) if client.role >= Role::Read => Caller {
                 actor: format!("client:{}", client.name),
                 role: client.role,
@@ -430,7 +436,8 @@ async fn remove_client(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Replace the MCP servers a client key may reach.
+/// Change a client key: what it may reach, whether it is switched off, when
+/// it expires, its note.
 async fn update_client(
     State(gw): State<Arc<Gateway>>,
     Extension(caller): Extension<Caller>,
@@ -438,12 +445,7 @@ async fn update_client(
     req: Result<Json<UpdateClient>, JsonRejection>,
 ) -> Api<ClientView> {
     require(&caller, Role::Admin)?;
-    let req = body(req)?;
-    Ok(Json(gw.set_client_grants(
-        &caller.actor,
-        &name,
-        &req.mcp,
-    )?))
+    Ok(Json(gw.update_client(&caller.actor, &name, body(req)?)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +698,8 @@ struct UsageQuery {
     /// Unix seconds, exclusive. Defaults to now.
     until: Option<i64>,
     provider: Option<String>,
+    /// Only the requests made with this client key.
+    client: Option<String>,
     /// Comma-separated: provider, model, client, day.
     by: Option<String>,
 }
@@ -716,10 +720,11 @@ async fn usage(
         .map(str::parse::<UsageBy>)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e))?;
-    Ok(Json(gw.usage(
+    Ok(Json(gw.usage_of(
         since,
         until,
         query.provider.as_deref(),
+        query.client.as_deref(),
         &by,
     )?))
 }
@@ -728,15 +733,18 @@ async fn usage(
 struct RequestsQuery {
     limit: Option<u32>,
     provider: Option<String>,
+    /// Only the requests made with this client key.
+    client: Option<String>,
 }
 
 async fn requests(
     State(gw): State<Arc<Gateway>>,
     Query(query): Query<RequestsQuery>,
 ) -> Api<Vec<RequestRecord>> {
-    Ok(Json(gw.requests(
+    Ok(Json(gw.requests_of(
         query.limit.unwrap_or(100),
         query.provider.as_deref(),
+        query.client.as_deref(),
     )?))
 }
 

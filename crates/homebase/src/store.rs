@@ -14,7 +14,9 @@ use homebase_api::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 5;
+use crate::scope::{rule_columns, rule_of};
+
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -170,6 +172,29 @@ ALTER TABLE requests ADD COLUMN rpc_method TEXT;
 ALTER TABLE requests ADD COLUMN rpc_name TEXT;
 ";
 
+/// Added in schema version 6: what a client key may send inference to, and
+/// its expiry, its switch and its note. Every key that already exists keeps
+/// reaching everything.
+const SCHEMA_V6: &str = "
+ALTER TABLE client_keys ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE client_keys ADD COLUMN expires_at INTEGER;
+ALTER TABLE client_keys ADD COLUMN note TEXT;
+ALTER TABLE client_keys ADD COLUMN last_used_at INTEGER;
+
+-- One row for each rule: a provider's name and a pattern for its models,
+-- each '*' where the rule does not narrow it.
+CREATE TABLE client_scopes (
+    client   TEXT NOT NULL REFERENCES client_keys(name) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    model    TEXT NOT NULL,
+    PRIMARY KEY (client, provider, model)
+) STRICT;
+
+INSERT INTO client_scopes (client, provider, model) SELECT name, '*', '*' FROM client_keys;
+
+CREATE INDEX requests_by_client ON requests (client, ts);
+";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -220,6 +245,26 @@ pub struct ClientRow {
     /// The MCP servers the key may reach, sorted. Not written by
     /// `insert_client`: a key is created without any.
     pub mcp: Vec<String>,
+    /// What the key may send inference to, as rules, sorted.
+    pub allow: Vec<String>,
+    pub disabled: bool,
+    pub expires_at: Option<i64>,
+    pub note: Option<String>,
+    /// Not written by `insert_client`: the request log sets it.
+    pub last_used_at: Option<i64>,
+}
+
+/// What to change about a stored client key. A field left `None` is left
+/// as it is.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClientChange<'a> {
+    /// Replaces every rule.
+    pub allow: Option<&'a [String]>,
+    pub disabled: Option<bool>,
+    /// `Some(None)` removes the expiry.
+    pub expires_at: Option<Option<i64>>,
+    /// `Some(None)` removes the note.
+    pub note: Option<Option<&'a str>>,
 }
 
 /// One line of the audit log, written in the same transaction as the change
@@ -239,6 +284,8 @@ pub struct UsageFilter<'a> {
     /// Unix seconds, exclusive.
     pub until: i64,
     pub provider: Option<&'a str>,
+    /// Only the requests made with this client key.
+    pub client: Option<&'a str>,
     pub by_client: bool,
     pub by_day: bool,
 }
@@ -429,7 +476,9 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut upgraded_from = None;
         // What an older database lacks, oldest first.
-        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+        let steps = [
+            SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+        ];
         match version {
             SCHEMA_VERSION => {}
             0 => {
@@ -827,8 +876,12 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Remove a provider, its key, and every client key's rules that name
+    /// it: a provider registered later under the same name is another
+    /// provider, and nobody was given that one.
     pub fn delete_provider(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
         let changed = self.write(audit, |tx| {
+            tx.execute("DELETE FROM client_scopes WHERE provider = ?1", [name])?;
             tx.execute("DELETE FROM providers WHERE name = ?1", [name])
         })?;
         Ok(changed > 0)
@@ -874,7 +927,8 @@ impl Store {
     pub fn clients(&self) -> Result<Vec<ClientRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT name, hash, role, prefix, created_at FROM client_keys ORDER BY name",
+            "SELECT name, hash, role, prefix, created_at, disabled, expires_at, note, last_used_at
+             FROM client_keys ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -883,8 +937,29 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })?;
+        let mut scopes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut scoped = conn.prepare(
+            "SELECT client, provider, model FROM client_scopes ORDER BY client, provider, model",
+        )?;
+        for rule in scoped.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (client, provider, model) = rule?;
+            scopes
+                .entry(client)
+                .or_default()
+                .push(rule_of(&provider, &model));
+        }
         let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut granted =
             conn.prepare("SELECT client, server FROM client_mcp_grants ORDER BY client, server")?;
@@ -896,7 +971,8 @@ impl Store {
         }
         let mut out = Vec::new();
         for row in rows {
-            let (name, hash, role, prefix, created_at) = row?;
+            let (name, hash, role, prefix, created_at, disabled, expires_at, note, last_used_at) =
+                row?;
             out.push(ClientRow {
                 hash: hash
                     .try_into()
@@ -905,9 +981,14 @@ impl Store {
                     .parse()
                     .map_err(|e| anyhow!("stored role of client {name:?}: {e}"))?,
                 mcp: grants.remove(&name).unwrap_or_default(),
+                allow: scopes.remove(&name).unwrap_or_default(),
                 name,
                 prefix,
                 created_at,
+                disabled,
+                expires_at,
+                note,
+                last_used_at,
             });
         }
         Ok(out)
@@ -916,18 +997,65 @@ impl Store {
     pub fn insert_client(&self, audit: Audit<'_>, client: &ClientRow) -> Result<()> {
         self.write(audit, |tx| {
             tx.execute(
-                "INSERT INTO client_keys (name, hash, role, prefix, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO client_keys
+                    (name, hash, role, prefix, created_at, disabled, expires_at, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     client.name,
                     client.hash.as_slice(),
                     client.role.as_str(),
                     client.prefix,
-                    client.created_at
+                    client.created_at,
+                    client.disabled,
+                    client.expires_at,
+                    client.note
                 ],
-            )
+            )?;
+            write_scope(tx, &client.name, &client.allow)
         })?;
         Ok(())
+    }
+
+    /// Change a stored client key. Returns false when no such key is stored.
+    pub fn update_client(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        change: ClientChange<'_>,
+    ) -> Result<bool> {
+        self.write(audit, |tx| {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM client_keys WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Ok(false);
+            }
+            if let Some(disabled) = change.disabled {
+                tx.execute(
+                    "UPDATE client_keys SET disabled = ?2 WHERE name = ?1",
+                    params![name, disabled],
+                )?;
+            }
+            if let Some(expires_at) = change.expires_at {
+                tx.execute(
+                    "UPDATE client_keys SET expires_at = ?2 WHERE name = ?1",
+                    params![name, expires_at],
+                )?;
+            }
+            if let Some(note) = change.note {
+                tx.execute(
+                    "UPDATE client_keys SET note = ?2 WHERE name = ?1",
+                    params![name, note],
+                )?;
+            }
+            if let Some(allow) = change.allow {
+                tx.execute("DELETE FROM client_scopes WHERE client = ?1", [name])?;
+                write_scope(tx, name, allow)?;
+            }
+            Ok(true)
+        })
     }
 
     pub fn delete_client(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
@@ -1190,6 +1318,20 @@ impl Store {
                     r.rpc_name,
                 ])?;
             }
+            // When each key was last used: the latest of these requests,
+            // and never earlier than what is already recorded.
+            let mut latest: BTreeMap<&str, i64> = BTreeMap::new();
+            for (ts, r) in requests {
+                let seen = latest.entry(r.client.as_str()).or_insert(*ts);
+                *seen = (*seen).max(*ts);
+            }
+            let mut used = tx.prepare_cached(
+                "UPDATE client_keys SET last_used_at = ?2
+                 WHERE name = ?1 AND COALESCE(last_used_at, 0) < ?2",
+            )?;
+            for (client, ts) in latest {
+                used.execute(params![client, ts])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -1200,6 +1342,7 @@ impl Store {
         &self,
         limit: u32,
         provider: Option<&str>,
+        client: Option<&str>,
     ) -> Result<Vec<RequestRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(
@@ -1207,13 +1350,14 @@ impl Store {
                     model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     reasoning_tokens, cost_nanos, characters, audio_ms, images, rpc_method,
                     rpc_name
-             FROM requests WHERE ?2 IS NULL OR provider = ?2
+             FROM requests
+             WHERE (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR client = ?3)
              ORDER BY id DESC LIMIT ?1",
         )?;
         let count = |r: &rusqlite::Row<'_>, i: usize| -> rusqlite::Result<Option<u64>> {
             Ok(r.get::<_, Option<i64>>(i)?.map(|v| v.max(0) as u64))
         };
-        let rows = stmt.query_map(params![limit, provider], |r| {
+        let rows = stmt.query_map(params![limit, provider, client], |r| {
             let usage = Usage {
                 model: r.get(11)?,
                 input_tokens: count(r, 12)?,
@@ -1281,6 +1425,7 @@ impl Store {
                         + 64 * (COALESCE(images, 0) > 0)
              FROM requests
              WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR provider = ?3)
+               AND (?4 IS NULL OR client = ?4)
                AND surface != 'mcp'
              GROUP BY 1, 2, 3, 4, 5, 20
              ORDER BY 1, 2, 3, 4, 5, 20"
@@ -1288,7 +1433,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(&sql)?;
         let count = |r: &rusqlite::Row<'_>, i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
-        let rows = stmt.query_map(params![filter.since, filter.until, filter.provider], |r| {
+        let bound = params![filter.since, filter.until, filter.provider, filter.client];
+        let rows = stmt.query_map(bound, |r| {
             Ok(UsageGroup {
                 provider: r.get(0)?,
                 model: r.get(1)?,
@@ -1403,6 +1549,19 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// Write the rules of a client key's scope, which has none stored yet.
+fn write_scope(tx: &Transaction<'_>, client: &str, rules: &[String]) -> rusqlite::Result<usize> {
+    let mut written = 0;
+    for rule in rules {
+        let (provider, model) = rule_columns(rule);
+        written += tx.execute(
+            "INSERT OR IGNORE INTO client_scopes (client, provider, model) VALUES (?1, ?2, ?3)",
+            params![client, provider, model],
+        )?;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -1777,6 +1936,11 @@ mod tests {
             prefix: "hb_1234".into(),
             created_at: 9,
             mcp: Vec::new(),
+            allow: vec!["*".into()],
+            disabled: false,
+            expires_at: None,
+            note: None,
+            last_used_at: None,
         };
         store
             .insert_client(audit("client.create", "laptop"), &client)
@@ -1824,7 +1988,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.upgraded_from(), Some(2));
         // What was logged before is still there, with nothing invented.
-        let before = store.recent_requests(5, None).unwrap();
+        let before = store.recent_requests(5, None, None).unwrap();
         let usage = before[0].summary.usage.clone().unwrap();
         assert_eq!(
             (usage.input_tokens, usage.output_tokens),
@@ -1876,13 +2040,14 @@ mod tests {
                 (200, request("/v1/audio/transcriptions", named)),
             ])
             .unwrap();
-        let logged = store.recent_requests(3, None).unwrap();
+        let logged = store.recent_requests(3, None, None).unwrap();
         assert_eq!(logged[2].summary.usage, Some(heard));
         let groups = store
             .usage(UsageFilter {
                 since: 0,
                 until: 1000,
                 provider: None,
+                client: None,
                 by_client: false,
                 by_day: false,
             })
@@ -1993,6 +2158,139 @@ mod tests {
     }
 
     #[test]
+    fn a_version_5_database_gains_rules_that_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} PRAGMA user_version = 5; COMMIT;"
+            ))
+            .unwrap();
+            for name in ["laptop", "ci"] {
+                old.execute(
+                    "INSERT INTO client_keys (name, hash, role, prefix, created_at)
+                     VALUES (?1, ?2, 'inference', 'hb_1234', 9)",
+                    params![name, vec![name.len() as u8; 32]],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(5));
+        assert!(Store::backup_path(&path, 5).ends_with("homebase.db.before-v6"));
+
+        // Every key that was there still reaches everything, is on, and
+        // does not expire.
+        let clients = store.clients().unwrap();
+        assert_eq!(clients.len(), 2);
+        for client in &clients {
+            assert_eq!(client.allow, ["*"]);
+            assert!(!client.disabled);
+            assert_eq!(
+                (client.expires_at, &client.note, client.last_used_at),
+                (None, &None, None)
+            );
+        }
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().upgraded_from(), None);
+    }
+
+    #[test]
+    fn a_client_key_s_rules_and_state_are_changed_one_at_a_time() {
+        let store = Store::in_memory().unwrap();
+        let row = ClientRow {
+            name: "ci".into(),
+            hash: [3u8; 32],
+            role: Role::Inference,
+            prefix: "hb_0000".into(),
+            created_at: 5,
+            mcp: Vec::new(),
+            allow: vec!["openai/gpt-5*".into(), "local".into()],
+            disabled: false,
+            expires_at: Some(900),
+            note: Some("the build machine".into()),
+            last_used_at: None,
+        };
+        store
+            .insert_client(audit("client.create", "ci"), &row)
+            .unwrap();
+        let read = || store.clients().unwrap().remove(0);
+        assert_eq!(read().allow, ["local", "openai/gpt-5*"]);
+
+        // Only what a change names is touched.
+        let off = ClientChange {
+            disabled: Some(true),
+            ..ClientChange::default()
+        };
+        assert!(
+            store
+                .update_client(audit("client.update", "ci"), "ci", off)
+                .unwrap()
+        );
+        let after = read();
+        assert!(after.disabled);
+        assert_eq!(after.expires_at, Some(900));
+        assert_eq!(after.note.as_deref(), Some("the build machine"));
+        assert_eq!(after.allow, ["local", "openai/gpt-5*"]);
+
+        // Cleared is not the same as not mentioned.
+        let rules = ["*".to_owned()];
+        let cleared = ClientChange {
+            allow: Some(&rules),
+            expires_at: Some(None),
+            note: Some(None),
+            ..ClientChange::default()
+        };
+        store
+            .update_client(audit("client.update", "ci"), "ci", cleared)
+            .unwrap();
+        let after = read();
+        assert!(after.disabled);
+        assert_eq!((after.expires_at, after.note), (None, None));
+        assert_eq!(after.allow, ["*"]);
+
+        // A key that is not stored is not changed.
+        assert!(
+            !store
+                .update_client(audit("client.update", "x"), "x", ClientChange::default())
+                .unwrap()
+        );
+
+        // A provider that goes takes the rules naming it; a key that goes
+        // takes all of its rules, so its name can be used again.
+        let narrow = ["openai/gpt-5*".to_owned(), "local".to_owned()];
+        let narrowed = ClientChange {
+            allow: Some(&narrow),
+            ..ClientChange::default()
+        };
+        store
+            .update_client(audit("client.update", "ci"), "ci", narrowed)
+            .unwrap();
+        store
+            .insert_provider(
+                audit("provider.create", "local"),
+                "local",
+                &ProviderSpec::default(),
+                None,
+                true,
+            )
+            .unwrap();
+        store
+            .delete_provider(audit("provider.delete", "local"), "local")
+            .unwrap();
+        assert_eq!(read().allow, ["openai/gpt-5*"]);
+        store
+            .delete_client(audit("client.delete", "ci"), "ci")
+            .unwrap();
+        store
+            .insert_client(audit("client.create", "ci"), &row)
+            .unwrap();
+        assert_eq!(read().allow, ["local", "openai/gpt-5*"]);
+        assert!(!read().disabled);
+    }
+
+    #[test]
     fn mcp_servers_keys_and_grants() {
         let store = Store::in_memory().unwrap();
         let spec = McpServerSpec::new("https://a/mcp");
@@ -2029,6 +2327,11 @@ mod tests {
                 prefix: "hb_1234".into(),
                 created_at: 9,
                 mcp: Vec::new(),
+                allow: vec!["*".into()],
+                disabled: false,
+                expires_at: None,
+                note: None,
+                last_used_at: None,
             };
             store
                 .insert_client(audit("client.create", name), &client)
@@ -2145,7 +2448,7 @@ mod tests {
             ])
             .unwrap();
         let seen: Vec<_> = store
-            .recent_requests(5, None)
+            .recent_requests(5, None, None)
             .unwrap()
             .into_iter()
             .map(|r| (r.summary.rpc_method, r.summary.rpc_name))
@@ -2164,6 +2467,7 @@ mod tests {
                 since: 0,
                 until: 1000,
                 provider: None,
+                client: None,
                 by_client: false,
                 by_day: false,
             })

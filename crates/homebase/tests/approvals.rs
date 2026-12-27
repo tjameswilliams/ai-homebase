@@ -110,6 +110,7 @@ async fn the_first_passkey_is_enrolled_from_the_machine_itself_through_a_link_th
         .create_client(&CreateClient {
             name: "agent".into(),
             role: Role::Admin,
+            ..CreateClient::default()
         })
         .await
         .unwrap();
@@ -500,6 +501,7 @@ async fn keys_removals_and_administrators_wait_and_routine_changes_do_not() {
         .create_client(&CreateClient {
             name: "app".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap();
@@ -508,6 +510,7 @@ async fn keys_removals_and_administrators_wait_and_routine_changes_do_not() {
         .create_client(&CreateClient {
             name: "dashboard".into(),
             role: Role::Operate,
+            ..CreateClient::default()
         })
         .await
         .unwrap();
@@ -641,10 +644,21 @@ async fn keys_removals_and_administrators_wait_and_routine_changes_do_not() {
             .create_client(&CreateClient {
                 name: "agent".into(),
                 role: Role::Admin,
+                allow: Some(vec!["acme/small-*".into(), "acme/small-*".into()]),
+                ..CreateClient::default()
             })
             .await,
     );
     assert_eq!(change.action, "client.create");
+    // Whoever approves is shown what the key will reach.
+    assert!(
+        change
+            .details
+            .iter()
+            .any(|d| d.label == "May send inference to" && d.value == "acme/small-*"),
+        "{:?}",
+        change.details
+    );
     assert!(
         local
             .clients()
@@ -661,7 +675,10 @@ async fn keys_removals_and_administrators_wait_and_routine_changes_do_not() {
         token: Some(admin_key.clone()),
     })
     .unwrap();
-    assert_eq!(remote.clients().await.unwrap().len(), 3);
+    let now_there = remote.clients().await.unwrap();
+    assert_eq!(now_there.len(), 3);
+    let agent = now_there.iter().find(|c| c.name == "agent").unwrap();
+    assert_eq!(agent.allow, ["acme/small-*"]);
     let decided = serde_json::to_string(&local.pending(true).await.unwrap()).unwrap();
     assert!(!decided.contains(&admin_key));
 
@@ -1120,6 +1137,7 @@ async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
         .create_client(&CreateClient {
             name: "agent".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap()

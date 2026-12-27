@@ -642,11 +642,36 @@ impl Gateway {
     /// trying is recorded once in a while, not once a call, so it cannot
     /// fill the audit log.
     pub(crate) fn note_refused_mcp_call(&self, client: &str, server: &str) {
+        self.note_refused(
+            client,
+            format!("mcp/{server}"),
+            "mcp_server.refused",
+            server,
+            "the client key was not granted this server",
+        );
+    }
+
+    /// Record an inference request the proxy refused because of what the
+    /// client key may reach: the provider, or a model there. As for a
+    /// refused MCP call, once in a while for each key and provider.
+    pub(crate) fn note_refused_request(&self, client: &str, provider: &str, reason: &str) {
+        self.note_refused(
+            client,
+            format!("provider/{provider}"),
+            "provider.refused",
+            provider,
+            reason,
+        );
+    }
+
+    /// Write a refusal to the audit log, unless one for the same key and
+    /// `what` was written in the last while.
+    fn note_refused(&self, client: &str, what: String, action: &str, target: &str, reason: &str) {
         {
             let mut noted = self.refused_mcp.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             noted.retain(|_, at| now.duration_since(*at) < REFUSAL_NOTED_EVERY);
-            let pair = (client.to_owned(), server.to_owned());
+            let pair = (client.to_owned(), what);
             if noted.contains_key(&pair) {
                 return;
             }
@@ -654,14 +679,14 @@ impl Gateway {
         }
         let noted = self.store.audit(Audit {
             actor: client,
-            action: "mcp_server.refused",
-            target: server,
-            detail: serde_json::json!({ "reason": "the client key was not granted this server" }),
+            action,
+            target,
+            detail: serde_json::json!({ "reason": reason }),
         });
         if let Err(e) = noted {
             tracing::warn!(
                 error = format!("{e:#}"),
-                "could not record a refused MCP call"
+                "could not record a refused request"
             );
         }
     }

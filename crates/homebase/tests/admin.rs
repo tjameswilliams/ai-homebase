@@ -302,6 +302,7 @@ async fn the_admin_api_over_tcp_requires_a_key_with_the_right_role() {
             .create_client(&CreateClient {
                 name: role.to_string(),
                 role,
+                ..CreateClient::default()
             })
             .await
             .unwrap();
@@ -372,6 +373,7 @@ async fn the_admin_api_over_tcp_requires_a_key_with_the_right_role() {
     let another = CreateClient {
         name: "sneaky".into(),
         role: Role::Admin,
+        ..CreateClient::default()
     };
     assert_eq!(api_error(operate.create_client(&another).await), forbidden);
 
@@ -597,6 +599,7 @@ async fn generated_client_settings_work_as_printed() {
         .create_client(&CreateClient {
             name: "laptop".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap()
@@ -744,6 +747,7 @@ async fn a_request_delivered_by_a_reverse_proxy_is_never_treated_as_local() {
         .create_client(&CreateClient {
             name: "remote".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap()
@@ -808,6 +812,7 @@ async fn the_public_address_is_a_setting_that_client_settings_follow() {
             .create_client(&CreateClient {
                 name: role.to_string(),
                 role,
+                ..CreateClient::default()
             })
             .await
             .unwrap();

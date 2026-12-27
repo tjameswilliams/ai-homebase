@@ -570,20 +570,114 @@ pub struct ClientView {
     /// [`ALL_MCP_SERVERS`] stands for every one. Sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// The providers and models this key may send inference to: each entry
+    /// is `<provider>` (every model there) or `<provider>/<pattern>`, where
+    /// `*` in the pattern stands for any run of characters.
+    /// [`ALL_PROVIDERS`] alone stands for everything, which is also what a
+    /// gateway from before scopes means by leaving the list out. Sorted.
+    #[serde(default = "everything", skip_serializing_if = "is_everything")]
+    pub allow: Vec<String>,
+    /// Switched off: the key is refused everywhere until it is switched on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// Unix seconds after which the key is refused. `None`: it never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Whose key this is or what it is for, as an administrator wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Unix seconds of the latest request made with the key, to within a
+    /// second or two. `None` for a key that was never used, and for keys
+    /// from the config file, which are not tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
 }
+
+impl ClientView {
+    /// True once `expires_at` has passed, at `now` in Unix seconds.
+    pub fn expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
+fn everything() -> Vec<String> {
+    vec![ALL_PROVIDERS.to_owned()]
+}
+
+fn is_everything(allow: &[String]) -> bool {
+    allow.len() == 1 && allow[0] == ALL_PROVIDERS
+}
+
+/// In a client key's `allow` list: every provider and every model, including
+/// providers added later. It is not a valid provider name.
+pub const ALL_PROVIDERS: &str = "*";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateClient {
     pub name: String,
     pub role: Role,
+    /// What the key may send inference to, as in [`ClientView::allow`].
+    /// Left out, the key reaches every provider and model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    /// Unix seconds after which the key is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-/// Replaces the list of MCP servers a client key may reach.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl Default for CreateClient {
+    /// A key that may only send inference requests, with no name yet.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: Role::Inference,
+            allow: None,
+            expires_at: None,
+            note: None,
+        }
+    }
+}
+
+/// Changes a client key. Every field is optional, and one left out is left
+/// as it is. A list that is given replaces the whole list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateClient {
-    pub mcp: Vec<String>,
+    /// The MCP servers the key may reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Vec<String>>,
+    /// What the key may send inference to, as in [`ClientView::allow`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// `null` removes the expiry.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<Option<i64>>,
+    /// `null` removes the note.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<Option<String>>,
+}
+
+/// Reads a field that was present, `null` included, as `Some`: together with
+/// `default` this tells "set to nothing" apart from "not mentioned".
+fn given<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Returned once, when a client key is created. The key cannot be read again.
@@ -1382,6 +1476,14 @@ mod tests {
         assert!(client.mcp.is_empty());
         // And a key with no grants is written as it always was.
         assert!(serde_json::to_value(&client).unwrap().get("mcp").is_none());
+        // Before scopes existed, every key reached every provider, and
+        // none was switched off or had an expiry.
+        assert_eq!(client.allow, [ALL_PROVIDERS]);
+        assert!(!client.disabled && client.expires_at.is_none());
+        let written = serde_json::to_value(&client).unwrap();
+        for field in ["allow", "disabled", "expires_at", "note", "last_used_at"] {
+            assert!(written.get(field).is_none(), "{field}");
+        }
 
         let spec: McpServerSpec =
             serde_json::from_str(r#"{"url":"https://example.com/mcp"}"#).unwrap();
@@ -1390,5 +1492,46 @@ mod tests {
             serde_json::from_str::<McpServerSpec>(r#"{"url":"https://e.com","api_key":"x"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_client_key_change_tells_cleared_from_not_mentioned() {
+        let untouched: UpdateClient = serde_json::from_str(r#"{"mcp":["notes"]}"#).unwrap();
+        assert_eq!(untouched.mcp.as_deref(), Some(&["notes".to_owned()][..]));
+        assert_eq!(untouched.expires_at, None);
+        assert_eq!(untouched.note, None);
+
+        let cleared: UpdateClient =
+            serde_json::from_str(r#"{"expires_at":null,"note":null}"#).unwrap();
+        assert_eq!(cleared.expires_at, Some(None));
+        assert_eq!(cleared.note, Some(None));
+        assert_eq!(
+            serde_json::to_string(&cleared).unwrap(),
+            r#"{"expires_at":null,"note":null}"#
+        );
+
+        let set: UpdateClient =
+            serde_json::from_str(r#"{"expires_at":17,"disabled":true}"#).unwrap();
+        assert_eq!(set.expires_at, Some(Some(17)));
+        assert_eq!(set.disabled, Some(true));
+        // What an older client sends is still a whole request, and what is
+        // sent to an older gateway names nothing it does not know.
+        let grants = UpdateClient {
+            mcp: Some(vec!["notes".into()]),
+            ..UpdateClient::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&grants).unwrap(),
+            r#"{"mcp":["notes"]}"#
+        );
+        let plain = CreateClient {
+            name: "laptop".into(),
+            ..CreateClient::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"name":"laptop","role":"inference"}"#
+        );
+        assert!(serde_json::from_str::<UpdateClient>(r#"{"role":"admin"}"#).is_err());
     }
 }

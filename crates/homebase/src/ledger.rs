@@ -217,8 +217,21 @@ impl Gateway {
 
     /// The most recent requests, newest first.
     pub fn requests(&self, limit: u32, provider: Option<&str>) -> Op<Vec<RequestRecord>> {
+        self.requests_of(limit, provider, None)
+    }
+
+    /// The most recent requests, newest first: all of them, or those made
+    /// with one client key.
+    pub fn requests_of(
+        &self,
+        limit: u32,
+        provider: Option<&str>,
+        client: Option<&str>,
+    ) -> Op<Vec<RequestRecord>> {
         self.flush_requests();
-        Ok(self.store.recent_requests(limit.min(1000), provider)?)
+        Ok(self
+            .store
+            .recent_requests(limit.min(1000), provider, client)?)
     }
 
     /// Totals for the requests between `since` and `until`, broken down by
@@ -228,6 +241,18 @@ impl Gateway {
         since: i64,
         until: i64,
         provider: Option<&str>,
+        by: &[UsageBy],
+    ) -> Op<UsageReport> {
+        self.usage_of(since, until, provider, None, by)
+    }
+
+    /// As [`Gateway::usage`], for every client key or for one.
+    pub fn usage_of(
+        &self,
+        since: i64,
+        until: i64,
+        provider: Option<&str>,
+        client: Option<&str>,
         by: &[UsageBy],
     ) -> Op<UsageReport> {
         if until < since {
@@ -243,6 +268,7 @@ impl Gateway {
             since,
             until,
             provider,
+            client,
             by_client: wants(UsageBy::Client),
             by_day: wants(UsageBy::Day),
         })?;
@@ -340,6 +366,7 @@ impl Gateway {
             since: anchor.at,
             until: until.max(anchor.at),
             provider: Some(name),
+            client: None,
             by_client: false,
             by_day: false,
         })?;

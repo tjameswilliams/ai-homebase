@@ -435,6 +435,7 @@ async fn one_address_lists_and_reaches_every_provider() {
         .create_client(&CreateClient {
             name: "laptop".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap();

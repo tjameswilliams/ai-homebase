@@ -31,6 +31,7 @@ use webauthn_rs::prelude::{
 use super::{DATABASE, Gateway, Op, OpError, PUBLIC_URL, invalid, spec_origins, unique};
 use crate::config::validate_name;
 use crate::crypto;
+use crate::scope::Scope;
 use crate::store::{Audit, PasskeyRow, PendingRow, Store, now};
 
 pub use crate::store::PasskeyReset;
@@ -542,10 +543,30 @@ impl Gateway {
                     "Create the client key {:?} with the {} role",
                     req.name, req.role
                 ),
-                vec![detail(
-                    "The new key",
-                    "shown once, on the approval page, to whoever approves",
-                )],
+                {
+                    // What the key will reach is what is being approved.
+                    let rules = match &req.allow {
+                        Some(rules) => Scope::parse(rules).map_err(invalid)?.rules(),
+                        None => Scope::everything().rules(),
+                    };
+                    let mut details = vec![
+                        detail("May send inference to", crate::scope::in_words(&rules)),
+                        detail(
+                            "The new key",
+                            "shown once, on the approval page, to whoever approves",
+                        ),
+                    ];
+                    if let Some(at) = req.expires_at {
+                        details.insert(
+                            1,
+                            detail(
+                                "Stops working",
+                                format!("{} UTC", homebase_app_state::format::date_time(at)),
+                            ),
+                        );
+                    }
+                    details
+                },
             ),
             Operation::AddPasskey { name } => (
                 "passkey.add",

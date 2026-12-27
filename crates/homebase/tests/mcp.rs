@@ -90,6 +90,7 @@ async fn key(admin: &Client, name: &str, role: Role) -> String {
     let request = CreateClient {
         name: name.into(),
         role,
+        ..CreateClient::default()
     };
     admin.create_client(&request).await.unwrap().key
 }

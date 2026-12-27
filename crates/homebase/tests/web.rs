@@ -194,6 +194,7 @@ async fn the_status_page_is_read_by_a_browser_signed_in_with_a_link() {
                 .create_client(&CreateClient {
                     name: name.into(),
                     role,
+                    ..CreateClient::default()
                 })
                 .await
                 .unwrap();

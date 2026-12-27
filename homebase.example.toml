@@ -40,6 +40,10 @@ listen = "127.0.0.1:8787"
 name = "laptop"
 key_env = "HOMEBASE_CLIENT_KEY"        # at least 16 characters
 # role = "inference"                   # or "read", "operate", "admin"
+# allow = ["openai/gpt-5*", "local"]   # the providers and models it may use:
+#                                      # a provider, or <provider>/<model>
+#                                      # with * for any run of characters.
+#                                      # Left out, or ["all"]: everything.
 # mcp = ["notes"]                      # proxied MCP servers it may reach
 #                                      # (see the end of this file), or ["all"]
 

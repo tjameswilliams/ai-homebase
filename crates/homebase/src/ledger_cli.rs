@@ -10,7 +10,7 @@ use homebase_app_state::format;
 
 use crate::{Cli, connect, print_json, table, when};
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -62,6 +62,32 @@ fn moment(text: &str, now: i64) -> Result<i64> {
     })
 }
 
+/// A point in time still to come: `12h`, `30d` or `90m` from now, a
+/// `YYYY-MM-DD` date (UTC, at its start), or Unix seconds.
+pub(crate) fn ahead(text: &str, now: i64) -> Result<i64> {
+    let text = text.trim();
+    let from_now = |digits: &str, unit: i64| {
+        digits
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| n.checked_mul(unit))
+            .and_then(|span| now.checked_add(span))
+    };
+    let parsed = match text.as_bytes().last() {
+        Some(b'h') => from_now(&text[..text.len() - 1], 3600),
+        Some(b'd') => from_now(&text[..text.len() - 1], 86_400),
+        Some(b'm') => from_now(&text[..text.len() - 1], 60),
+        _ if text.contains('-') => date(text),
+        _ => text.parse().ok(),
+    };
+    parsed.ok_or_else(|| {
+        anyhow!(
+            "{text:?} is not a time to come; use 12h, 30d, a date like 2027-06-30, or Unix seconds"
+        )
+    })
+}
+
 #[derive(Args)]
 pub struct UsageArgs {
     /// Start of the period: 24h, 7d, today, a date (UTC) or Unix seconds
@@ -73,6 +99,9 @@ pub struct UsageArgs {
     /// Only this provider
     #[arg(long, value_name = "NAME")]
     provider: Option<String>,
+    /// Only the requests made with this client key
+    #[arg(long, value_name = "NAME")]
+    client: Option<String>,
     /// Break down by any of: provider, model, client, day
     #[arg(
         long,
@@ -131,7 +160,9 @@ fn usage_cells(row: &UsageRow, total: &UsageRow) -> Vec<String> {
 pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
     let client = connect(cli)?;
     if let Some(limit) = args.requests {
-        let requests = client.requests(limit, args.provider.as_deref()).await?;
+        let requests = client
+            .requests_of(limit, args.provider.as_deref(), args.client.as_deref())
+            .await?;
         if cli.json {
             return print_json(&requests);
         }
@@ -175,7 +206,13 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
         other => moment(other, now).context("--until")?,
     };
     let report = client
-        .usage(since, until, args.provider.as_deref(), &args.by)
+        .usage_of(
+            since,
+            until,
+            args.provider.as_deref(),
+            args.client.as_deref(),
+            &args.by,
+        )
         .await?;
     if cli.json {
         return print_json(&report);

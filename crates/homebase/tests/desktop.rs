@@ -347,6 +347,7 @@ async fn a_change_that_waits_is_followed_from_the_window() {
         .create_client(&CreateClient {
             name: "agent".into(),
             role: KeyRole::Admin,
+            ..CreateClient::default()
         })
         .await;
     assert!(matches!(
@@ -408,6 +409,7 @@ async fn a_gateway_is_asked_for_and_remembered() {
             let create = CreateClient {
                 name: name.into(),
                 role,
+                ..CreateClient::default()
             };
             local.create_client(&create).await.unwrap().key
         }

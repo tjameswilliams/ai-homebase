@@ -129,6 +129,7 @@ async fn new_key(admin: &Client, name: &str, role: Role) -> String {
         .create_client(&CreateClient {
             name: name.into(),
             role,
+            ..CreateClient::default()
         })
         .await
         .unwrap()

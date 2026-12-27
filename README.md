@@ -53,6 +53,7 @@ Version 0.1. It runs on Linux and macOS.
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
+| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key. Not yet released | Limits on what a key may spend; which tools of an MCP server a key may call |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -96,6 +97,9 @@ still change between versions.
 - Proxies remote MCP servers that take a fixed key, at `/mcp/<name>`: the
   server's key stays on the gateway, and a client key reaches only the
   servers it was granted.
+- Limits a client key to the providers and models an administrator names,
+  and lets the key be switched off, switched back on, or given a date after
+  which it stops. See [Limiting a key](#limiting-a-key).
 
 ## Install
 
@@ -216,12 +220,16 @@ size. Responses stream as they do everywhere else. Send larger uploads,
 bodies of any other kind and WebSocket connections to the provider's own
 prefix.
 
+A client key that is [limited](#limiting-a-key) is shown only the models it
+may use in `GET /v1/models`, and a provider it may not reach is not asked.
+
 ## Usage and balances
 
 ```bash
 homebase usage                         # the last 24 hours, by provider and model
 homebase usage --since 7d --by provider,day
 homebase usage --requests              # the most recent requests, one per line
+homebase usage --client ci --since 7d  # what one client key used
 homebase balance                       # every provider's balance and its source
 ```
 
@@ -749,6 +757,69 @@ A caller can ask for less than its key allows by sending
 `x-homebase-role: read` (or `operate`). The header can lower a role and
 never raise one.
 
+### Limiting a key
+
+A new client key may send inference to every provider and model. An
+administrator can name what it may use instead, change that at any time,
+and stop the key without removing it:
+
+```bash
+homebase client add ci --allow openai/gpt-5*,local --expires 90d --note "build machine"
+homebase client show ci                      # rules, state, expiry, last use
+homebase client scope ci --add anthropic/claude-haiku-* --remove local
+homebase client scope ci --add all           # everything again
+homebase client disable ci                   # refused until: homebase client enable ci
+homebase client expire ci 2027-06-30         # or 12h, 30d, never
+homebase client note ci "moved to the new runner"
+```
+
+A rule is a provider, which gives every model there, or
+`<provider>/<model>`, where `*` in the model stands for any run of
+characters. `all` is every provider and model, including providers added
+later. A key reaches only what a rule names, and a key with no rules
+reaches nothing. Rules are about inference: a key's role and the
+[proxied MCP servers](#proxying-mcp-servers) it reaches are set separately.
+A change takes effect on the next request and is written to the audit log.
+What is already under way is not interrupted: a stream or a WebSocket
+session that began before a key was switched off runs to its end, and so
+does a browser session on the status page that was signed in with a link
+the key asked for, which only reads and ends within twelve hours.
+
+A key given a whole provider is checked by the address alone, and its
+requests pass through unread as every request always has. A key given only
+some of a provider's models is different: the model is in the body, so the
+gateway reads each request that key sends to that provider before
+forwarding it. For those requests:
+
+- The body is held in memory, up to 64 MiB, and then sent on as the same
+  bytes. Responses stream as they do everywhere else.
+- The request must name exactly one model, as the top-level `model` of a
+  JSON body or the `model` field of a multipart form, and that model must be
+  allowed. A top-level `models` list, which some providers read as models to
+  fall back on, is held to the same rules.
+- What the gateway cannot judge it refuses: a WebSocket connection, a
+  compressed request body, a body of any other kind, a provider's custom
+  (raw) API, and any request that names no model, such as a batch. Listing
+  the provider's models, and fetching or cancelling a stored response, are
+  let through.
+
+| Refused with | Status | Meaning |
+|---|---|---|
+| `client_key_disabled`, `client_key_expired` | 401 | the key was switched off, or its expiry has passed |
+| `provider_not_granted` | 403 | no rule names this provider; a provider that does not exist reads the same to such a key |
+| `model_not_granted` | 403 | the provider is allowed, this model is not |
+| `model_not_named` | 403 | the request names no model, or more than one, where the gateway can read it |
+| `scope_not_enforceable` | 403 | the model cannot be known for a request of this kind |
+| `body_too_large` | 413 | the body is larger than the gateway will read |
+
+The gateway checks the name a request carries. A provider that lets a
+request reach another model by some other means (a stored prompt, a saved
+assistant, a router's own settings) is outside what the gateway can see, so
+give a key a whole provider only where every model there is acceptable.
+A refusal for a provider or a model is written to the audit log, at most
+once every ten minutes for each key and provider. A key declared in the
+configuration file takes its rules from `allow` there.
+
 The admin socket is how the CLI reaches a gateway on the same machine.
 Whoever can open that file is an administrator, so never forward it to a
 network.
@@ -1019,7 +1090,8 @@ those headers, including your Tailscale login, before forwarding to a provider.
 
 Optional. See [`homebase.example.toml`](homebase.example.toml). It holds the
 gateway's own settings and, if you prefer files to commands, providers,
-proxied MCP servers and client keys with the servers they may reach. Entries
+proxied MCP servers and client keys with the providers, models and servers
+they may reach. Entries
 declared there are read-only through the API and never contain a key: each
 secret is named by an environment variable or a file path.
 
@@ -1045,11 +1117,11 @@ typed client in `homebase-client`.
 | `GET /balances`, `GET /providers/{name}/balance` | read | balances with their source |
 | `POST /providers/{name}/balance/refresh` | operate | read the balance from the provider now |
 | `PUT`, `DELETE /providers/{name}/balance/anchor` | admin | enter or remove a starting balance |
-| `GET /usage?since=&until=&provider=&by=` | read | totals; `by` is any of `provider,model,client,day` |
-| `GET /requests?limit=&provider=` | read | the request log, newest first |
+| `GET /usage?since=&until=&provider=&client=&by=` | read | totals; `by` is any of `provider,model,client,day` |
+| `GET /requests?limit=&provider=&client=` | read | the request log, newest first |
 | `GET /clients` | read | client keys, without the keys |
 | `POST /clients`, `DELETE /clients/{name}` | admin | create or revoke a client key |
-| `PATCH /clients/{name}` | admin | replace the list of MCP servers the key may reach |
+| `PATCH /clients/{name}` | admin | change any of: `allow` (the rules for providers and models), `disabled`, `expires_at`, `note`, and `mcp` (the MCP servers the key may reach). What is left out stays as it is; `null` removes an expiry or a note |
 | `GET /mcp-servers`, `GET /mcp-servers/{name}` | read | the proxied MCP servers, without keys |
 | `POST /mcp-servers` | admin | register one |
 | `PATCH /mcp-servers/{name}` | operate to enable or disable, admin to change the address | |
@@ -1171,6 +1243,7 @@ across a restart.
 | `crates/app-state` | what an interface knows, does and says, with nothing about how it is drawn; shared by the terminal interface and the desktop window |
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
 | `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
+| `crates/homebase/src/scope.rs`, `admit.rs` | what a client key may reach, and the reading of a request before it is forwarded for a key limited to some models |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |

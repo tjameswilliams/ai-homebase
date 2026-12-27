@@ -225,6 +225,11 @@ fn sample() -> Model {
             prefix: "hb_52ab".into(),
             created_at: NOW - 86_400 * 40,
             mcp: Vec::new(),
+            allow: vec!["*".into()],
+            disabled: false,
+            expires_at: None,
+            note: None,
+            last_used_at: None,
         },
         ClientView {
             name: "macbook".into(),
@@ -233,6 +238,11 @@ fn sample() -> Model {
             prefix: "hb_c0de".into(),
             created_at: NOW - 3 * 3600,
             mcp: vec!["notes".into()],
+            allow: vec!["*".into()],
+            disabled: false,
+            expires_at: None,
+            note: None,
+            last_used_at: None,
         },
     ]);
 
@@ -810,6 +820,11 @@ fn the_dialogs_look_like_this() {
                 prefix: "hb_feed".into(),
                 created_at: NOW,
                 mcp: Vec::new(),
+                allow: vec!["*".into()],
+                disabled: false,
+                expires_at: None,
+                note: None,
+                last_used_at: None,
             },
             key: "hb_feed00000000000000000000000000000000000000000000".into(),
         })),
@@ -1428,6 +1443,7 @@ async fn a_change_that_waits_is_followed_from_the_keyboard() {
         .create_client(&CreateClient {
             name: "agent".into(),
             role: Role::Admin,
+            ..CreateClient::default()
         })
         .await;
     assert!(matches!(

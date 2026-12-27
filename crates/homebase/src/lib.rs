@@ -6,6 +6,7 @@
 //! a small database and is managed through the admin API (`/api/v1`).
 
 pub mod admin;
+mod admit;
 mod asked;
 mod audio;
 pub mod balance;
@@ -24,6 +25,7 @@ pub mod paths;
 mod proxy;
 pub mod route;
 mod rpc;
+pub mod scope;
 pub mod secret;
 pub mod server;
 pub mod service;

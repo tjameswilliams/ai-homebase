@@ -14,7 +14,7 @@ use axum::body::Body;
 use homebase_api::{
     AuditEntry, Change, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
     EventKind, KeyView, ModelsView, ProviderSpec, ProviderView, Role, Settings, Source, Status,
-    TemplateView, TestResult, UpdateProvider,
+    TemplateView, TestResult, UpdateClient, UpdateProvider,
 };
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -31,8 +31,9 @@ use crate::events::EventBus;
 use crate::ledger::Ledger;
 use crate::proxy;
 use crate::route;
+use crate::scope::Scope;
 use crate::secret::Secret;
-use crate::store::{Audit, ClientRow, KeyRow, ProviderRow, Store, now};
+use crate::store::{Audit, ClientChange, ClientRow, KeyRow, ProviderRow, Store, now};
 use crate::templates;
 use crate::upstream::{ClientPair, Upstreams};
 
@@ -132,12 +133,58 @@ pub struct ClientCred {
     pub role: Role,
     /// The MCP servers this key may reach.
     pub mcp: BTreeSet<String>,
+    /// The providers and models this key may send inference to.
+    pub scope: Scope,
+    /// Switched off by an administrator.
+    pub disabled: bool,
+    /// Unix seconds after which the key is refused.
+    pub expires_at: Option<i64>,
+}
+
+/// Why a key that was recognised is refused all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unusable {
+    Disabled,
+    Expired,
+}
+
+impl Unusable {
+    /// The name of the refusal, as `x-homebase-error` carries it.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Unusable::Disabled => "client_key_disabled",
+            Unusable::Expired => "client_key_expired",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Unusable::Disabled => {
+                "this gateway client key is switched off; an administrator switches it on with: homebase client enable <client>"
+            }
+            Unusable::Expired => {
+                "this gateway client key has expired; an administrator sets a later date with: homebase client expire <client> <when>"
+            }
+        }
+    }
 }
 
 impl ClientCred {
     /// Whether this key was granted the MCP server `name`.
     pub fn may_reach(&self, name: &str) -> bool {
         self.mcp.contains(homebase_api::ALL_MCP_SERVERS) || self.mcp.contains(name)
+    }
+
+    /// Why this key is refused at `now` (Unix seconds), if it is. The proxy
+    /// and the admin API both ask before they do anything for it.
+    pub fn unusable(&self, now: i64) -> Option<Unusable> {
+        if self.disabled {
+            Some(Unusable::Disabled)
+        } else if self.expires_at.is_some_and(|at| at <= now) {
+            Some(Unusable::Expired)
+        } else {
+            None
+        }
     }
 }
 
@@ -173,8 +220,8 @@ pub struct Gateway {
     /// Serialises "write, then rebuild the snapshot".
     reload_lock: Mutex<()>,
     models: Mutex<HashMap<String, CachedModels>>,
-    /// When a refused call to an MCP server was last written to the audit
-    /// log, by client key and server.
+    /// When a refusal was last written to the audit log, by client key and
+    /// what it was refused: `mcp/<server>` or `provider/<name>`.
     refused_mcp: Mutex<HashMap<(String, String), Instant>>,
     /// Enrolments and approvals under way in browsers.
     ceremonies: Mutex<approval::Ceremonies>,
@@ -373,6 +420,9 @@ impl Gateway {
                 hash: crypto::hash_client_key(c.key.expose()),
                 role: c.role,
                 mcp: c.mcp.iter().cloned().collect(),
+                scope: c.allow.clone(),
+                disabled: false,
+                expires_at: None,
             })
             .collect();
         for row in self.store.clients()? {
@@ -380,11 +430,20 @@ impl Gateway {
                 tracing::warn!(client = %row.name, "a stored client key is hidden by one of the same name in the config file");
                 continue;
             }
+            // Rules are checked when they are written. Should a stored one
+            // not read, the key reaches nothing rather than everything.
+            let scope = Scope::parse(&row.allow).unwrap_or_else(|e| {
+                tracing::error!(client = %row.name, error = format!("{e:#}"), "a stored client key's rules cannot be read; it reaches no provider");
+                Scope::default()
+            });
             clients.push(ClientCred {
                 name: row.name,
                 hash: row.hash,
                 role: row.role,
                 mcp: row.mcp.into_iter().collect(),
+                scope,
+                disabled: row.disabled,
+                expires_at: row.expires_at,
             });
         }
 
@@ -918,6 +977,11 @@ impl Gateway {
                 prefix: String::new(),
                 created_at: 0,
                 mcp: c.mcp.clone(),
+                allow: c.allow.rules(),
+                disabled: false,
+                expires_at: None,
+                note: None,
+                last_used_at: None,
             })
             .collect();
         for row in self.store.clients()? {
@@ -939,7 +1003,9 @@ impl Gateway {
         self.create_client_now(actor, req)
     }
 
-    fn new_client(&self, req: &CreateClient) -> Op<()> {
+    /// Check a request for a new client key, and give what it would be
+    /// stored with: its rules, in their shortest form, and its note.
+    fn new_client(&self, req: &CreateClient) -> Op<(Vec<String>, Option<String>)> {
         validate_name("client", &req.name).map_err(invalid)?;
         if self.clients()?.iter().any(|c| c.name == req.name) {
             return Err(OpError::Conflict(format!(
@@ -947,11 +1013,36 @@ impl Gateway {
                 req.name
             )));
         }
-        Ok(())
+        let allow = match &req.allow {
+            Some(rules) => self.new_scope(rules, &[])?,
+            None => Scope::everything().rules(),
+        };
+        if let Some(at) = req.expires_at {
+            still_to_come(at)?;
+        }
+        let note = req.note.as_deref().map(checked_note).transpose()?.flatten();
+        Ok((allow, note))
+    }
+
+    /// Check the rules for what a client key may send inference to, and
+    /// give them in their shortest form. A rule for a provider that does not
+    /// exist is more likely a slip of the hand than a plan, unless the key
+    /// already had one for it (`current`).
+    fn new_scope(&self, rules: &[String], current: &[String]) -> Op<Vec<String>> {
+        let scope = Scope::parse(rules).map_err(invalid)?;
+        let had = Scope::parse(current).unwrap_or_default();
+        let snapshot = self.snapshot();
+        for provider in scope.named_providers() {
+            let kept = had.named_providers().any(|name| name == provider);
+            if !kept && !snapshot.providers.contains_key(provider) {
+                return Err(no_provider(provider));
+            }
+        }
+        Ok(scope.rules())
     }
 
     fn create_client_now(&self, actor: &str, req: CreateClient) -> Op<CreatedClient> {
-        self.new_client(&req)?;
+        let (allow, note) = self.new_client(&req)?;
         let key = crypto::new_client_key()?;
         let row = ClientRow {
             name: req.name.clone(),
@@ -960,13 +1051,22 @@ impl Gateway {
             prefix: key[..7].to_owned(),
             created_at: now(),
             mcp: Vec::new(),
+            allow,
+            disabled: false,
+            expires_at: req.expires_at,
+            note,
+            last_used_at: None,
         };
         self.store.insert_client(
             Audit {
                 actor,
                 action: "client.create",
                 target: &req.name,
-                detail: serde_json::json!({ "role": req.role }),
+                detail: serde_json::json!({
+                    "role": req.role,
+                    "allow": row.allow,
+                    "expires_at": row.expires_at,
+                }),
             },
             &row,
         )?;
@@ -977,6 +1077,110 @@ impl Gateway {
         Ok(CreatedClient {
             client: client_view(&row),
             key,
+        })
+    }
+
+    /// One client key, stored or from the config file.
+    pub fn client(&self, name: &str) -> Op<ClientView> {
+        self.clients()?
+            .into_iter()
+            .find(|view| view.name == name)
+            .ok_or_else(|| no_client(name))
+    }
+
+    /// Change a stored client key: what it may send inference to, whether
+    /// it is switched off, when it expires, its note, and the MCP servers it
+    /// may reach. What `req` leaves out stays as it is.
+    ///
+    /// Everything but the MCP servers is applied at once, like the creation
+    /// of a key that is not an administrator's. Reaching more MCP servers
+    /// may wait for approval, and is asked for last: the answer then says it
+    /// waits, and the rest of the request has been done.
+    pub fn update_client(&self, actor: &str, name: &str, req: UpdateClient) -> Op<ClientView> {
+        let UpdateClient {
+            mcp,
+            allow,
+            disabled,
+            expires_at,
+            note,
+        } = req;
+        if allow.is_some() || disabled.is_some() || expires_at.is_some() || note.is_some() {
+            self.set_client_settings(actor, name, allow, disabled, expires_at, note)?;
+        }
+        match mcp {
+            Some(mcp) => self.set_client_grants(actor, name, &mcp),
+            None => self.client(name),
+        }
+    }
+
+    fn set_client_settings(
+        &self,
+        actor: &str,
+        name: &str,
+        allow: Option<Vec<String>>,
+        disabled: Option<bool>,
+        expires_at: Option<Option<i64>>,
+        note: Option<Option<String>>,
+    ) -> Op<()> {
+        if self.config.clients.iter().any(|c| c.name == name) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} is declared in the config file and can only be changed there"
+            )));
+        }
+        let current = self
+            .store
+            .clients()?
+            .into_iter()
+            .find(|row| row.name == name)
+            .ok_or_else(|| no_client(name))?;
+        let allow = allow
+            .map(|rules| self.new_scope(&rules, &current.allow))
+            .transpose()?;
+        if let Some(Some(at)) = expires_at {
+            still_to_come(at)?;
+        }
+        let note = match note {
+            Some(Some(text)) => Some(checked_note(&text)?),
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        // Only what was asked for is recorded. A note is an administrator's
+        // own words and stays out of the audit log.
+        let mut detail = serde_json::Map::new();
+        if let Some(allow) = &allow {
+            detail.insert("allow".into(), serde_json::json!(allow));
+        }
+        if let Some(disabled) = disabled {
+            detail.insert("disabled".into(), serde_json::json!(disabled));
+        }
+        if let Some(expires_at) = expires_at {
+            detail.insert("expires_at".into(), serde_json::json!(expires_at));
+        }
+        if note.is_some() {
+            detail.insert("note".into(), serde_json::json!("changed"));
+        }
+        let stored = self.store.update_client(
+            Audit {
+                actor,
+                action: "client.update",
+                target: name,
+                detail: serde_json::Value::Object(detail),
+            },
+            name,
+            ClientChange {
+                allow: allow.as_deref(),
+                disabled,
+                expires_at,
+                note: note.as_ref().map(|note| note.as_deref()),
+            },
+        )?;
+        if !stored {
+            return Err(no_client(name));
+        }
+        self.changed(EventKind::ClientChanged {
+            name: name.to_owned(),
+            change: Change::Updated,
         })
     }
 
@@ -1089,6 +1293,39 @@ impl Gateway {
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn no_client(name: &str) -> OpError {
+    OpError::NotFound(format!("there is no client key {name:?}"))
+}
+
+/// The longest note a client key may carry.
+const NOTE_LIMIT: usize = 200;
+
+/// A note as it is stored: trimmed, and `None` when nothing is left.
+fn checked_note(text: &str) -> Op<Option<String>> {
+    let text = text.trim();
+    if text.chars().count() > NOTE_LIMIT {
+        return Err(OpError::Invalid(format!(
+            "a note is at most {NOTE_LIMIT} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(OpError::Invalid(
+            "a note is one line of plain text".to_owned(),
+        ));
+    }
+    Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
+/// An expiry has to lie ahead: a key that should stop now is switched off.
+fn still_to_come(at: i64) -> Op<()> {
+    if at <= now() {
+        return Err(OpError::Invalid(
+            "the expiry is not in the future; to stop a key now, switch it off".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn no_provider(name: &str) -> OpError {
     OpError::NotFound(format!("there is no provider {name:?}"))
 }
@@ -1172,6 +1409,11 @@ fn client_view(row: &ClientRow) -> ClientView {
         prefix: row.prefix.clone(),
         created_at: row.created_at,
         mcp: row.mcp.clone(),
+        allow: row.allow.clone(),
+        disabled: row.disabled,
+        expires_at: row.expires_at,
+        note: row.note.clone(),
+        last_used_at: row.last_used_at,
     }
 }
 
@@ -1430,6 +1672,7 @@ mod tests {
                 CreateClient {
                     name: "laptop".into(),
                     role: Role::Operate,
+                    ..CreateClient::default()
                 },
             )
             .unwrap();
@@ -1454,6 +1697,7 @@ mod tests {
             CreateClient {
                 name: "laptop".into(),
                 role: Role::Read,
+                ..CreateClient::default()
             },
         );
         assert!(matches!(again, Err(OpError::Conflict(_))));
@@ -1546,6 +1790,7 @@ mod tests {
                 CreateClient {
                     name: "c".into(),
                     role: Role::Admin,
+                    ..CreateClient::default()
                 },
             )
             .unwrap()
@@ -1616,6 +1861,11 @@ mod tests {
                  DROP TABLE passkeys; DROP TABLE pending_changes;
                  DROP TABLE client_mcp_grants; DROP TABLE mcp_server_keys;
                  DROP TABLE mcp_servers;
+                 DROP TABLE client_scopes;
+                 ALTER TABLE client_keys DROP COLUMN disabled;
+                 ALTER TABLE client_keys DROP COLUMN expires_at;
+                 ALTER TABLE client_keys DROP COLUMN note;
+                 ALTER TABLE client_keys DROP COLUMN last_used_at;
                  PRAGMA user_version = 1;",
             )
             .unwrap();

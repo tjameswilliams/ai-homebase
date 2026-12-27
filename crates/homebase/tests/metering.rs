@@ -383,6 +383,7 @@ async fn usage_is_read_from_every_kind_of_answer_and_the_answer_is_untouched() {
         .create_client(&CreateClient {
             name: "laptop".into(),
             role: Role::Inference,
+            ..CreateClient::default()
         })
         .await
         .unwrap()
@@ -1492,6 +1493,7 @@ async fn a_balance_is_the_providers_own_figure_or_is_labelled_an_estimate() {
                 .create_client(&CreateClient {
                     name: name.into(),
                     role,
+                    ..CreateClient::default()
                 })
                 .await
                 .unwrap()
