@@ -27,8 +27,9 @@ listen = "127.0.0.1:8787"
 # public_url = "https://gateway.example.ts.net"
 
 # How long the request log behind `homebase usage` is kept. It holds one line
-# per request (time, provider, client, path, status, model, token counts) and
-# never a prompt, an answer or a key. 0 keeps it for ever.
+# per request (time, provider, client, path, status, model, token counts; for
+# a call to a proxied MCP server, its method and tool name) and never a
+# prompt, an answer, a tool's arguments or a key. 0 keeps it for ever.
 # request_log_days = 90
 
 # Keys the gateway accepts from callers, as "Authorization: Bearer <key>" or

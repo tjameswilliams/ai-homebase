@@ -82,6 +82,8 @@ fn request(seq: u64, provider: &str, status: u16, completed: bool) -> Event {
                 cache_read_tokens: Some(1000),
                 ..Usage::default()
             }),
+            rpc_method: None,
+            rpc_name: None,
         }),
     }
 }

@@ -1360,11 +1360,20 @@ async fn follow_events(cli: &Cli) -> Result<()> {
                     format!("client key {name}: {change:?}")
                 }
                 EventKind::RequestFinished(r) => {
+                    // A proxied MCP server has one address; what the call
+                    // was for stands where a provider's path would.
+                    let what = if r.surface == "mcp" {
+                        let mut what = format!("{} /mcp/{}", r.method, r.provider);
+                        for part in [&r.rpc_method, &r.rpc_name].into_iter().flatten() {
+                            what.push(' ');
+                            what.push_str(part);
+                        }
+                        what
+                    } else {
+                        format!("{} {}{}", r.method, r.provider, r.path)
+                    };
                     format!(
-                        "{} {}{} -> {} ({} bytes, {} ms{}) client={}",
-                        r.method,
-                        r.provider,
-                        r.path,
+                        "{what} -> {} ({} bytes, {} ms{}) client={}",
                         r.status,
                         r.bytes,
                         r.ms,

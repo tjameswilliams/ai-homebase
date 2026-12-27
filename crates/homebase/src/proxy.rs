@@ -19,6 +19,7 @@ use crate::config::{Auth, uri_origin};
 use crate::gateway::{Gateway, ProviderEntry, Snapshot};
 use crate::mcp;
 use crate::route::{self, Route, RouteError, SurfaceKind};
+use crate::rpc;
 use crate::secret::Secret;
 use crate::session::{self, Tapped};
 use crate::unified;
@@ -250,7 +251,8 @@ struct Sent {
 /// Send `request` upstream and wait for the response headers, for at most
 /// `first_byte`. A failure is logged and reported, and comes back as the
 /// answer to give the caller. `upstream` is what the far end is called in
-/// that answer.
+/// that answer; `called` is the reader of a call to an MCP server, whose
+/// findings a failed call is reported with.
 async fn send(
     gateway: &Arc<Gateway>,
     client: &crate::upstream::UpstreamClient,
@@ -258,9 +260,13 @@ async fn send(
     first_byte: Duration,
     mut summary: RequestSummary,
     upstream: &'static str,
+    called: Option<&rpc::Shared>,
 ) -> Result<Sent, Response<Body>> {
     let started = Instant::now();
     let failed = |mut summary: RequestSummary, status: StatusCode| {
+        if let Some(called) = called {
+            rpc::read(called).note(&mut summary);
+        }
         summary.status = status.as_u16();
         summary.ms = started.elapsed().as_millis() as u64;
         gateway.finished(summary);
@@ -383,6 +389,13 @@ async fn handle_mcp(
         }
     };
     let (parts, body) = req.into_parts();
+    // What the call is for goes in the log: from its headers when they say,
+    // else from a copy of the message as it is sent on.
+    let stated = rpc::stated(&parts.headers);
+    let called = match (&stated, &parts.method) {
+        (None, &Method::POST) => rpc::reader(&parts.headers),
+        _ => None,
+    };
     let mut headers = upstream_headers(parts.headers, None);
     if let Err(e) = attach(
         &mut headers,
@@ -406,7 +419,7 @@ async fn handle_mcp(
     }
 
     let method = parts.method;
-    let summary = RequestSummary {
+    let mut summary = RequestSummary {
         provider: name.to_owned(),
         surface: SurfaceKind::Mcp.as_str().to_owned(),
         client: client.name.clone(),
@@ -417,6 +430,8 @@ async fn handle_mcp(
         ms: 0,
         completed: false,
         usage: None,
+        rpc_method: None,
+        rpc_name: None,
     };
     // A stream opened with GET only listens for what the server may send,
     // and silence on it is normal; an answer to a call that stalls is not.
@@ -424,6 +439,13 @@ async fn handle_mcp(
         None
     } else {
         server.timeouts.idle
+    };
+    if let Some(stated) = stated {
+        stated.note(&mut summary);
+    }
+    let body = match &called {
+        Some(reader) => Body::new(Watched::new(body, reader.clone())),
+        None => body,
     };
     let mut upstream_req = Request::new(body);
     *upstream_req.method_mut() = method;
@@ -441,6 +463,7 @@ async fn handle_mcp(
         server.timeouts.first_byte,
         summary,
         "the MCP server",
+        called.as_ref(),
     )
     .await
     {
@@ -456,6 +479,7 @@ async fn handle_mcp(
         started,
         gateway,
         asked: None,
+        called,
     };
     Response::from_parts(
         parts,
@@ -591,6 +615,8 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         ms: 0,
         completed: false,
         usage: None,
+        rpc_method: None,
+        rpc_name: None,
     };
     let Sent {
         response: mut upstream_resp,
@@ -603,6 +629,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         timeouts.first_byte,
         summary,
         "the provider",
+        None,
     )
     .await
     {
@@ -683,6 +710,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         gateway,
         // What was asked for was used only if the provider went on to do it.
         asked: asked.filter(|_| status.is_success()),
+        called: None,
     };
     Response::from_parts(
         parts,

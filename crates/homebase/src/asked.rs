@@ -182,23 +182,34 @@ pub(crate) fn read(reader: &Shared) -> Option<Usage> {
     reader.lock().unwrap_or_else(|e| e.into_inner()).asked()
 }
 
-pin_project! {
-    /// A request body that passes every frame through exactly as received,
-    /// showing each to a reader on the way.
-    pub(crate) struct Watched<B> {
-        #[pin]
-        inner: B,
-        reader: Shared,
+/// Something that is shown a request body as it streams past.
+pub(crate) trait Feed {
+    fn feed(&mut self, chunk: &[u8]);
+}
+
+impl Feed for Reader {
+    fn feed(&mut self, chunk: &[u8]) {
+        Reader::feed(self, chunk);
     }
 }
 
-impl<B> Watched<B> {
-    pub(crate) fn new(inner: B, reader: Shared) -> Self {
+pin_project! {
+    /// A request body that passes every frame through exactly as received,
+    /// showing each to a reader on the way.
+    pub(crate) struct Watched<B, R> {
+        #[pin]
+        inner: B,
+        reader: Arc<Mutex<R>>,
+    }
+}
+
+impl<B, R> Watched<B, R> {
+    pub(crate) fn new(inner: B, reader: Arc<Mutex<R>>) -> Self {
         Self { inner, reader }
     }
 }
 
-impl<B: Body<Data = Bytes>> Body for Watched<B> {
+impl<B: Body<Data = Bytes>, R: Feed> Body for Watched<B, R> {
     type Data = Bytes;
     type Error = B::Error;
 

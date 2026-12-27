@@ -1,8 +1,8 @@
 //! Text for values that every interface shows the same way.
 
 use homebase_api::{
-    BalanceSource, BalanceView, Change, Decimal, Money, ProviderSpec, ProviderView, Source, Usage,
-    UsageRow,
+    BalanceSource, BalanceView, Change, Decimal, Money, ProviderSpec, ProviderView, RequestSummary,
+    Source, Usage, UsageRow,
 };
 
 /// How long ago `then` was, as seen at `now` (both Unix seconds).
@@ -258,6 +258,23 @@ pub fn row_other_counts(row: &UsageRow) -> Vec<String> {
     other_counts(some(row.characters), some(row.audio_ms), some(row.images))
 }
 
+/// What a request was, in the words of whoever made it: `POST
+/// /v1/chat/completions` to a provider, `POST tools/call search` to a
+/// proxied MCP server. A server has one address, so its path says nothing;
+/// what the call was for is shown where it is known.
+pub fn request(request: &RequestSummary) -> String {
+    if request.surface != "mcp" {
+        return format!("{} {}", request.method, request.path);
+    }
+    match (&request.rpc_method, &request.rpc_name) {
+        (Some(method), Some(name)) => format!("{} {method} {name}", request.method),
+        (Some(method), None) => format!("{} {method}", request.method),
+        // A stream opened to listen, a session closed, or a message the
+        // gateway could not read.
+        (None, _) => request.method.clone(),
+    }
+}
+
 /// One request's usage in a few words: `1.2k in, 340 out, 1.0k cached`.
 pub fn usage(usage: &Usage) -> String {
     let mut parts = Vec::new();
@@ -283,6 +300,37 @@ pub fn usage(usage: &Usage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_named_by_its_path_or_by_what_it_called() {
+        let mut r = RequestSummary {
+            provider: "p".into(),
+            surface: "openai".into(),
+            client: "c".into(),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            status: 200,
+            bytes: 0,
+            ms: 0,
+            completed: true,
+            usage: None,
+            rpc_method: None,
+            rpc_name: None,
+        };
+        assert_eq!(request(&r), "POST /v1/chat/completions");
+        r.surface = "mcp".into();
+        r.path = "/".into();
+        assert_eq!(request(&r), "POST");
+        r.rpc_method = Some("tools/list".into());
+        assert_eq!(request(&r), "POST tools/list");
+        r.rpc_method = Some("tools/call".into());
+        r.rpc_name = Some("search".into());
+        assert_eq!(request(&r), "POST tools/call search");
+        r.method = "GET".into();
+        r.rpc_method = None;
+        r.rpc_name = None;
+        assert_eq!(request(&r), "GET");
+    }
 
     #[test]
     fn formats_times_and_sizes() {

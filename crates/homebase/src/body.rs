@@ -22,6 +22,7 @@ use tokio::time::Sleep;
 
 use crate::asked;
 use crate::gateway::Gateway;
+use crate::rpc;
 use crate::usage::{self, Observer, Plan};
 
 /// How many frames may wait for the usage reader before it is given up on.
@@ -40,6 +41,9 @@ pub struct StreamInfo {
     pub gateway: Arc<Gateway>,
     /// The reader of the request, when the request says what it used.
     pub asked: Option<asked::Shared>,
+    /// The reader of a call to an MCP server, when its headers did not say
+    /// what it was for.
+    pub called: Option<rpc::Shared>,
 }
 
 /// The stream's side of a usage reader.
@@ -123,6 +127,9 @@ pin_project! {
             let this = this.project();
             let mut summary = this.info.summary.clone();
             summary.usage = this.info.asked.as_ref().and_then(asked::read);
+            if let Some(called) = &this.info.called {
+                rpc::read(called).note(&mut summary);
+            }
             summary.bytes = *this.bytes;
             summary.ms = this.info.started.elapsed().as_millis() as u64;
             // With a known Content-Length the server stops polling once it has
@@ -246,6 +253,8 @@ mod tests {
             ms: 0,
             completed: true,
             usage: None,
+            rpc_method: None,
+            rpc_name: None,
         }
     }
 

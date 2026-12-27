@@ -509,9 +509,13 @@ a server, moving it, replacing its key and granting it to a client key
 [wait for approval](#approving-sensitive-changes).
 
 Each forwarded call is a line in the request log (`homebase usage
---requests`), under the server's name: when, which client key, the status
-and the size of the answer, and nothing of what was asked or answered. These
-lines are left out of the usage totals. A call refused because the key was
+--requests`), under the server's name: when, which client key, the status,
+the size of the answer, and what the call was for, as in `POST tools/call
+search`. That is the JSON-RPC method and, for a tool call, the tool's name,
+taken from the `Mcp-Method` and `Mcp-Name` request headers when the client
+sends them and otherwise read from the message as it passes (up to 1 MiB).
+Arguments and results are never kept. These lines are left out of the usage
+totals. A call refused because the key was
 not granted the server is written to the audit log instead, once in ten
 minutes for each client key and server.
 
@@ -1107,7 +1111,7 @@ that a key reaches only what it was granted and learns nothing about the
 rest, that keyless loopback access is refused, that a stored key does not
 follow a server to another address, that an answer streams and only a
 listening stream may go quiet, and that calls are logged apart from
-inference. One test puts a second gateway's own MCP server behind the first
+inference, with their method and tool name and none of their arguments. One test puts a second gateway's own MCP server behind the first
 and drives it through `/mcp/<name>` with the SDK's client in both protocol
 styles. The approvals tests cover each change that waits, and the
 command-line test the whole life of a server through the real binary,

@@ -148,7 +148,7 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
                     when(r.ts),
                     s.provider.clone(),
                     s.client.clone(),
-                    format!("{} {}", s.method, s.path),
+                    format::request(s),
                     if s.completed {
                         s.status.to_string()
                     } else {

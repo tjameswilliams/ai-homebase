@@ -924,6 +924,13 @@ pub struct RequestSummary {
     /// carried no usage the gateway could read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// For a call to a proxied MCP server: the JSON-RPC method, such as
+    /// `tools/call`, when the call said one the gateway could read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_method: Option<String>,
+    /// The tool a `tools/call` was for. Never its arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

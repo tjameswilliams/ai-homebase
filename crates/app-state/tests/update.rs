@@ -99,6 +99,8 @@ fn request(seq: u64, provider: &str, status: u16, completed: bool) -> Event {
             ms: 250,
             completed,
             usage: None,
+            rpc_method: None,
+            rpc_name: None,
         }),
     }
 }

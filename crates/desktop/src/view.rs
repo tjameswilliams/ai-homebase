@@ -639,7 +639,7 @@ fn activity(ui: &mut Ui, model: &Model, asked: &mut Asked) {
                 EventKind::RequestFinished(r) => {
                     cell(row, &r.provider, Tone::Plain);
                     cell(row, &r.client, Tone::Plain);
-                    cell(row, format!("{} {}", r.method, r.path), Tone::Plain);
+                    cell(row, format::request(r), Tone::Plain);
                     let (status, tone) = describe::request_status(r);
                     cell(row, status, tone);
                     cell(row, format::bytes(r.bytes), Tone::Plain);

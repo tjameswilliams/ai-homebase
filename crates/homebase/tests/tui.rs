@@ -114,6 +114,8 @@ fn request(seq: u64, provider: &str, path: &str, status: u16, completed: bool) -
                 cache_read_tokens: Some(1000),
                 ..Usage::default()
             }),
+            rpc_method: None,
+            rpc_name: None,
         }),
     }
 }

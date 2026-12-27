@@ -163,6 +163,11 @@ CREATE TABLE client_mcp_grants (
     server TEXT NOT NULL,
     PRIMARY KEY (client, server)
 ) STRICT;
+
+-- What a call to an MCP server was for: its JSON-RPC method and, for a
+-- tool call, the tool. Never arguments or results.
+ALTER TABLE requests ADD COLUMN rpc_method TEXT;
+ALTER TABLE requests ADD COLUMN rpc_name TEXT;
 ";
 
 pub fn now() -> i64 {
@@ -1152,9 +1157,9 @@ impl Store {
                 "INSERT INTO requests (ts, provider, surface, client, method, path, status, bytes,
                     ms, completed, model, input_tokens, output_tokens, cache_read_tokens,
                     cache_write_tokens, reasoning_tokens, cost_nanos, characters, audio_ms,
-                    images)
+                    images, rpc_method, rpc_name)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                         ?18, ?19, ?20)",
+                         ?18, ?19, ?20, ?21, ?22)",
             )?;
             // SQLite integers are signed; a count beyond that range is not real.
             let int = |value: Option<u64>| value.and_then(|v| i64::try_from(v).ok());
@@ -1181,6 +1186,8 @@ impl Store {
                     int(usage.and_then(|u| u.characters)),
                     int(usage.and_then(|u| u.audio_ms)),
                     int(usage.and_then(|u| u.images)),
+                    r.rpc_method,
+                    r.rpc_name,
                 ])?;
             }
         }
@@ -1198,7 +1205,8 @@ impl Store {
         let mut stmt = conn.prepare_cached(
             "SELECT id, ts, provider, surface, client, method, path, status, bytes, ms, completed,
                     model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    reasoning_tokens, cost_nanos, characters, audio_ms, images
+                    reasoning_tokens, cost_nanos, characters, audio_ms, images, rpc_method,
+                    rpc_name
              FROM requests WHERE ?2 IS NULL OR provider = ?2
              ORDER BY id DESC LIMIT ?1",
         )?;
@@ -1233,6 +1241,8 @@ impl Store {
                     ms: count(r, 9)?.unwrap_or(0),
                     completed: r.get(10)?,
                     usage: known.then_some(usage),
+                    rpc_method: r.get(21)?,
+                    rpc_name: r.get(22)?,
                 },
             })
         })?;
@@ -1836,6 +1846,8 @@ mod tests {
             ms: 1,
             completed: true,
             usage: Some(usage),
+            rpc_method: None,
+            rpc_name: None,
         };
         let spoken = Usage {
             model: Some("tts".into()),
@@ -2106,5 +2118,56 @@ mod tests {
             .query_row("SELECT count(*) FROM client_mcp_grants", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn the_request_log_keeps_what_an_mcp_call_was_for() {
+        let store = Store::in_memory().unwrap();
+        let call = |method: Option<&str>, name: Option<&str>| RequestSummary {
+            provider: "notes".into(),
+            surface: "mcp".into(),
+            client: "c".into(),
+            method: "POST".into(),
+            path: "/".into(),
+            status: 200,
+            bytes: 1,
+            ms: 1,
+            completed: true,
+            usage: None,
+            rpc_method: method.map(str::to_owned),
+            rpc_name: name.map(str::to_owned),
+        };
+        store
+            .log_requests(&[
+                (100, call(Some("tools/call"), Some("search"))),
+                (101, call(Some("tools/list"), None)),
+                (102, call(None, None)),
+            ])
+            .unwrap();
+        let seen: Vec<_> = store
+            .recent_requests(5, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.summary.rpc_method, r.summary.rpc_name))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (None, None),
+                (Some("tools/list".to_owned()), None),
+                (Some("tools/call".to_owned()), Some("search".to_owned())),
+            ]
+        );
+        // None of them counts as usage.
+        let groups = store
+            .usage(UsageFilter {
+                since: 0,
+                until: 1000,
+                provider: None,
+                by_client: false,
+                by_day: false,
+            })
+            .unwrap();
+        assert!(groups.is_empty());
     }
 }

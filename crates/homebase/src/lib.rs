@@ -23,6 +23,7 @@ mod pages;
 pub mod paths;
 mod proxy;
 pub mod route;
+mod rpc;
 pub mod secret;
 pub mod server;
 pub mod service;

@@ -689,7 +689,7 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
                     time,
                     Cell::from(r.provider.clone()),
                     Cell::from(r.client.clone()),
-                    Cell::from(format!("{} {}", r.method, r.path)),
+                    Cell::from(format::request(r)),
                     Cell::from(status).style(style),
                     Cell::from(format::bytes(r.bytes)),
                     Cell::from(format::millis(r.ms)),

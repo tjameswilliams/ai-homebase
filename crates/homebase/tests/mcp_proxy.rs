@@ -752,6 +752,7 @@ async fn calls_are_logged_apart_from_what_providers_were_asked() {
     let resp = http
         .post(format!("{}/mcp/tools?x=1", running.url()))
         .header("authorization", format!("Bearer {CLIENT_KEY}"))
+        .header("content-type", "application/json")
         .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         .send()
         .await
@@ -779,6 +780,9 @@ async fn calls_are_logged_apart_from_what_providers_were_asked() {
     assert_eq!(row.status, 200);
     assert_eq!(row.bytes, answer.len() as u64);
     assert!(row.completed && row.usage.is_none());
+    // What the call was for is read from the message, which is not kept.
+    assert_eq!(row.rpc_method.as_deref(), Some("tools/list"));
+    assert_eq!(row.rpc_name, None);
     assert_eq!(admin.requests(10, Some("tools")).await.unwrap().len(), 1);
 
     // It is no inference request: usage reports do not count it, as a
@@ -841,6 +845,155 @@ async fn a_subscriber_that_does_not_know_the_new_event_is_told_to_read_again() {
     assert!(seen.contains("event: reset"), "{seen}");
     assert!(seen.contains(&format!("id: {}", event.seq)), "{seen}");
     assert!(!seen.contains("mcp_server_changed"), "{seen}");
+}
+
+/// The request log's newest rows, once there are `count` of them.
+async fn logged(admin: &Client, count: usize) -> Vec<homebase_api::RequestSummary> {
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = admin.requests(50, None).await.unwrap();
+        if rows.len() >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), count, "{rows:?}");
+    rows.into_iter().map(|row| row.summary).collect()
+}
+
+#[tokio::test]
+async fn the_log_says_what_each_call_was_for_and_nothing_of_what_it_carried() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(config_for(mock.addr)).await;
+    let admin = socket_client(&running);
+    let http = reqwest::Client::new();
+    let post = |server: &str| {
+        http.post(format!("{}/mcp/{server}", running.url()))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+    };
+    let secret = "the-argument-nobody-should-log";
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"search","arguments":{{"query":"{secret}"}}}}}}"#
+    );
+    let what = |row: &homebase_api::RequestSummary| {
+        (
+            row.method.clone(),
+            row.rpc_method.clone().unwrap_or_default(),
+            row.rpc_name.clone().unwrap_or_default(),
+        )
+    };
+    let expect =
+        |method: &str, rpc: &str, name: &str| (method.to_owned(), rpc.to_owned(), name.to_owned());
+
+    // A client of an older protocol version says nothing in its headers:
+    // the message is read as it passes, and reaches the server unchanged.
+    let got = json(
+        post("tools")
+            .header("content-type", "application/json")
+            .body(call.clone())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["body"], call);
+    let rows = logged(&admin, 1).await;
+    assert_eq!(what(&rows[0]), expect("POST", "tools/call", "search"));
+
+    // A current client says it in headers, which are passed on as sent.
+    let got = json(
+        post("tools")
+            .header("content-type", "application/json")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "fetch")
+            .body(call.clone())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["headers"]["mcp-method"], "tools/call");
+    assert_eq!(got["headers"]["mcp-name"], "fetch");
+    let rows = logged(&admin, 2).await;
+    assert_eq!(what(&rows[0]), expect("POST", "tools/call", "fetch"));
+
+    // Several messages together are logged as the first that asks.
+    post("tools")
+        .header("content-type", "application/json")
+        .body(r#"[{"jsonrpc":"2.0","id":1,"result":{}},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let rows = logged(&admin, 3).await;
+    assert_eq!(what(&rows[0]), expect("POST", "ping", ""));
+
+    // What cannot be read is logged without a method, and still forwarded.
+    for (content_type, body) in [
+        ("application/json", "{not json"),
+        ("text/plain", r#"{"method":"tools/list"}"#),
+    ] {
+        let got = json(
+            post("tools")
+                .header("content-type", content_type)
+                .body(body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(got["body"], body);
+    }
+    let rows = logged(&admin, 5).await;
+    assert_eq!(what(&rows[0]), expect("POST", "", ""));
+    assert_eq!(what(&rows[1]), expect("POST", "", ""));
+
+    // A stream opened to listen has nothing to say what it is for.
+    http.get(format!("{}/mcp/tools", running.url()))
+        .header("authorization", format!("Bearer {CLIENT_KEY}"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let rows = logged(&admin, 6).await;
+    assert_eq!(what(&rows[0]), expect("GET", "", ""));
+
+    // A call that never got an answer is logged with what it was for.
+    let failed = post("dead")
+        .header("content-type", "application/json")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "search")
+        .body(call.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 502);
+    let rows = logged(&admin, 7).await;
+    assert_eq!(rows[0].status, 502);
+    assert_eq!(what(&rows[0]), expect("POST", "tools/call", "search"));
+
+    // The arguments are nowhere: not in the log, not in the audit log.
+    let log = serde_json::to_string(&admin.requests(50, None).await.unwrap()).unwrap();
+    assert!(!log.contains(secret) && !log.contains("query"), "{log}");
+    let audit = serde_json::to_string(&admin.audit(50).await.unwrap()).unwrap();
+    assert!(!audit.contains(secret));
+
+    // An inference request is logged as it always was.
+    let answer = http
+        .post(format!("{}/mcp/tools", running.url()))
+        .header("authorization", format!("Bearer {CLIENT_KEY}"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    let rows = logged(&admin, 8).await;
+    assert_eq!(what(&rows[0]), expect("POST", "", ""));
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +1067,12 @@ async fn an_mcp_client_works_through_the_gateway_in_both_protocol_styles() {
     assert!(rows.len() >= 2, "{rows:?}");
     assert!(rows.iter().all(|r| r.summary.surface == "mcp"));
     assert!(rows.iter().all(|r| r.summary.client == "agent"));
+    // Whichever way the SDK's client says what it asks, it is in the log.
+    let listed = rows
+        .iter()
+        .filter(|r| r.summary.rpc_method.as_deref() == Some("tools/list"))
+        .count();
+    assert!(listed >= 2, "{rows:?}");
 
     // What the far server refuses comes back as it was sent. The far key
     // itself is not a key of the near gateway.
