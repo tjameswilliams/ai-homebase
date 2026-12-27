@@ -85,7 +85,7 @@ pub(crate) fn plan(
     let dialect = match surface {
         SurfaceKind::OpenAi => Dialect::OpenAi,
         SurfaceKind::Anthropic => Dialect::Anthropic,
-        SurfaceKind::Raw => return None,
+        SurfaceKind::Raw | SurfaceKind::Mcp => return None,
     };
     if method != Method::POST || !status.is_success() {
         return None;

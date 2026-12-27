@@ -666,7 +666,16 @@ fn activity(ui: &mut Ui, model: &Model, asked: &mut Asked) {
                 EventKind::ApprovalsChanged => {
                     other(row, "", "", "approvals changed".into(), Tone::Warn);
                 }
-                EventKind::Reset => other(row, "", "", String::new(), Tone::Plain),
+                EventKind::McpServerChanged { name, change } => other(
+                    row,
+                    name,
+                    "",
+                    format!("MCP server {}", format::change(*change)),
+                    Tone::Warn,
+                ),
+                EventKind::Reset | EventKind::Unknown => {
+                    other(row, "", "", String::new(), Tone::Plain);
+                }
             }
         },
     );

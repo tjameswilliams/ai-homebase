@@ -52,6 +52,7 @@ Version 0.1. It runs on Linux and macOS.
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
+| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to | A command that tests one; views of them in the terminal interface, the desktop window and the status page; tools for agents |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -92,6 +93,9 @@ still change between versions.
 - Serves all of this to agents as an MCP server, with the tools on offer
   decided by the role of the key the agent holds, and no tool that touches
   a provider key.
+- Proxies remote MCP servers that take a fixed key, at `/mcp/<name>`: the
+  server's key stays on the gateway, and a client key reaches only the
+  servers it was granted.
 
 ## Install
 
@@ -442,6 +446,80 @@ pinned to an exact version. It answers with plain JSON, offers no event
 stream to listen on, and does not use OAuth: the client key is the
 credential, as it is for inference.
 
+## Proxying MCP servers
+
+Apart from being an MCP server itself, the gateway can stand in front of
+other people's: a remote MCP server that takes a fixed key, or none. Register
+it once, enter its key once, and give each harness the gateway's address for
+it. The harness holds a gateway key; the server's key stays on the gateway,
+as a provider's does.
+
+```bash
+homebase mcp add notes https://mcp.example.com/mcp   # where the server is
+homebase mcp set-key notes                           # prompted, never shown again
+homebase client add my-agent --mcp notes             # a key that may reach it
+homebase mcp connect notes                           # the settings to paste
+```
+
+The server is then at `/mcp/notes` on the gateway. `homebase mcp connect
+notes` prints the command for Claude Code and for opencode; any other client
+is given that address, Streamable HTTP, and `Authorization: Bearer <client
+key>`. (`homebase mcp connect` with no name, and `homebase mcp stdio`, are
+about the gateway's [own MCP server](#for-agents-the-mcp-server).)
+
+- **One address, one server.** A request to `/mcp/<name>` goes to the
+  registered address exactly, with the caller's query string, and the answer
+  comes back as the server sent it, event streams included. The gateway does
+  not read or change the messages, and does not merge several servers behind
+  one address. Nothing is served below `/mcp/<name>/`.
+- **The key is swapped.** The caller's gateway key (`Authorization: Bearer`
+  or `x-api-key`) is removed, and the server's stored key is sent as
+  `Authorization: Bearer <key>`. `--auth-header` changes that: `x-api-key`,
+  `none`, or the name of another header that carries the bare key.
+- **A client key reaches a server only if it was granted it.** Existing keys
+  reach none. `homebase client grant <client> <server>...` adds servers,
+  `homebase client revoke` takes them away, and `all` means every server,
+  including ones added later. A grant has nothing to do with the key's
+  role: an `inference` key with a grant can call that server and still
+  cannot see the registry. Keyless access on loopback never reaches an MCP
+  server.
+- **One key for each server.** Everyone whose client key was granted a
+  server acts there as the owner of its stored key. Two people who should
+  act as themselves register the server twice, under two names, each with
+  its own key and granted to a different client key.
+- **Servers that sign each person in with OAuth are not proxied.** homebase
+  does not store, forward or act on OAuth tokens. Add such a server to each
+  harness directly, as before, so that each person signs in as themself.
+  Servers started as a local command (stdio) and the older HTTP+SSE
+  transport are not proxied either.
+
+```bash
+homebase mcp list
+homebase mcp show notes
+homebase mcp update notes --server-url https://mcp.example.com/v2/mcp
+homebase mcp disable notes      # and enable
+homebase mcp clear-key notes
+homebase mcp remove notes       # with its key and every grant of it
+```
+
+A stored key is bound to the address it was entered for, as a provider's
+is: after a move to another host, port or scheme the gateway refuses to
+send it until it is entered again. Once a passkey is enrolled, registering
+a server, moving it, replacing its key and granting it to a client key
+[wait for approval](#approving-sensitive-changes).
+
+Each forwarded call is a line in the request log (`homebase usage
+--requests`), under the server's name: when, which client key, the status
+and the size of the answer, and nothing of what was asked or answered. These
+lines are left out of the usage totals. A call refused because the key was
+not granted the server is written to the audit log instead, once in ten
+minutes for each client key and server.
+
+The connect and first-byte timeouts work as they do for a provider. The idle
+timeout (300 seconds unless set) cuts the answer to a call that goes silent;
+a stream the client opens with `GET` to listen for the server's own messages
+is silent by design and is left open.
+
 ## Terminal interface
 
 ```bash
@@ -615,16 +693,18 @@ What to know before relying on it:
 
 ## Who may call it
 
-| Caller | Inference | Admin API and MCP |
-|---|---|---|
-| Loopback, while no client key exists | allowed without a key | refused |
-| Any address, with a client key | allowed | by the key's role |
-| Non-loopback listener, while no client key exists | refused | refused |
-| The admin socket (local file, mode 0660) | not served there | full access |
+| Caller | Inference | Proxied MCP servers | Admin API and the gateway's MCP server |
+|---|---|---|---|
+| Loopback, while no client key exists | allowed without a key | refused | refused |
+| Any address, with a client key | allowed | the servers the key was granted | by the key's role |
+| Non-loopback listener, while no client key exists | refused | refused | refused |
+| The admin socket (local file, mode 0660) | not served there | not served there | full access |
 
 Client keys have a role: `inference` (proxy only), `read` (also view the
 registry), `operate` (also test, enable and disable providers) or `admin`
-(everything). Creating the first client key ends keyless access.
+(everything). Creating the first client key ends keyless access. Which
+[proxied MCP servers](#proxying-mcp-servers) a key reaches is a separate
+list, set by an administrator, and no role includes any.
 
 A caller can ask for less than its key allows by sending
 `x-homebase-role: read` (or `operate`). The header can lower a role and
@@ -672,6 +752,9 @@ interface, the admin API, the admin socket or an agent over MCP.
 | Replacing or deleting a provider key | Entering a provider's first key |
 | Removing a provider | Starting balances |
 | Creating a client key with the `admin` role | Client keys with any other role, and removing a client key |
+| Registering a proxied MCP server, or moving one to another host, port or scheme | Switching one on or off, its timeouts, how its key is sent |
+| Replacing or deleting an MCP server's key, and removing the server | Entering an MCP server's first key |
+| Granting an MCP server to a client key | Taking a grant away |
 | Enrolling or removing a passkey | The address clients are told to use |
 
 A change that waits is not made. The command line prints what was asked for
@@ -819,6 +902,9 @@ base URL is later changed to a different host, port or scheme, the gateway
 refuses to send the key there until the key is entered again. Changing where a
 provider points therefore cannot be used to capture its key.
 
+The key of a proxied MCP server is sealed and bound to its address in the
+same way.
+
 Client keys are stored as SHA-256 hashes and shown once, when created.
 
 ## Running as a service
@@ -891,9 +977,10 @@ those headers, including your Tailscale login, before forwarding to a provider.
 ## Configuration file
 
 Optional. See [`homebase.example.toml`](homebase.example.toml). It holds the
-gateway's own settings and, if you prefer files to commands, providers and
-client keys. Entries declared there are read-only through the API and never
-contain a key: each secret is named by an environment variable or a file path.
+gateway's own settings and, if you prefer files to commands, providers,
+proxied MCP servers and client keys with the servers they may reach. Entries
+declared there are read-only through the API and never contain a key: each
+secret is named by an environment variable or a file path.
 
 ## Admin API
 
@@ -919,7 +1006,15 @@ typed client in `homebase-client`.
 | `PUT`, `DELETE /providers/{name}/balance/anchor` | admin | enter or remove a starting balance |
 | `GET /usage?since=&until=&provider=&by=` | read | totals; `by` is any of `provider,model,client,day` |
 | `GET /requests?limit=&provider=` | read | the request log, newest first |
-| `GET`, `POST /clients`, `DELETE /clients/{name}` | admin | client keys |
+| `GET /clients` | read | client keys, without the keys |
+| `POST /clients`, `DELETE /clients/{name}` | admin | create or revoke a client key |
+| `PATCH /clients/{name}` | admin | replace the list of MCP servers the key may reach |
+| `GET /mcp-servers`, `GET /mcp-servers/{name}` | read | the proxied MCP servers, without keys |
+| `POST /mcp-servers` | admin | register one |
+| `PATCH /mcp-servers/{name}` | operate to enable or disable, admin to change the address | |
+| `DELETE /mcp-servers/{name}` | admin | remove one, its key and its grants |
+| `PUT`, `DELETE /mcp-servers/{name}/key` | admin | set or clear its key |
+| `GET /mcp-servers/{name}/client-config` | read | harness settings |
 | `GET`, `PUT /settings` | read, admin | the address clients are told to use |
 | `GET /audit` | read | who changed what |
 | `GET /pending?all=`, `GET /pending/{id}` | read | changes waiting for approval, and decided ones |
@@ -927,7 +1022,7 @@ typed client in `homebase-client`.
 | `GET /passkeys` | read | the enrolled passkeys |
 | `POST /passkeys`, `DELETE /passkeys/{name}` | admin | ask to enrol or remove one; the first only on the admin socket |
 | `POST /web/link` | read | a one-time link that signs a browser in to the status page |
-| `GET /events` | read | server-sent events; resumes with `Last-Event-ID` |
+| `GET /events` | read | server-sent events; resumes with `Last-Event-ID`. With `?mcp=1` a change to an MCP server is sent as `mcp_server_changed`; without it, as `reset`, which older clients already understand |
 
 ## Tests
 
@@ -1006,6 +1101,18 @@ that nothing any tool returns contains a provider key, a client key or a
 key's fingerprint, and that the endpoint refuses whoever the admin API
 refuses.
 
+Proxied MCP servers are tested against the mock, which reports what it was
+sent: that the gateway key is replaced by the server's and reaches nowhere,
+that a key reaches only what it was granted and learns nothing about the
+rest, that keyless loopback access is refused, that a stored key does not
+follow a server to another address, that an answer streams and only a
+listening stream may go quiet, and that calls are logged apart from
+inference. One test puts a second gateway's own MCP server behind the first
+and drives it through `/mcp/<name>` with the SDK's client in both protocol
+styles. The approvals tests cover each change that waits, and the
+command-line test the whole life of a server through the real binary,
+across a restart.
+
 ## Layout
 
 | Path | Contents |
@@ -1017,6 +1124,7 @@ refuses.
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
 | `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
+| `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
 | `packaging/` | the systemd unit, as generated by `service install`; the release build script, the Debian package scripts, the apt repository builder and the Homebrew formula generator; the window's icon, its Mac app bundle script and its Linux desktop entry |
 

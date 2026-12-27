@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use homebase_api::{
-    AddPasskey, Approvals, CreateClient, CreateProvider, CreatedClient, Detail, Enrolment,
-    EventKind, PasskeyView, PendingChange, PendingState, Role, UpdateProvider,
+    ALL_MCP_SERVERS, AddPasskey, Approvals, CreateClient, CreateMcpServer, CreateProvider,
+    CreatedClient, Detail, Enrolment, EventKind, PasskeyView, PendingChange, PendingState, Role,
+    UpdateMcpServer, UpdateProvider,
 };
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{
@@ -57,14 +58,54 @@ const USER: &str = "approval_user";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(super) enum Operation {
-    CreateProvider { req: CreateProvider },
-    UpdateProvider { name: String, req: UpdateProvider },
-    RemoveProvider { name: String },
-    SetKey { name: String, key: String },
-    ClearKey { name: String },
-    CreateClient { req: CreateClient },
-    AddPasskey { name: String },
-    RemovePasskey { id: String },
+    CreateProvider {
+        req: CreateProvider,
+    },
+    UpdateProvider {
+        name: String,
+        req: UpdateProvider,
+    },
+    RemoveProvider {
+        name: String,
+    },
+    SetKey {
+        name: String,
+        key: String,
+    },
+    ClearKey {
+        name: String,
+    },
+    CreateClient {
+        req: CreateClient,
+    },
+    AddPasskey {
+        name: String,
+    },
+    RemovePasskey {
+        id: String,
+    },
+    CreateMcpServer {
+        req: CreateMcpServer,
+    },
+    UpdateMcpServer {
+        name: String,
+        req: UpdateMcpServer,
+    },
+    RemoveMcpServer {
+        name: String,
+    },
+    SetMcpKey {
+        name: String,
+        key: String,
+    },
+    ClearMcpKey {
+        name: String,
+    },
+    /// The whole list of MCP servers a client key may reach from then on.
+    SetClientGrants {
+        name: String,
+        mcp: Vec<String>,
+    },
 }
 
 /// What approving a change produced, beyond the change itself.
@@ -174,6 +215,17 @@ pub(super) fn random_hex(bytes: usize) -> anyhow::Result<String> {
     aws_lc_rs::rand::fill(&mut raw)
         .map_err(|_| anyhow::anyhow!("the system random generator failed"))?;
     Ok(hex::encode(raw))
+}
+
+/// A list of granted MCP servers, as a person would say it.
+fn grants_in_words(servers: &[String]) -> String {
+    if servers.iter().any(|server| server == ALL_MCP_SERVERS) {
+        "every MCP server, including ones added later".to_owned()
+    } else if servers.is_empty() {
+        "none".to_owned()
+    } else {
+        servers.join(", ")
+    }
 }
 
 fn detail(label: &str, value: impl Into<String>) -> Detail {
@@ -391,6 +443,13 @@ impl Gateway {
     fn describe(&self, op: &Operation) -> Op<(&'static str, String, String, Vec<Detail>)> {
         let origins_of =
             |spec| -> Op<String> { Ok(unique(&spec_origins(spec).map_err(invalid)?).join(", ")) };
+        let mcp_key_of = |name: &str| -> Op<Option<String>> {
+            Ok(self
+                .store
+                .mcp_server(name)?
+                .and_then(|row| row.key)
+                .map(|key| key.fingerprint))
+        };
         let key_of = |name: &str| -> Op<Option<String>> {
             Ok(self
                 .store
@@ -517,6 +576,103 @@ impl Gateway {
                     details,
                 )
             }
+            Operation::CreateMcpServer { req } => (
+                "mcp_server.create",
+                req.name.clone(),
+                format!("Add the MCP server {:?}", req.name),
+                vec![
+                    detail("Sends requests to", req.spec.url.clone()),
+                    detail(
+                        "Reached by",
+                        "no client key, until one is granted this server",
+                    ),
+                ],
+            ),
+            Operation::UpdateMcpServer { name, req } => {
+                let row = self.stored_mcp_server(name)?;
+                let mut details = vec![detail("Sends requests to now", row.spec.url.clone())];
+                if let Some(spec) = &req.spec {
+                    details.push(detail("Would send requests to", spec.url.clone()));
+                }
+                if row.key.is_some() {
+                    details.push(detail(
+                        "Stored key",
+                        "stays bound to the old address; the new one gets it only if it is entered again",
+                    ));
+                }
+                (
+                    "mcp_server.update",
+                    name.clone(),
+                    format!("Change where the MCP server {name:?} sends requests"),
+                    details,
+                )
+            }
+            Operation::RemoveMcpServer { name } => {
+                let row = self.stored_mcp_server(name)?;
+                (
+                    "mcp_server.remove",
+                    name.clone(),
+                    format!("Remove the MCP server {name:?}"),
+                    vec![
+                        detail("Sends requests to", row.spec.url.clone()),
+                        detail(
+                            "Stored key",
+                            if row.key.is_some() {
+                                "removed with it"
+                            } else {
+                                "none"
+                            },
+                        ),
+                        detail("Grants", "taken from every client key that has one"),
+                    ],
+                )
+            }
+            Operation::SetMcpKey { name, key } => (
+                "mcp_server.set_key",
+                name.clone(),
+                format!("Replace the key of the MCP server {name:?}"),
+                vec![
+                    detail(
+                        "Fingerprint of the key now",
+                        mcp_key_of(name)?.unwrap_or_default(),
+                    ),
+                    detail(
+                        "Fingerprint of the new key",
+                        self.sealer.fingerprint(key.as_bytes()),
+                    ),
+                ],
+            ),
+            Operation::ClearMcpKey { name } => (
+                "mcp_server.clear_key",
+                name.clone(),
+                format!("Delete the key of the MCP server {name:?}"),
+                vec![detail(
+                    "Fingerprint of the key",
+                    mcp_key_of(name)?.unwrap_or_default(),
+                )],
+            ),
+            Operation::SetClientGrants { name, mcp } => {
+                let now = self
+                    .store
+                    .clients()?
+                    .into_iter()
+                    .find(|row| row.name == *name)
+                    .map(|row| row.mcp)
+                    .unwrap_or_default();
+                (
+                    "client.grant",
+                    name.clone(),
+                    format!("Let the client key {name:?} reach more MCP servers"),
+                    vec![
+                        detail("Reaches now", grants_in_words(&now)),
+                        detail("Would reach", grants_in_words(mcp)),
+                        detail(
+                            "Each server's key",
+                            "is used for this client's calls; the client never sees it",
+                        ),
+                    ],
+                )
+            }
         })
     }
 
@@ -552,6 +708,30 @@ impl Gateway {
             }
             Operation::RemovePasskey { id } => {
                 self.remove_passkey_now(actor, &id)?;
+                Applied::Done
+            }
+            Operation::CreateMcpServer { req } => {
+                self.create_mcp_server_now(actor, req)?;
+                Applied::Done
+            }
+            Operation::UpdateMcpServer { name, req } => {
+                self.update_mcp_server_now(actor, &name, req)?;
+                Applied::Done
+            }
+            Operation::RemoveMcpServer { name } => {
+                self.remove_mcp_server_now(actor, &name)?;
+                Applied::Done
+            }
+            Operation::SetMcpKey { name, key } => {
+                self.set_mcp_key_now(actor, &name, &key)?;
+                Applied::Done
+            }
+            Operation::ClearMcpKey { name } => {
+                self.clear_mcp_key_now(actor, &name)?;
+                Applied::Done
+            }
+            Operation::SetClientGrants { name, mcp } => {
+                self.set_client_grants_now(actor, &name, &mcp)?;
                 Applied::Done
             }
         })

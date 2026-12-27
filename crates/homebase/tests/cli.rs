@@ -1076,3 +1076,152 @@ async fn an_agent_on_this_machine_reaches_the_mcp_server_over_stdio() {
         "{answer}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_servers_and_grants_from_the_command_line() {
+    let mock = spawn_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &[]);
+    let url = format!("http://{}/notes/mcp", mock.addr);
+    let secret = "notes-key-0123456789";
+
+    assert!(ok(cli(dir, &["mcp", "list"])).contains("No MCP servers yet"));
+    let added = ok(cli(
+        dir,
+        &["mcp", "add", "notes", &url, "--auth-header", "x-notes-key"],
+    ));
+    assert!(added.contains("x-notes-key: <key>"), "{added}");
+    assert!(added.contains("/mcp/notes on the gateway"), "{added}");
+    assert!(
+        added.contains("homebase client grant <client> notes"),
+        "{added}"
+    );
+
+    // The key is read from standard input and never printed.
+    let keyed = cli_with_stdin(dir, &["mcp", "set-key", "notes"], &format!("{secret}\n"));
+    let shown = ok(keyed);
+    assert!(shown.contains("ends in 6789"), "{shown}");
+    assert!(!shown.contains(secret));
+    assert!(fails(cli_with_stdin(dir, &["mcp", "set-key", "nothing"], "x\n")).contains("nothing"));
+    let listed = ok(cli(dir, &["mcp", "list"]));
+    let line = row(&listed, "notes");
+    assert!(line.contains("enabled") && line.contains(&url) && line.contains("...6789"));
+    assert!(ok(cli(dir, &["status"])).contains("MCP servers:  1 (1 enabled)"));
+
+    // A key made with `--mcp` is printed alone on standard output, and may
+    // reach what it was given.
+    let made = cli(dir, &["client", "add", "agent", "--mcp", "notes"]);
+    let said = String::from_utf8_lossy(&made.stderr).into_owned();
+    let key = ok(made).trim().to_owned();
+    assert!(
+        key.starts_with("hb_") && !key.contains(char::is_whitespace),
+        "{key}"
+    );
+    assert!(said.contains("It may reach: notes"), "{said}");
+    // The restarted daemon listens where the first one did.
+    let gateway = daemon.url();
+    let call = |key: String| {
+        reqwest::Client::new()
+            .post(format!("{gateway}/mcp/notes"))
+            .header("authorization", format!("Bearer {key}"))
+            .body("{}")
+            .send()
+    };
+    let got: serde_json::Value = call(key.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(got["path"], "/notes/mcp");
+    assert_eq!(got["headers"]["x-notes-key"], secret);
+    assert!(got["headers"].get("authorization").is_none());
+
+    // A key made without it reaches nothing until granted.
+    let plain = ok(cli(dir, &["client", "add", "plain"])).trim().to_owned();
+    assert_eq!(call(plain.clone()).await.unwrap().status(), 403);
+    assert!(fails(cli(dir, &["client", "grant", "plain", "nothing"])).contains("nothing"));
+    assert!(fails(cli(dir, &["client", "grant", "nobody", "notes"])).contains("nobody"));
+    let granted = ok(cli(dir, &["client", "grant", "plain", "all"]));
+    assert_eq!(granted.trim(), "plain may reach: all");
+    assert_eq!(call(plain.clone()).await.unwrap().status(), 200);
+    let clients = ok(cli(dir, &["client", "list"]));
+    assert!(row(&clients, "plain").ends_with("all"), "{clients}");
+    assert!(row(&clients, "agent").ends_with("notes"), "{clients}");
+
+    // Revoking says so when there was nothing to take.
+    assert!(fails(cli(dir, &["client", "revoke", "plain", "notes"])).contains("was not granted"));
+    let revoked = ok(cli(dir, &["client", "revoke", "plain", "all"]));
+    assert_eq!(revoked.trim(), "plain may reach: -");
+    assert_eq!(call(plain).await.unwrap().status(), 403);
+
+    // The settings for an agent point at the gateway and name a variable.
+    let settings = ok(cli(
+        dir,
+        &[
+            "mcp",
+            "connect",
+            "notes",
+            "--gateway-url",
+            "https://gw.example",
+        ],
+    ));
+    assert!(
+        settings.contains("https://gw.example/mcp/notes"),
+        "{settings}"
+    );
+    assert!(settings.contains("HOMEBASE_CLIENT_KEY") && !settings.contains(&key));
+    // With no name, the same command still means the gateway's own server.
+    let own = ok(cli(
+        dir,
+        &["mcp", "connect", "--gateway-url", "https://gw.example"],
+    ));
+    assert!(
+        own.contains("https://gw.example/mcp") && !own.contains("/mcp/notes"),
+        "{own}"
+    );
+
+    // Off, on, moved, and gone; all of it survives a restart in between.
+    ok(cli(dir, &["mcp", "disable", "notes"]));
+    assert_eq!(call(key.clone()).await.unwrap().status(), 503);
+    ok(cli(dir, &["mcp", "enable", "notes"]));
+    assert!(fails(cli(dir, &["mcp", "update", "notes"])).contains("nothing to change"));
+    let moved = ok(cli(
+        dir,
+        &[
+            "mcp",
+            "update",
+            "notes",
+            "--idle-timeout",
+            "30",
+            "--auth-header",
+            "bearer",
+        ],
+    ));
+    assert!(
+        moved.contains("idle 30 s") && moved.contains("Authorization: Bearer <key>"),
+        "{moved}"
+    );
+
+    let port = daemon.port;
+    assert!(daemon.stop().success());
+    let daemon = Daemon::start(dir, port, &[]);
+    let got: serde_json::Value = call(key.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(got["headers"]["authorization"], format!("Bearer {secret}"));
+    let view: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["mcp", "show", "notes", "--json"]))).unwrap();
+    assert_eq!(view["spec"]["url"], url);
+    assert_eq!(view["has_key"], true);
+    assert!(!view.to_string().contains(secret));
+
+    // The key is not in any file in plain text.
+    for file in std::fs::read_dir(dir.join("state")).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+
+    ok(cli(dir, &["mcp", "clear-key", "notes"]));
+    assert_eq!(
+        ok(cli(dir, &["mcp", "remove", "notes"])).trim(),
+        "removed notes"
+    );
+    assert_eq!(call(key).await.unwrap().status(), 403);
+    assert!(row(&ok(cli(dir, &["client", "list"])), "agent").ends_with('-'));
+    drop(daemon);
+}

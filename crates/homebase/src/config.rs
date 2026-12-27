@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use homebase_api::{
-    AuthSpec, BalanceSpec, NamedAuth, PricingSpec, ProviderSpec, Role, SurfaceSpec,
+    ALL_MCP_SERVERS, AuthSpec, BalanceSpec, McpServerSpec, NamedAuth, PricingSpec, ProviderSpec,
+    Role, SurfaceSpec,
 };
 use http::HeaderName;
 use http::uri::{Authority, Scheme, Uri};
@@ -50,6 +51,8 @@ pub struct Config {
     pub clients: Vec<ClientKey>,
     /// Providers declared in the config file. They are read-only at runtime.
     pub providers: BTreeMap<String, ConfigProvider>,
+    /// MCP servers declared in the config file, read-only in the same way.
+    pub mcp_servers: BTreeMap<String, ConfigMcpServer>,
 }
 
 impl Default for Config {
@@ -62,6 +65,7 @@ impl Default for Config {
             request_log_days: DEFAULT_REQUEST_LOG_DAYS,
             clients: Vec::new(),
             providers: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -71,6 +75,8 @@ pub struct ClientKey {
     pub name: String,
     pub key: Secret,
     pub role: Role,
+    /// The MCP servers this key may reach, sorted.
+    pub mcp: Vec<String>,
 }
 
 /// A provider as declared: its description and, separately, its credential.
@@ -84,6 +90,32 @@ impl ConfigProvider {
     pub fn resolve(&self) -> Result<Provider> {
         resolve_provider(&self.spec, self.api_key.clone())
     }
+}
+
+/// An MCP server as declared: its description and, separately, its key.
+#[derive(Debug, Clone)]
+pub struct ConfigMcpServer {
+    pub spec: McpServerSpec,
+    pub api_key: Option<Secret>,
+}
+
+impl ConfigMcpServer {
+    pub fn resolve(&self) -> Result<McpServer> {
+        resolve_mcp_server(&self.spec, self.api_key.clone())
+    }
+}
+
+/// An MCP server ready to be proxied to.
+#[derive(Debug, Clone)]
+pub struct McpServer {
+    /// The credential injected upstream. `None` for servers that need none.
+    pub api_key: Option<Secret>,
+    /// The server's one endpoint, exactly as it was registered.
+    pub url: Uri,
+    /// `scheme://host:port` of `url`, in the form keys are bound to.
+    pub origin: String,
+    pub auth: Auth,
+    pub timeouts: Timeouts,
 }
 
 /// A provider ready to be proxied to.
@@ -281,6 +313,8 @@ struct FileConfig {
     clients: Vec<FileClient>,
     #[serde(default)]
     providers: BTreeMap<String, FileProvider>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, FileMcpServer>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -294,6 +328,22 @@ struct FileClient {
     key_env: Option<String>,
     key_file: Option<PathBuf>,
     role: Option<Role>,
+    /// MCP servers this key may reach; `"*"` for all of them.
+    #[serde(default)]
+    mcp: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMcpServer {
+    url: String,
+    api_key_env: Option<String>,
+    api_key_file: Option<PathBuf>,
+    auth: Option<AuthSpec>,
+    connect_timeout_secs: Option<f64>,
+    first_byte_timeout_secs: Option<f64>,
+    /// 0 disables the idle timeout.
+    idle_timeout_secs: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,10 +419,21 @@ impl Config {
             if key.expose().len() < 16 {
                 bail!("client {:?}: key is shorter than 16 characters", c.name);
             }
+            // In the file, as on the command line, `all` means every server.
+            let named: Vec<String> = c
+                .mcp
+                .iter()
+                .map(|server| match server.as_str() {
+                    "all" => ALL_MCP_SERVERS.to_owned(),
+                    other => other.to_owned(),
+                })
+                .collect();
+            let mcp = normalize_grants(&named).with_context(|| format!("client {:?}", c.name))?;
             clients.push(ClientKey {
                 name: c.name,
                 key,
                 role: c.role.unwrap_or(Role::Inference),
+                mcp,
             });
         }
 
@@ -410,6 +471,36 @@ impl Config {
             providers.insert(name, provider);
         }
 
+        let mut mcp_servers = BTreeMap::new();
+        for (name, m) in file.mcp_servers {
+            let server = (|| -> Result<ConfigMcpServer> {
+                validate_mcp_server_name(&name)?;
+                let api_key =
+                    resolver.resolve(m.api_key_env.as_deref(), m.api_key_file.as_deref())?;
+                // As for providers: the key is declared beside the address,
+                // so an auth setting without one is a mistake.
+                if api_key.is_none()
+                    && !matches!(m.auth, None | Some(AuthSpec::Named(NamedAuth::None)))
+                {
+                    bail!("auth is set but the server has no api_key_env or api_key_file");
+                }
+                let server = ConfigMcpServer {
+                    spec: McpServerSpec {
+                        url: m.url,
+                        auth: m.auth,
+                        connect_timeout_secs: m.connect_timeout_secs,
+                        first_byte_timeout_secs: m.first_byte_timeout_secs,
+                        idle_timeout_secs: m.idle_timeout_secs,
+                    },
+                    api_key,
+                };
+                server.resolve()?;
+                Ok(server)
+            })()
+            .with_context(|| format!("MCP server {name:?}"))?;
+            mcp_servers.insert(name, server);
+        }
+
         if let Some(url) = &file.public_url {
             BaseUrl::parse(url).context("public_url")?;
         }
@@ -422,6 +513,7 @@ impl Config {
             request_log_days: file.request_log_days.unwrap_or(DEFAULT_REQUEST_LOG_DAYS),
             clients,
             providers,
+            mcp_servers,
         })
     }
 }
@@ -456,6 +548,75 @@ pub fn validate_provider_name(name: &str) -> Result<()> {
         bail!("provider name {name:?} is reserved by the gateway");
     }
     Ok(())
+}
+
+/// MCP server names share the rules for provider names, but not the names
+/// themselves: the two are reached under different paths.
+pub fn validate_mcp_server_name(name: &str) -> Result<()> {
+    validate_name("MCP server", name)?;
+    // `homebase client grant <client> all` means every server.
+    if name == "all" {
+        bail!("MCP server name {name:?} is reserved by the gateway");
+    }
+    Ok(())
+}
+
+/// Check a list of MCP servers a client key may reach, and put it in order.
+/// The servers need not exist: a grant can be written before its server.
+pub fn normalize_grants(servers: &[String]) -> Result<Vec<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for server in servers {
+        if server != ALL_MCP_SERVERS {
+            validate_mcp_server_name(server)?;
+        }
+        out.insert(server.clone());
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Turn the description of an MCP server and an optional credential into
+/// something the proxy can use, checking every field on the way.
+pub fn resolve_mcp_server(spec: &McpServerSpec, api_key: Option<Secret>) -> Result<McpServer> {
+    // The same rules as a provider's base URL: http or https, a host, and
+    // neither credentials nor a query string.
+    let base = BaseUrl::parse(&spec.url).context("url")?;
+    let url: Uri = spec
+        .url
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid url {:?}", spec.url))?;
+    Ok(McpServer {
+        api_key,
+        url,
+        origin: base.origin(),
+        auth: resolve_auth(spec.auth.as_ref(), Auth::bearer()).context("auth")?,
+        timeouts: resolve_timeouts(
+            spec.connect_timeout_secs,
+            spec.first_byte_timeout_secs,
+            spec.idle_timeout_secs,
+        )?,
+    })
+}
+
+fn resolve_timeouts(
+    connect: Option<f64>,
+    first_byte: Option<f64>,
+    idle: Option<f64>,
+) -> Result<Timeouts> {
+    let defaults = Timeouts::default();
+    let timeouts = Timeouts {
+        connect: secs(connect, "connect_timeout_secs")?.unwrap_or(defaults.connect),
+        first_byte: secs(first_byte, "first_byte_timeout_secs")?.unwrap_or(defaults.first_byte),
+        idle: match secs(idle, "idle_timeout_secs")? {
+            None => defaults.idle,
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d),
+        },
+    };
+    if timeouts.connect.is_zero() || timeouts.first_byte.is_zero() {
+        bail!("connect_timeout_secs and first_byte_timeout_secs must be greater than zero");
+    }
+    Ok(timeouts)
 }
 
 /// Turn a description and an optional credential into something the proxy can
@@ -495,21 +656,11 @@ pub fn resolve_provider(spec: &ProviderSpec, api_key: Option<Secret>) -> Result<
         bail!("a provider needs at least one surface: openai, anthropic or raw");
     }
 
-    let defaults = Timeouts::default();
-    let timeouts = Timeouts {
-        connect: secs(spec.connect_timeout_secs, "connect_timeout_secs")?
-            .unwrap_or(defaults.connect),
-        first_byte: secs(spec.first_byte_timeout_secs, "first_byte_timeout_secs")?
-            .unwrap_or(defaults.first_byte),
-        idle: match secs(spec.idle_timeout_secs, "idle_timeout_secs")? {
-            None => defaults.idle,
-            Some(d) if d.is_zero() => None,
-            Some(d) => Some(d),
-        },
-    };
-    if timeouts.connect.is_zero() || timeouts.first_byte.is_zero() {
-        bail!("connect_timeout_secs and first_byte_timeout_secs must be greater than zero");
-    }
+    let timeouts = resolve_timeouts(
+        spec.connect_timeout_secs,
+        spec.first_byte_timeout_secs,
+        spec.idle_timeout_secs,
+    )?;
 
     let balance = spec
         .balance
@@ -890,6 +1041,67 @@ mod tests {
         ] {
             let err = match with(bad).and_then(|c| c.providers["p"].resolve().map(|_| ())) {
                 Ok(()) => panic!("accepted: {bad}"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(err.contains(why), "{bad}\n-> {err}");
+        }
+    }
+
+    #[test]
+    fn mcp_servers_and_grants_are_read_from_the_file() {
+        let text = r#"
+            [[clients]]
+            name = "laptop"
+            key_env = "CLIENT"
+            mcp = ["wiki", "notes", "wiki"]
+
+            [[clients]]
+            name = "phone"
+            key_env = "CLIENT"
+            mcp = ["all"]
+
+            [mcp_servers.notes]
+            url = "https://notes.example/mcp"
+            api_key_env = "NOTES"
+            auth = { header = "x-notes-key" }
+            idle_timeout_secs = 0
+
+            [mcp_servers.wiki]
+            url = "http://127.0.0.1:9000/mcp"
+            auth = "none"
+        "#;
+        let vars = [("CLIENT", "client-key-0123456789"), ("NOTES", "notes-key")];
+        let config = Config::from_toml(text, Path::new("."), &env(&vars)).unwrap();
+        assert_eq!(config.clients[0].mcp, ["notes", "wiki"]);
+        assert_eq!(config.clients[1].mcp, [ALL_MCP_SERVERS]);
+
+        let notes = config.mcp_servers["notes"].resolve().unwrap();
+        assert_eq!(notes.url.to_string(), "https://notes.example/mcp");
+        assert_eq!(notes.origin, "https://notes.example:443");
+        assert_eq!(notes.api_key.unwrap().expose(), "notes-key");
+        assert_eq!(notes.timeouts.idle, None);
+        let wiki = config.mcp_servers["wiki"].resolve().unwrap();
+        assert!(wiki.api_key.is_none() && wiki.auth.0.is_empty());
+
+        for (bad, why) in [
+            ("[mcp_servers.all]\nurl = \"https://a/mcp\"", "reserved"),
+            ("[mcp_servers.notes]\nurl = \"ftp://a/mcp\"", "url"),
+            ("[mcp_servers.notes]\nurl = \"https://u:p@a/mcp\"", "url"),
+            (
+                "[mcp_servers.notes]\nurl = \"https://a/mcp\"\napi_key = \"x\"",
+                "unknown field",
+            ),
+            (
+                "[mcp_servers.notes]\nurl = \"https://a/mcp\"\napi_key_env = \"MISSING\"",
+                "MISSING",
+            ),
+            (
+                "[[clients]]\nname = \"a\"\nkey_env = \"CLIENT\"\nmcp = [\"Bad Name\"]",
+                "client",
+            ),
+        ] {
+            let err = match Config::from_toml(bad, Path::new("."), &env(&vars)) {
+                Ok(_) => panic!("accepted: {bad}"),
                 Err(e) => format!("{e:#}"),
             };
             assert!(err.contains(why), "{bad}\n-> {err}");

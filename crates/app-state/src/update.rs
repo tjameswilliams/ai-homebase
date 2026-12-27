@@ -372,6 +372,14 @@ fn on_event(model: &mut Model, event: Event) -> Vec<Command> {
         ],
         // Events were missed; nothing held here can be trusted.
         EventKind::Reset => return vec![Command::LoadAll],
+        // Removing a server takes its grants away from client keys.
+        EventKind::McpServerChanged { .. } => vec![
+            Command::LoadClients,
+            Command::LoadStatus,
+            Command::LoadAudit,
+        ],
+        // From a newer gateway: nothing this build shows depends on it.
+        EventKind::Unknown => Vec::new(),
     };
     model.last_event = Some(event.seq);
     model.record(event);

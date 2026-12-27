@@ -39,6 +39,8 @@ listen = "127.0.0.1:8787"
 name = "laptop"
 key_env = "HOMEBASE_CLIENT_KEY"        # at least 16 characters
 # role = "inference"                   # or "read", "operate", "admin"
+# mcp = ["notes"]                      # proxied MCP servers it may reach
+#                                      # (see the end of this file), or ["all"]
 
 # The providers below match the built-in templates (`homebase templates`), so
 # `homebase provider add openai --template openai` registers the same thing.
@@ -143,3 +145,18 @@ kind = "none"                            # nothing to run out of
 #   auth        = "bearer" | "x-api-key" | "both" | "none"
 #                 | { header = "name", scheme = "Token" }
 #   extra_paths = ["files"]          allow more path prefixes than the API's own
+
+# --- Proxied MCP servers -----------------------------------------------------
+# A remote MCP server that takes a fixed key, or none, reached at /mcp/<name>
+# on the gateway by the client keys that list it under `mcp`. The same as
+# `homebase mcp add notes https://mcp.example.com/mcp`. Servers that sign each
+# person in with OAuth do not belong here: add those to each harness directly.
+# [mcp_servers.notes]
+# url = "https://mcp.example.com/mcp"
+# api_key_env = "NOTES_MCP_KEY"        # or api_key_file; leave out for none
+# auth = "bearer"                      # default; or "x-api-key", "none",
+#                                      # { header = "name", scheme = "Token" }
+# connect_timeout_secs     = 10
+# first_byte_timeout_secs  = 300
+# idle_timeout_secs        = 300       # for the answer to a call; a stream
+#                                      # opened to listen is never cut for it

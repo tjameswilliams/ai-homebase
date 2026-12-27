@@ -417,6 +417,83 @@ impl fmt::Debug for SetKey {
     }
 }
 
+// ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+/// In a client key's grants: every MCP server, including ones added later.
+/// It is not a valid server name, so it cannot be mistaken for one.
+pub const ALL_MCP_SERVERS: &str = "*";
+
+/// Everything about a proxied MCP server except its credential. The same
+/// shape is used in the config file, in the database and over the API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerSpec {
+    /// The server's one endpoint, as a harness would be given it.
+    pub url: String,
+    /// Which header carries the server's key. Default `bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSpec>,
+    /// TCP and TLS connection establishment. Default 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<f64>,
+    /// Request sent until response headers arrive. Default 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_secs: Option<f64>,
+    /// Longest silence allowed in the answer to a `POST`. Default 300; 0
+    /// disables it. A `GET` stream is only listened on and is never cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<f64>,
+}
+
+impl McpServerSpec {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            auth: None,
+            connect_timeout_secs: None,
+            first_byte_timeout_secs: None,
+            idle_timeout_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerView {
+    pub name: String,
+    pub source: Source,
+    pub enabled: bool,
+    pub spec: McpServerSpec,
+    /// Whether a key for the server is stored. It is never returned.
+    pub has_key: bool,
+    /// `unbound_surfaces` holds `"url"` when the server has moved to an
+    /// address the key was not entered for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyView>,
+    /// Unix seconds; 0 for servers from the config file.
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateMcpServer {
+    pub name: String,
+    pub spec: McpServerSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateMcpServer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<McpServerSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateView {
     pub id: String,
@@ -469,6 +546,10 @@ pub struct ClientView {
     /// from the config file.
     pub prefix: String,
     pub created_at: i64,
+    /// The MCP servers this key may reach through the gateway, by name;
+    /// [`ALL_MCP_SERVERS`] stands for every one. Sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -476,6 +557,13 @@ pub struct ClientView {
 pub struct CreateClient {
     pub name: String,
     pub role: Role,
+}
+
+/// Replaces the list of MCP servers a client key may reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateClient {
+    pub mcp: Vec<String>,
 }
 
 /// Returned once, when a client key is created. The key cannot be read again.
@@ -510,6 +598,10 @@ pub struct Status {
     pub providers: usize,
     pub providers_enabled: usize,
     pub clients: usize,
+    #[serde(default)]
+    pub mcp_servers: usize,
+    #[serde(default)]
+    pub mcp_servers_enabled: usize,
     /// Where the key that encrypts provider keys comes from.
     pub master_key_source: String,
     /// False when the registry lives in memory and is lost on exit.
@@ -775,6 +867,16 @@ pub enum EventKind {
     /// The subscriber missed events it can no longer be sent. It should
     /// re-read whatever state it displays.
     Reset,
+    /// A proxied MCP server was registered, changed or removed. Sent only
+    /// to subscribers that asked for it; the others are sent `Reset`.
+    McpServerChanged {
+        name: String,
+        change: Change,
+    },
+    /// A kind of event this build does not know. Never sent by a gateway of
+    /// the same version; a newer one may send it, and it can be ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 impl EventKind {
@@ -786,6 +888,8 @@ impl EventKind {
             EventKind::BalanceChanged { .. } => "balance_changed",
             EventKind::ApprovalsChanged => "approvals_changed",
             EventKind::Reset => "reset",
+            EventKind::McpServerChanged { .. } => "mcp_server_changed",
+            EventKind::Unknown => "unknown",
         }
     }
 }
@@ -1217,6 +1321,47 @@ mod tests {
                 header: "xi-api-key".into(),
                 scheme: None
             }
+        );
+    }
+
+    #[test]
+    fn an_event_of_a_kind_added_later_is_read_as_unknown() {
+        let later = r#"{"seq":9,"ts_ms":3,"type":"something_new","name":"x","extra":[1,2]}"#;
+        let event: Event = serde_json::from_str(later).unwrap();
+        assert_eq!(event.seq, 9);
+        assert_eq!(event.kind, EventKind::Unknown);
+
+        let known = Event {
+            seq: 10,
+            ts_ms: 4,
+            kind: EventKind::McpServerChanged {
+                name: "notes".into(),
+                change: Change::Created,
+            },
+        };
+        let json = serde_json::to_value(&known).unwrap();
+        assert_eq!(json["type"], "mcp_server_changed");
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), known);
+    }
+
+    #[test]
+    fn answers_from_an_older_gateway_still_parse() {
+        // Before MCP servers existed, a client key had no grants and the
+        // status no counts of them.
+        let client: ClientView = serde_json::from_str(
+            r#"{"name":"laptop","role":"inference","source":"stored","prefix":"hb_1","created_at":1}"#,
+        )
+        .unwrap();
+        assert!(client.mcp.is_empty());
+        // And a key with no grants is written as it always was.
+        assert!(serde_json::to_value(&client).unwrap().get("mcp").is_none());
+
+        let spec: McpServerSpec =
+            serde_json::from_str(r#"{"url":"https://example.com/mcp"}"#).unwrap();
+        assert_eq!(spec, McpServerSpec::new("https://example.com/mcp"));
+        assert!(
+            serde_json::from_str::<McpServerSpec>(r#"{"url":"https://e.com","api_key":"x"}"#)
+                .is_err()
         );
     }
 }

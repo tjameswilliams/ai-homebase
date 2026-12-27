@@ -720,7 +720,13 @@ fn activity(frame: &mut Frame, area: Rect, model: &Model) {
                 Cell::from(""),
                 Cell::from("approvals changed").style(warn()),
             ]),
-            EventKind::Reset => Row::new([time]),
+            EventKind::McpServerChanged { name, change } => Row::new([
+                time,
+                Cell::from(name.clone()),
+                Cell::from(""),
+                Cell::from(format!("MCP server {}", format::change(*change))).style(warn()),
+            ]),
+            EventKind::Reset | EventKind::Unknown => Row::new([time]),
         }
     });
     table(

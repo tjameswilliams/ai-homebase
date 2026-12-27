@@ -101,6 +101,8 @@ fn sample() -> Model {
         providers: 3,
         providers_enabled: 2,
         clients: 2,
+        mcp_servers: 0,
+        mcp_servers_enabled: 0,
         master_key_source: "systemd credential".into(),
         persistent: true,
         event_seq: 42,
@@ -184,6 +186,7 @@ fn sample() -> Model {
             source: Source::Config,
             prefix: "hb_52ab".into(),
             created_at: NOW - 86_400 * 40,
+            mcp: Vec::new(),
         },
         ClientView {
             name: "macbook".into(),
@@ -191,6 +194,7 @@ fn sample() -> Model {
             source: Source::Stored,
             prefix: "hb_c0de".into(),
             created_at: NOW - 3 * 3600,
+            mcp: Vec::new(),
         },
     ]);
     model.activity = [

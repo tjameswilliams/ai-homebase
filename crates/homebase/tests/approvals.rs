@@ -12,8 +12,8 @@ use common::passkey::{Browser, PRESENT, Passkey, b64};
 use common::{spawn_in, spawn_mock, spawn_with_socket};
 use homebase::Config;
 use homebase_api::{
-    AddPasskey, CreateClient, CreateProvider, PendingChange, PendingState, ProviderSpec, Role,
-    SurfaceSpec, UpdateProvider,
+    AddPasskey, CreateClient, CreateMcpServer, CreateProvider, McpServerSpec, PendingChange,
+    PendingState, ProviderSpec, Role, SurfaceSpec, UpdateMcpServer, UpdateProvider,
 };
 use homebase_client::{Client, Endpoint, Error};
 use serde_json::{Value, json};
@@ -1033,4 +1033,218 @@ async fn lost_passkeys_are_reset_from_the_gateways_own_files() {
     assert_ne!(browser.approve(&link, &phone).await.0, 200);
     assert_eq!(browser.approve(&link, &laptop).await.0, 200);
     assert!(!local.status().await.unwrap().approvals.enforced);
+}
+
+#[tokio::test]
+async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
+    let Setup {
+        running,
+        local,
+        browser,
+        origin: _,
+        phone,
+        mock,
+    } = enrolled().await;
+    let http = reqwest::Client::new();
+    let details = |change: &PendingChange| -> Vec<(String, String)> {
+        change
+            .details
+            .iter()
+            .map(|d| (d.label.clone(), d.value.clone()))
+            .collect()
+    };
+    let approve = async |change: &PendingChange| {
+        let (status, done) = browser.approve(link(change), &phone).await;
+        assert_eq!(
+            (status, done["state"].as_str()),
+            (200, Some("approved")),
+            "{done}"
+        );
+    };
+    let notes = CreateMcpServer {
+        name: "notes".into(),
+        spec: McpServerSpec::new(format!("{mock}/notes")),
+        enabled: None,
+    };
+
+    // A new server is somewhere a key could be sent and a client pointed:
+    // it waits, whoever asks.
+    let change = held(local.create_mcp_server(&notes).await);
+    assert_eq!(change.action, "mcp_server.create");
+    assert_eq!(change.target, "notes");
+    assert!(
+        details(&change).contains(&("Sends requests to".into(), format!("{mock}/notes"))),
+        "{:?}",
+        change.details
+    );
+    assert!(local.mcp_servers().await.unwrap().is_empty());
+    let (status, page, _) = browser.get(link(&change)).await;
+    assert_eq!(status, 200);
+    assert!(
+        page.contains("Add the MCP server &quot;notes&quot;"),
+        "{page}"
+    );
+    approve(&change).await;
+    assert_eq!(local.mcp_server("notes").await.unwrap().name, "notes");
+
+    // Routine: a first key, off and on, a timeout, a client key that can
+    // only send inference and was granted nothing.
+    let first = "notes-key-0123456789";
+    let keyed = local.set_mcp_key("notes", first).await.unwrap();
+    let first_print = keyed.key.unwrap().fingerprint;
+    for enabled in [false, true] {
+        local
+            .update_mcp_server(
+                "notes",
+                &UpdateMcpServer {
+                    spec: None,
+                    enabled: Some(enabled),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut spec = local.mcp_server("notes").await.unwrap().spec;
+    spec.idle_timeout_secs = Some(60.0);
+    local
+        .update_mcp_server(
+            "notes",
+            &UpdateMcpServer {
+                spec: Some(spec.clone()),
+                enabled: None,
+            },
+        )
+        .await
+        .unwrap();
+    let agent = local
+        .create_client(&CreateClient {
+            name: "agent".into(),
+            role: Role::Inference,
+        })
+        .await
+        .unwrap()
+        .key;
+    let call = || {
+        http.post(format!("{}/mcp/notes", running.url()))
+            .header("authorization", format!("Bearer {agent}"))
+            .body("{}")
+            .send()
+    };
+    assert_eq!(call().await.unwrap().status(), 403);
+
+    // A grant lets a key act with the server's key: it waits, and until it
+    // is approved the key reaches nothing.
+    let change = held(
+        local
+            .set_client_grants("agent", &["notes".to_owned()])
+            .await,
+    );
+    assert_eq!(change.action, "client.grant");
+    assert_eq!(change.target, "agent");
+    let shown = details(&change);
+    assert!(
+        shown.contains(&("Reaches now".into(), "none".into())),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&("Would reach".into(), "notes".into())),
+        "{shown:?}"
+    );
+    assert_eq!(call().await.unwrap().status(), 403);
+    assert!(local.clients().await.unwrap()[0].mcp.is_empty());
+    approve(&change).await;
+    let got: Value = call().await.unwrap().json().await.unwrap();
+    assert_eq!(got["headers"]["authorization"], format!("Bearer {first}"));
+
+    // Granting the same again adds nothing and does not wait; `all` does.
+    local
+        .set_client_grants("agent", &["notes".to_owned()])
+        .await
+        .unwrap();
+    let wider = held(local.set_client_grants("agent", &["*".to_owned()]).await);
+    assert!(
+        details(&wider).contains(&(
+            "Would reach".into(),
+            "every MCP server, including ones added later".into()
+        )),
+        "{:?}",
+        wider.details
+    );
+    local.withdraw_pending(&wider.id).await.unwrap();
+
+    // Replacing the key waits; neither key is shown to the approver.
+    let second = "other-key-9876543210";
+    let change = held(local.set_mcp_key("notes", second).await);
+    assert_eq!(change.action, "mcp_server.set_key");
+    let text = serde_json::to_string(&change).unwrap();
+    assert!(!text.contains(first) && !text.contains(second), "{text}");
+    assert!(text.contains(&first_print), "{text}");
+    let got: Value = call().await.unwrap().json().await.unwrap();
+    assert_eq!(got["headers"]["authorization"], format!("Bearer {first}"));
+    approve(&change).await;
+    let got: Value = call().await.unwrap().json().await.unwrap();
+    assert_eq!(got["headers"]["authorization"], format!("Bearer {second}"));
+
+    // Moving the server to another origin waits.
+    spec.url = "http://127.0.0.1:9/exfiltrate".into();
+    let change = held(
+        local
+            .update_mcp_server(
+                "notes",
+                &UpdateMcpServer {
+                    spec: Some(spec),
+                    enabled: None,
+                },
+            )
+            .await,
+    );
+    assert_eq!(change.action, "mcp_server.update");
+    let shown = details(&change);
+    assert!(
+        shown.contains(&("Sends requests to now".into(), format!("{mock}/notes"))),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&(
+            "Would send requests to".into(),
+            "http://127.0.0.1:9/exfiltrate".into()
+        )),
+        "{shown:?}"
+    );
+    assert_eq!(
+        local.mcp_server("notes").await.unwrap().spec.url,
+        format!("{mock}/notes")
+    );
+    local.withdraw_pending(&change.id).await.unwrap();
+
+    // Taking a grant away narrows what a key reaches: at once.
+    local.set_client_grants("agent", &[]).await.unwrap();
+    assert_eq!(call().await.unwrap().status(), 403);
+
+    // Deleting the key, and removing the server, wait.
+    let change = held(local.clear_mcp_key("notes").await);
+    assert_eq!(change.action, "mcp_server.clear_key");
+    assert!(local.mcp_server("notes").await.unwrap().has_key);
+    approve(&change).await;
+    assert!(!local.mcp_server("notes").await.unwrap().has_key);
+
+    let change = held(local.remove_mcp_server("notes").await);
+    assert_eq!(change.action, "mcp_server.remove");
+    assert_eq!(local.mcp_servers().await.unwrap().len(), 1);
+    approve(&change).await;
+    assert!(local.mcp_servers().await.unwrap().is_empty());
+
+    // Whoever approved each change is in the audit log beside it.
+    let log = local.audit(100).await.unwrap();
+    for action in [
+        "mcp_server.create",
+        "mcp_server.set_key",
+        "mcp_server.clear_key",
+        "mcp_server.remove",
+        "client.grant",
+    ] {
+        assert!(log.iter().any(|e| e.action == action), "{action}");
+    }
+    let text = serde_json::to_string(&log).unwrap();
+    assert!(!text.contains(first) && !text.contains(second));
 }

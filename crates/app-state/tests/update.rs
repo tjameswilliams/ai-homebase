@@ -398,6 +398,7 @@ fn a_client_key_is_created_shown_once_and_removed() {
         source: Source::Stored,
         prefix: "hb_1234".into(),
         created_at: NOW,
+        mcp: Vec::new(),
     };
     let commands = update(
         &mut model,

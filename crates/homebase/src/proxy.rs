@@ -1,21 +1,25 @@
 //! The data plane: authenticate the caller, pick the upstream, swap the
 //! credential, and forward bytes in both directions without touching them.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
 use homebase_api::RequestSummary;
 use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
+use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
 use crate::asked::{self, Endpoint, Watched};
 use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
-use crate::gateway::{Gateway, ProviderEntry};
-use crate::route::{self, Route, RouteError};
+use crate::gateway::{Gateway, ProviderEntry, Snapshot};
+use crate::mcp;
+use crate::route::{self, Route, RouteError, SurfaceKind};
+use crate::secret::Secret;
 use crate::session::{self, Tapped};
 use crate::unified;
 use crate::usage;
@@ -140,13 +144,32 @@ pub(crate) fn attach_key(
     uri: &http::Uri,
     auth: &Auth,
 ) -> Result<(), CredentialError> {
-    let Some(key) = &entry.provider.api_key else {
+    attach(
+        headers,
+        entry.provider.api_key.as_ref(),
+        entry.key_origins.as_ref(),
+        uri,
+        auth,
+    )
+}
+
+/// Set a stored credential on a request to `uri`, in the headers `auth`
+/// names, if there is one and `uri` is at an origin it was entered for
+/// (`bound`; `None` when the key was declared beside the address).
+fn attach(
+    headers: &mut HeaderMap,
+    key: Option<&Secret>,
+    bound: Option<&BTreeSet<String>>,
+    uri: &http::Uri,
+    auth: &Auth,
+) -> Result<(), CredentialError> {
+    let Some(key) = key else {
         return Ok(());
     };
     if auth.0.is_empty() {
         return Ok(());
     }
-    if let Some(bound) = &entry.key_origins {
+    if let Some(bound) = bound {
         let allowed = uri_origin(uri).is_some_and(|origin| bound.contains(&origin));
         if !allowed {
             return Err(CredentialError::OriginNotBound);
@@ -211,8 +234,253 @@ fn unified_tail(path: &str) -> Option<&str> {
     rest.strip_prefix('/')
 }
 
+/// The part of `path` after `/mcp/`, if it names a proxied MCP server. `/mcp`
+/// alone is the gateway's own server and never reaches the proxy.
+fn mcp_tail(path: &str) -> Option<&str> {
+    path.strip_prefix(mcp::PATH)?.strip_prefix('/')
+}
+
+/// A request sent upstream, and what is known about it so far.
+struct Sent {
+    response: Response<Incoming>,
+    summary: RequestSummary,
+    started: Instant,
+}
+
+/// Send `request` upstream and wait for the response headers, for at most
+/// `first_byte`. A failure is logged and reported, and comes back as the
+/// answer to give the caller. `upstream` is what the far end is called in
+/// that answer.
+async fn send(
+    gateway: &Arc<Gateway>,
+    client: &crate::upstream::UpstreamClient,
+    request: Request<Body>,
+    first_byte: Duration,
+    mut summary: RequestSummary,
+    upstream: &'static str,
+) -> Result<Sent, Response<Body>> {
+    let started = Instant::now();
+    let failed = |mut summary: RequestSummary, status: StatusCode| {
+        summary.status = status.as_u16();
+        summary.ms = started.elapsed().as_millis() as u64;
+        gateway.finished(summary);
+    };
+    let response = match tokio::time::timeout(first_byte, client.request(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::warn!(provider = %summary.provider, surface = %summary.surface, method = %summary.method, path = %summary.path, error = %e, connect = e.is_connect(), "upstream request failed");
+            let message = if e.is_connect() {
+                format!("could not connect to {upstream}")
+            } else {
+                format!("the connection to {upstream} failed before a response arrived")
+            };
+            failed(summary, StatusCode::BAD_GATEWAY);
+            return Err(gateway_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unreachable",
+                &message,
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(provider = %summary.provider, surface = %summary.surface, method = %summary.method, path = %summary.path, timeout = ?first_byte, "upstream sent no response headers in time");
+            failed(summary, StatusCode::GATEWAY_TIMEOUT);
+            return Err(gateway_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                &format!("{upstream} did not start responding within first_byte_timeout_secs"),
+            ));
+        }
+    };
+    summary.status = response.status().as_u16();
+    tracing::info!(
+        provider = %summary.provider,
+        surface = %summary.surface,
+        client = %summary.client,
+        method = %summary.method,
+        path = %summary.path,
+        status = summary.status,
+        ttfb_ms = started.elapsed().as_millis() as u64,
+        "upstream responded"
+    );
+    Ok(Sent {
+        response,
+        summary,
+        started,
+    })
+}
+
+/// A call to a proxied MCP server, `/mcp/<name>`. Unlike a provider, a
+/// server is reached only with a client key that was granted it: its stored
+/// key lets the caller act as the key's owner in someone else's service.
+async fn handle_mcp(
+    gateway: Arc<Gateway>,
+    snapshot: Arc<Snapshot>,
+    req: Request<Body>,
+    rest: &str,
+) -> Response<Body> {
+    // The keyless loopback allowance is for inference only.
+    let Some(client) = snapshot.find_client(req.headers()) else {
+        return if presented_key(req.headers()).is_some() {
+            gateway_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_client_key",
+                "the gateway client key was not recognised",
+            )
+        } else {
+            gateway_error(
+                StatusCode::UNAUTHORIZED,
+                "missing_client_key",
+                "an MCP server is reached with a gateway client key that was granted it; send the key as 'Authorization: Bearer <key>' or 'x-api-key'",
+            )
+        };
+    };
+    let (name, below) = rest.split_once('/').unwrap_or((rest, ""));
+    // The grant is checked before the name, so a key learns nothing about
+    // servers it was not given.
+    if !client.may_reach(name) {
+        if snapshot.mcp_servers.contains_key(name) {
+            gateway.note_refused_mcp_call(&client.name, name);
+        }
+        return gateway_error(
+            StatusCode::FORBIDDEN,
+            "mcp_server_not_granted",
+            "this client key was not granted that MCP server; an administrator grants it with: homebase client grant <client> <server>",
+        );
+    }
+    let Some(entry) = snapshot.mcp_servers.get(name).cloned() else {
+        return gateway_error(
+            StatusCode::NOT_FOUND,
+            "unknown_mcp_server",
+            "no MCP server is registered under that name",
+        );
+    };
+    if !entry.enabled {
+        return gateway_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mcp_server_disabled",
+            "this MCP server is disabled on the gateway",
+        );
+    }
+    // A server has one endpoint, and it is the registered address itself
+    // (with or without a slash at the end of the gateway's).
+    if !below.is_empty() {
+        return gateway_error(
+            StatusCode::NOT_FOUND,
+            "path_not_allowed",
+            "an MCP server is reached at /mcp/<name> and has no paths below it",
+        );
+    }
+
+    let server = &entry.server;
+    let uri = match with_query(&server.url, req.uri().query()) {
+        Ok(uri) => uri,
+        Err(e) => {
+            return gateway_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                &format!("could not build the upstream URL: {e}"),
+            );
+        }
+    };
+    let (parts, body) = req.into_parts();
+    let mut headers = upstream_headers(parts.headers, None);
+    if let Err(e) = attach(
+        &mut headers,
+        server.api_key.as_ref(),
+        entry.key_origins.as_ref(),
+        &uri,
+        &server.auth,
+    ) {
+        let (kind, message) = match e {
+            CredentialError::OriginNotBound => (
+                "key_not_bound_to_origin",
+                "the stored key was entered for a different address than this MCP server now points to; enter the key again to use it there",
+            ),
+            CredentialError::NotAHeaderValue => (
+                "invalid_mcp_server_key",
+                "the stored MCP server key cannot be sent as an HTTP header",
+            ),
+        };
+        tracing::warn!(server = %name, kind, "refusing to send the MCP server key");
+        return gateway_error(StatusCode::BAD_GATEWAY, kind, message);
+    }
+
+    let method = parts.method;
+    let summary = RequestSummary {
+        provider: name.to_owned(),
+        surface: SurfaceKind::Mcp.as_str().to_owned(),
+        client: client.name.clone(),
+        method: method.to_string(),
+        path: "/".to_owned(),
+        status: 0,
+        bytes: 0,
+        ms: 0,
+        completed: false,
+        usage: None,
+    };
+    // A stream opened with GET only listens for what the server may send,
+    // and silence on it is normal; an answer to a call that stalls is not.
+    let idle = if method == Method::GET {
+        None
+    } else {
+        server.timeouts.idle
+    };
+    let mut upstream_req = Request::new(body);
+    *upstream_req.method_mut() = method;
+    *upstream_req.uri_mut() = uri;
+    *upstream_req.headers_mut() = headers;
+
+    let Sent {
+        response,
+        summary,
+        started,
+    } = match send(
+        &gateway,
+        &entry.clients.main,
+        upstream_req,
+        server.timeouts.first_byte,
+        summary,
+        "the MCP server",
+    )
+    .await
+    {
+        Ok(sent) => sent,
+        Err(answer) => return answer,
+    };
+
+    let (mut parts, incoming) = response.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+    parts.version = Version::HTTP_11;
+    let info = StreamInfo {
+        summary,
+        started,
+        gateway,
+        asked: None,
+    };
+    Response::from_parts(
+        parts,
+        Body::new(ObservedBody::new(incoming, idle, info, None)),
+    )
+}
+
+/// `uri` with the caller's query string in place of its own (a registered
+/// address has none).
+fn with_query(uri: &http::Uri, query: Option<&str>) -> Result<http::Uri, http::Error> {
+    let Some(query) = query else {
+        return Ok(uri.clone());
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(format!("{}?{query}", uri.path()).parse()?);
+    Ok(http::Uri::from_parts(parts)?)
+}
+
 pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>) -> Response<Body> {
     let snapshot = gateway.snapshot();
+
+    if let Some(rest) = mcp_tail(req.uri().path()) {
+        let rest = rest.to_owned();
+        return handle_mcp(gateway, snapshot, req, &rest).await;
+    }
 
     let client_name = match snapshot.find_client(req.headers()) {
         Some(client) => client.name.clone(),
@@ -311,9 +579,8 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     *upstream_req.uri_mut() = route.uri;
     *upstream_req.headers_mut() = headers;
 
-    let started = Instant::now();
     let timeouts = entry.provider.timeouts;
-    let mut summary = RequestSummary {
+    let summary = RequestSummary {
         provider: provider_name.clone(),
         surface: surface.to_owned(),
         client: client_name.clone(),
@@ -325,52 +592,24 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         completed: false,
         usage: None,
     };
-    let failed = |mut summary: RequestSummary, status: StatusCode| {
-        summary.status = status.as_u16();
-        summary.ms = started.elapsed().as_millis() as u64;
-        gateway.finished(summary);
-    };
-
-    let mut upstream_resp = match tokio::time::timeout(
+    let Sent {
+        response: mut upstream_resp,
+        mut summary,
+        started,
+    } = match send(
+        &gateway,
+        client,
+        upstream_req,
         timeouts.first_byte,
-        client.request(upstream_req),
+        summary,
+        "the provider",
     )
     .await
     {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            tracing::warn!(provider = %provider_name, surface, %method, path = %log_path, error = %e, connect = e.is_connect(), "upstream request failed");
-            let message = if e.is_connect() {
-                "could not connect to the provider"
-            } else {
-                "the provider connection failed before a response arrived"
-            };
-            failed(summary, StatusCode::BAD_GATEWAY);
-            return gateway_error(StatusCode::BAD_GATEWAY, "upstream_unreachable", message);
-        }
-        Err(_) => {
-            tracing::warn!(provider = %provider_name, surface, %method, path = %log_path, timeout = ?timeouts.first_byte, "upstream sent no response headers in time");
-            failed(summary, StatusCode::GATEWAY_TIMEOUT);
-            return gateway_error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "upstream_timeout",
-                "the provider did not start responding within first_byte_timeout_secs",
-            );
-        }
+        Ok(sent) => sent,
+        Err(answer) => return answer,
     };
-
     let status = upstream_resp.status();
-    summary.status = status.as_u16();
-    tracing::info!(
-        provider = %provider_name,
-        surface,
-        client = %client_name,
-        %method,
-        path = %log_path,
-        status = status.as_u16(),
-        ttfb_ms = started.elapsed().as_millis() as u64,
-        "upstream responded"
-    );
 
     // Protocol upgrade accepted: hand both sockets to a byte-for-byte relay.
     if let (Some(client_upgrade), StatusCode::SWITCHING_PROTOCOLS) = (client_upgrade, status) {

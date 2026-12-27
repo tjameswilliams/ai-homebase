@@ -1,0 +1,938 @@
+//! Proxied MCP servers, end to end: a caller with a gateway client key, the
+//! gateway, and a server behind it that is given the stored key instead.
+//!
+//! Most cases use the mock provider's echo route as the far end, since the
+//! gateway forwards bytes and does not read the protocol. The last ones put
+//! a real MCP server behind it and drive it with the official SDK's client.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{CLIENT_KEY, UPSTREAM_KEY, spawn_gateway, spawn_mock, spawn_with_socket};
+use homebase::Config;
+use homebase_api::{
+    ALL_MCP_SERVERS, AuthSpec, Change, CreateClient, CreateMcpServer, EventKind, McpServerSpec,
+    Role, Source, UpdateMcpServer, UsageBy,
+};
+use homebase_client::{Client, Endpoint, Error};
+use http::StatusCode;
+use rmcp::model::{ClientConfig, ProtocolVersion};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientLifecycleMode, ClientServiceExt};
+use serde_json::Value;
+
+const OTHER_KEY: &str = "other-key-0123456789abcdef";
+const EVERY_KEY: &str = "every-key-0123456789abcdef";
+
+/// Servers declared in a config file, all pointing at the mock:
+/// - `tools`: the echo route, with a key sent as a bearer token.
+/// - `custom`: the same, with the key in a header of its own.
+/// - `open`: the same, with no key.
+/// - `quiet`: a route that pauses mid-answer, with a short idle timeout.
+/// - `dead`: an address nothing listens on.
+///
+/// `laptop` was granted `tools`, `custom`, `open`, `quiet` and `dead`;
+/// `other` nothing; `every` all of them.
+fn config_for(mock: std::net::SocketAddr) -> Config {
+    let text = format!(
+        r#"
+        [[clients]]
+        name = "laptop"
+        key_env = "CLIENT"
+        mcp = ["tools", "custom", "open", "quiet", "dead"]
+
+        [[clients]]
+        name = "other"
+        key_env = "OTHER"
+
+        [[clients]]
+        name = "every"
+        key_env = "EVERY"
+        mcp = ["all"]
+
+        [mcp_servers.tools]
+        url = "http://{mock}/tools/mcp"
+        api_key_env = "UPSTREAM"
+
+        [mcp_servers.custom]
+        url = "http://{mock}/custom"
+        api_key_env = "UPSTREAM"
+        auth = {{ header = "x-tool-key" }}
+
+        [mcp_servers.open]
+        url = "http://{mock}/open"
+        auth = "none"
+
+        [mcp_servers.quiet]
+        url = "http://{mock}/quiet"
+        idle_timeout_secs = 0.3
+
+        [mcp_servers.dead]
+        url = "http://127.0.0.1:1/mcp"
+        connect_timeout_secs = 2
+        "#
+    );
+    Config::from_toml(&text, std::path::Path::new("."), &|name| match name {
+        "CLIENT" => Some(CLIENT_KEY.to_owned()),
+        "OTHER" => Some(OTHER_KEY.to_owned()),
+        "EVERY" => Some(EVERY_KEY.to_owned()),
+        "UPSTREAM" => Some(UPSTREAM_KEY.to_owned()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+async fn json(resp: reqwest::Response) -> Value {
+    serde_json::from_str(&resp.text().await.unwrap()).unwrap()
+}
+
+fn refusal(resp: &reqwest::Response) -> (u16, String) {
+    let kind = resp
+        .headers()
+        .get("x-homebase-error")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    (resp.status().as_u16(), kind)
+}
+
+fn socket_client(running: &common::Running) -> Client {
+    Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap()
+}
+
+fn tcp_client(running: &common::Running, token: &str) -> Client {
+    Client::new(Endpoint::Http {
+        base: running.url(),
+        token: Some(token.to_owned()),
+    })
+    .unwrap()
+}
+
+fn api_error<T: std::fmt::Debug>(result: Result<T, Error>) -> (StatusCode, String) {
+    match result {
+        Err(Error::Api { status, kind, .. }) => (status, kind),
+        other => panic!("expected an API error, got {other:?}"),
+    }
+}
+
+fn server(name: &str, url: String) -> CreateMcpServer {
+    CreateMcpServer {
+        name: name.into(),
+        spec: McpServerSpec::new(url),
+        enabled: None,
+    }
+}
+
+async fn new_key(admin: &Client, name: &str, role: Role) -> String {
+    admin
+        .create_client(&CreateClient {
+            name: name.into(),
+            role,
+        })
+        .await
+        .unwrap()
+        .key
+}
+
+fn grant(servers: &[&str]) -> Vec<String> {
+    servers.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn the_gateway_key_is_swapped_for_the_servers_key() {
+    let mock = spawn_mock().await;
+    let gw = spawn_gateway(config_for(mock.addr)).await;
+    let http = reqwest::Client::new();
+
+    // A call: the client key in, the server's key out, everything else as
+    // it was sent, and the registered address reached exactly.
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sn\u2603w"}}"#;
+    let got = json(
+        http.post(format!("http://{gw}/mcp/tools?cursor=a%20b"))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-session-id", "s-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["method"], "POST");
+    assert_eq!(got["path"], "/tools/mcp");
+    assert_eq!(got["query"], "cursor=a%20b");
+    assert_eq!(got["body"], body, "the message must arrive byte-identical");
+    assert_eq!(
+        got["headers"]["authorization"],
+        format!("Bearer {UPSTREAM_KEY}")
+    );
+    assert_eq!(got["headers"]["mcp-protocol-version"], "2026-07-28");
+    assert_eq!(got["headers"]["mcp-session-id"], "s-1");
+    assert_eq!(
+        got["headers"]["accept"],
+        "application/json, text/event-stream"
+    );
+    assert!(got["headers"].get("x-api-key").is_none());
+    assert!(
+        !got.to_string().contains(CLIENT_KEY),
+        "the client key must never reach an MCP server"
+    );
+
+    // The gateway key may come in `x-api-key` instead; neither header is
+    // passed on, and the server's key goes where its `auth` says.
+    let got = json(
+        http.post(format!("http://{gw}/mcp/custom"))
+            .header("x-api-key", CLIENT_KEY)
+            .body("{}")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["path"], "/custom");
+    assert_eq!(got["headers"]["x-tool-key"], UPSTREAM_KEY);
+    assert!(got["headers"].get("x-api-key").is_none());
+    assert!(got["headers"].get("authorization").is_none());
+    assert!(!got.to_string().contains(CLIENT_KEY));
+
+    // A server that takes no key is sent none, and not the caller's either.
+    let got = json(
+        http.delete(format!("http://{gw}/mcp/open"))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["method"], "DELETE");
+    assert_eq!(got["path"], "/open");
+    assert!(got["headers"].get("authorization").is_none());
+    assert!(!got.to_string().contains(CLIENT_KEY));
+}
+
+#[tokio::test]
+async fn a_server_is_reached_only_with_a_key_that_was_granted_it() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(config_for(mock.addr)).await;
+    let gw = running.addr;
+    let http = reqwest::Client::new();
+    let call = |path: &str, key: Option<&str>| {
+        let mut request = http.post(format!("http://{gw}{path}")).body("{}");
+        if let Some(key) = key {
+            request = request.header("authorization", format!("Bearer {key}"));
+        }
+        request.send()
+    };
+
+    for (path, key, expected) in [
+        ("/mcp/tools", None, (401, "missing_client_key")),
+        ("/mcp/tools", Some("not-a-key"), (401, "invalid_client_key")),
+        (
+            "/mcp/tools",
+            Some(OTHER_KEY),
+            (403, "mcp_server_not_granted"),
+        ),
+        // A key that was not granted a server is not told whether it exists.
+        (
+            "/mcp/nothing",
+            Some(OTHER_KEY),
+            (403, "mcp_server_not_granted"),
+        ),
+        (
+            "/mcp/nothing",
+            Some(CLIENT_KEY),
+            (403, "mcp_server_not_granted"),
+        ),
+        ("/mcp/nothing", Some(EVERY_KEY), (404, "unknown_mcp_server")),
+        // One endpoint each: nothing lives below it.
+        (
+            "/mcp/tools/v1/x",
+            Some(CLIENT_KEY),
+            (404, "path_not_allowed"),
+        ),
+        ("/mcp/tools//", Some(CLIENT_KEY), (404, "path_not_allowed")),
+        ("/mcp/", Some(EVERY_KEY), (404, "unknown_mcp_server")),
+        ("/mcp/dead", Some(CLIENT_KEY), (502, "upstream_unreachable")),
+    ] {
+        let resp = call(path, key).await.unwrap();
+        let (status, kind) = refusal(&resp);
+        assert_eq!((status, kind.as_str()), expected, "{path} with {key:?}");
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains(UPSTREAM_KEY), "{path}: {text}");
+    }
+    // `all` reaches every server.
+    assert_eq!(
+        call("/mcp/tools", Some(EVERY_KEY)).await.unwrap().status(),
+        200
+    );
+    // A slash at the end is the same address, as some clients write it.
+    let slashed = call("/mcp/tools/", Some(CLIENT_KEY)).await.unwrap();
+    assert_eq!(json(slashed).await["path"], "/tools/mcp");
+    // A provider's prefix is another namespace: `tools` is no provider.
+    let resp = call("/tools/v1/models", Some(CLIENT_KEY)).await.unwrap();
+    assert_eq!(refusal(&resp), (404, "unknown_provider".into()));
+
+    // A refused call is written to the audit log, once however often it is
+    // tried, and only for a server that exists.
+    call("/mcp/tools", Some(OTHER_KEY)).await.unwrap();
+    let audit = socket_client(&running).audit(50).await.unwrap();
+    let refused: Vec<_> = audit
+        .iter()
+        .filter(|entry| entry.action == "mcp_server.refused")
+        .map(|entry| (entry.actor.as_str(), entry.target.as_str()))
+        .collect();
+    assert_eq!(refused, [("other", "tools")]);
+}
+
+#[tokio::test]
+async fn keyless_loopback_access_does_not_reach_mcp_servers() {
+    let mock = spawn_mock().await;
+    let text = format!(
+        r#"
+        [providers.mock.openai]
+        base_url = "http://{0}/o"
+
+        [mcp_servers.open]
+        url = "http://{0}/open"
+        auth = "none"
+        "#,
+        mock.addr
+    );
+    let config = Config::from_toml(&text, std::path::Path::new("."), &|_| None).unwrap();
+    let gw = spawn_gateway(config).await;
+    let http = reqwest::Client::new();
+
+    // With no client key in existence, inference is open on loopback.
+    let open = http
+        .post(format!("http://{gw}/mock/v1/chat/completions"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), 200);
+    // An MCP server is not, even one that needs no key of its own.
+    let resp = http
+        .post(format!("http://{gw}/mcp/open"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(&resp), (401, "missing_client_key".into()));
+}
+
+#[tokio::test]
+async fn the_gateways_own_server_keeps_its_address() {
+    let mock = spawn_mock().await;
+    let gw = spawn_gateway(config_for(mock.addr)).await;
+    // `/mcp` is the gateway's own MCP server, which wants the read role:
+    // the answer comes from it, not from the proxy.
+    let resp = reqwest::Client::new()
+        .post(format!("http://{gw}/mcp"))
+        .header("authorization", format!("Bearer {EVERY_KEY}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    let (status, kind) = refusal(&resp);
+    assert_eq!(status, 403);
+    assert_ne!(kind, "unknown_mcp_server");
+    assert_ne!(kind, "mcp_server_not_granted");
+}
+
+#[tokio::test]
+async fn an_answer_streams_and_only_a_listening_stream_may_go_quiet() {
+    let mock = spawn_mock().await;
+    let gw = spawn_gateway(config_for(mock.addr)).await;
+    let http = reqwest::Client::new();
+    let ask = |method: reqwest::Method| {
+        http.request(method, format!("http://{gw}/mcp/quiet?gap_ms=900"))
+            .header("authorization", format!("Bearer {CLIENT_KEY}"))
+            .send()
+    };
+
+    // A stream opened with GET only listens for what the server may send.
+    // It says nothing for 900 ms, three times the idle timeout, and lives.
+    let started = Instant::now();
+    let mut resp = ask(reqwest::Method::GET).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    assert_eq!(resp.chunk().await.unwrap().unwrap().as_ref(), b"first\n");
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "the first chunk was held back until the second was ready"
+    );
+    assert_eq!(resp.chunk().await.unwrap().unwrap().as_ref(), b"second\n");
+    assert!(resp.chunk().await.unwrap().is_none());
+
+    // The answer to a call that stalls for as long is cut, and not cleanly,
+    // so a cut-off answer cannot be taken for a complete one.
+    let mut resp = ask(reqwest::Method::POST).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.chunk().await.unwrap().unwrap().as_ref(), b"first\n");
+    let started = Instant::now();
+    let next = tokio::time::timeout(Duration::from_secs(3), resp.chunk())
+        .await
+        .expect("the stalled answer was never closed");
+    assert!(
+        next.is_err(),
+        "a stalled answer must end with an error, got {next:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_millis(800));
+}
+
+#[tokio::test]
+async fn a_server_is_registered_keyed_granted_moved_and_removed_without_a_restart() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = socket_client(&running);
+    let http = reqwest::Client::new();
+    let url = format!("{}/mcp/notes", running.url());
+    let call = |key: &str| {
+        http.post(&url)
+            .header("authorization", format!("Bearer {key}"))
+            .body("{}")
+            .send()
+    };
+    let status = admin.status().await.unwrap();
+    assert_eq!((status.mcp_servers, status.mcp_servers_enabled), (0, 0));
+
+    // Names that would be confused with something else are refused.
+    for name in ["all", "Bad Name", ""] {
+        let made = admin
+            .create_mcp_server(&server(name, format!("http://{}/notes", mock.addr)))
+            .await;
+        assert_eq!(api_error(made).0, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    // So is an address that carries a credential or a query of its own.
+    for url in [
+        "ftp://example.com/mcp".to_owned(),
+        "https://user:pass@example.com/mcp".to_owned(),
+        "https://example.com/mcp?key=1".to_owned(),
+    ] {
+        let made = admin.create_mcp_server(&server("notes", url.clone())).await;
+        assert_eq!(api_error(made).0, StatusCode::BAD_REQUEST, "{url}");
+    }
+
+    let view = admin
+        .create_mcp_server(&server("notes", format!("http://{}/notes", mock.addr)))
+        .await
+        .unwrap();
+    assert_eq!(view.source, Source::Stored);
+    assert!(view.enabled && !view.has_key && view.key.is_none());
+    let twice = admin
+        .create_mcp_server(&server("notes", format!("http://{}/notes", mock.addr)))
+        .await;
+    assert_eq!(api_error(twice).0, StatusCode::CONFLICT);
+    let status = admin.status().await.unwrap();
+    assert_eq!((status.mcp_servers, status.mcp_servers_enabled), (1, 1));
+
+    // A new key reaches nothing, and creating one grants nothing.
+    let key = new_key(&admin, "agent", Role::Inference).await;
+    assert_eq!(
+        refusal(&call(&key).await.unwrap()),
+        (403, "mcp_server_not_granted".into())
+    );
+    // A grant must name a server that exists.
+    let slip = admin.set_client_grants("agent", &grant(&["note"])).await;
+    assert_eq!(api_error(slip).0, StatusCode::NOT_FOUND);
+    let nobody = admin.set_client_grants("nobody", &grant(&["notes"])).await;
+    assert_eq!(api_error(nobody).0, StatusCode::NOT_FOUND);
+
+    let granted = admin
+        .set_client_grants("agent", &grant(&["notes"]))
+        .await
+        .unwrap();
+    assert_eq!(granted.mcp, ["notes"]);
+    assert_eq!(granted.role, Role::Inference);
+    let listed = admin.clients().await.unwrap();
+    assert_eq!(listed[0].mcp, ["notes"]);
+
+    // Granted, and the server has no key yet: the call goes out bare.
+    let got = json(call(&key).await.unwrap()).await;
+    assert_eq!(got["path"], "/notes");
+    assert!(got["headers"].get("authorization").is_none());
+
+    // The key is stored sealed, shown only as a hint, and used at once.
+    let secret = "notes-key-0123456789";
+    let view = admin.set_mcp_key("notes", secret).await.unwrap();
+    let stored = view.key.expect("a key is stored");
+    assert!(view.has_key);
+    assert_eq!(stored.hint, "6789");
+    assert_eq!(stored.origins, [format!("http://{}", mock.addr)]);
+    assert!(
+        !serde_json::to_string(&admin.mcp_servers().await.unwrap())
+            .unwrap()
+            .contains(secret)
+    );
+    let got = json(call(&key).await.unwrap()).await;
+    assert_eq!(got["headers"]["authorization"], format!("Bearer {secret}"));
+
+    // Sending the key another way needs no new key: the address is the same.
+    let mut spec = admin.mcp_server("notes").await.unwrap().spec;
+    spec.auth = Some(AuthSpec::Custom {
+        header: "x-notes-key".into(),
+        scheme: None,
+    });
+    spec.idle_timeout_secs = Some(30.0);
+    let update = |spec: McpServerSpec| UpdateMcpServer {
+        spec: Some(spec),
+        enabled: None,
+    };
+    admin
+        .update_mcp_server("notes", &update(spec.clone()))
+        .await
+        .unwrap();
+    let got = json(call(&key).await.unwrap()).await;
+    assert_eq!(got["headers"]["x-notes-key"], secret);
+    assert!(got["headers"].get("authorization").is_none());
+
+    // Moved to another origin, the key stays behind: it was entered for the
+    // first one, and whoever moved the server may not be who entered it.
+    let elsewhere = spawn_mock().await;
+    spec.url = format!("http://{}/moved", elsewhere.addr);
+    let moved = admin
+        .update_mcp_server("notes", &update(spec.clone()))
+        .await
+        .unwrap();
+    assert_eq!(moved.key.unwrap().unbound_surfaces, ["url"]);
+    let resp = call(&key).await.unwrap();
+    assert_eq!(refusal(&resp), (502, "key_not_bound_to_origin".into()));
+    assert!(!resp.text().await.unwrap().contains(secret));
+    // Entered again, it is bound to the new address.
+    admin.set_mcp_key("notes", secret).await.unwrap();
+    let got = json(call(&key).await.unwrap()).await;
+    assert_eq!(got["path"], "/moved");
+    assert_eq!(got["headers"]["x-notes-key"], secret);
+
+    // Switched off, it answers nobody; switched on, it is back.
+    let toggle = |enabled: bool| UpdateMcpServer {
+        spec: None,
+        enabled: Some(enabled),
+    };
+    admin
+        .update_mcp_server("notes", &toggle(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&call(&key).await.unwrap()),
+        (503, "mcp_server_disabled".into())
+    );
+    assert_eq!(admin.status().await.unwrap().mcp_servers_enabled, 0);
+    admin
+        .update_mcp_server("notes", &toggle(true))
+        .await
+        .unwrap();
+    assert_eq!(call(&key).await.unwrap().status(), 200);
+
+    // Without its key the call goes out bare again.
+    let cleared = admin.clear_mcp_key("notes").await.unwrap();
+    assert!(!cleared.has_key);
+    let got = json(call(&key).await.unwrap()).await;
+    assert!(got["headers"].get("x-notes-key").is_none());
+
+    // Revoked, the key is refused; `all` covers servers added later.
+    admin.set_client_grants("agent", &[]).await.unwrap();
+    assert_eq!(
+        refusal(&call(&key).await.unwrap()),
+        (403, "mcp_server_not_granted".into())
+    );
+    let all = admin
+        .set_client_grants("agent", &grant(&[ALL_MCP_SERVERS]))
+        .await
+        .unwrap();
+    assert_eq!(all.mcp, [ALL_MCP_SERVERS]);
+    admin
+        .create_mcp_server(&server("later", format!("http://{}/later", mock.addr)))
+        .await
+        .unwrap();
+    let later = http
+        .post(format!("{}/mcp/later", running.url()))
+        .header("authorization", format!("Bearer {key}"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json(later).await["path"], "/later");
+
+    // Removing a server removes the grants that name it, so a server added
+    // under the same name later starts with none.
+    admin
+        .set_client_grants("agent", &grant(&["notes"]))
+        .await
+        .unwrap();
+    admin.remove_mcp_server("notes").await.unwrap();
+    assert_eq!(
+        api_error(admin.mcp_server("notes").await).0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(admin.clients().await.unwrap()[0].mcp.is_empty());
+    admin
+        .create_mcp_server(&server("notes", format!("http://{}/notes", mock.addr)))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&call(&key).await.unwrap()),
+        (403, "mcp_server_not_granted".into())
+    );
+
+    // Each of these was written down, and none of it holds the key.
+    let audit = admin.audit(100).await.unwrap();
+    for action in [
+        "mcp_server.create",
+        "mcp_server.update",
+        "mcp_server.set_key",
+        "mcp_server.clear_key",
+        "mcp_server.remove",
+        "client.grant",
+    ] {
+        assert!(audit.iter().any(|entry| entry.action == action), "{action}");
+    }
+    assert!(!serde_json::to_string(&audit).unwrap().contains(secret));
+}
+
+#[tokio::test]
+async fn servers_from_the_config_file_are_shown_and_changed_only_there() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(config_for(mock.addr)).await;
+    let admin = socket_client(&running);
+
+    let servers = admin.mcp_servers().await.unwrap();
+    let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["custom", "dead", "open", "quiet", "tools"]);
+    let tools = servers.iter().find(|s| s.name == "tools").unwrap();
+    assert_eq!(tools.source, Source::Config);
+    assert!(tools.has_key && tools.key.is_none());
+    assert!(
+        !serde_json::to_string(&servers)
+            .unwrap()
+            .contains(UPSTREAM_KEY)
+    );
+
+    let toggle = UpdateMcpServer {
+        spec: None,
+        enabled: Some(false),
+    };
+    assert_eq!(
+        api_error(admin.update_mcp_server("tools", &toggle).await).0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        api_error(admin.set_mcp_key("tools", "another-key-0123456789").await).0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        api_error(admin.remove_mcp_server("tools").await).0,
+        StatusCode::CONFLICT
+    );
+    // Nor are the grants of a key that is declared in the file.
+    let clients = admin.clients().await.unwrap();
+    let every = clients.iter().find(|c| c.name == "every").unwrap();
+    assert_eq!(every.mcp, [ALL_MCP_SERVERS]);
+    assert_eq!(
+        api_error(admin.set_client_grants("every", &[]).await).0,
+        StatusCode::CONFLICT
+    );
+
+    // The settings for a harness name the gateway's address for the server
+    // and a variable for the key, never a key.
+    let settings = admin
+        .mcp_client_config("tools", Some("https://gw.example"))
+        .await
+        .unwrap();
+    assert_eq!(settings.gateway_url, "https://gw.example");
+    let text = serde_json::to_string(&settings).unwrap();
+    assert!(text.contains("https://gw.example/mcp/tools"), "{text}");
+    assert!(text.contains("HOMEBASE_CLIENT_KEY"));
+    assert!(!text.contains(UPSTREAM_KEY) && !text.contains(CLIENT_KEY));
+    assert_eq!(
+        api_error(admin.mcp_client_config("nothing", None).await).0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn each_change_needs_the_role_that_the_same_change_to_a_provider_needs() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let local = socket_client(&running);
+    let reader = tcp_client(&running, &new_key(&local, "reader", Role::Read).await);
+    let operator = tcp_client(&running, &new_key(&local, "operator", Role::Operate).await);
+    let admin = tcp_client(&running, &new_key(&local, "admin", Role::Admin).await);
+    let caller = tcp_client(&running, &new_key(&local, "caller", Role::Inference).await);
+    let notes = || server("notes", format!("http://{}/notes", mock.addr));
+    let toggle = |enabled: bool| UpdateMcpServer {
+        spec: None,
+        enabled: Some(enabled),
+    };
+    let respec = || UpdateMcpServer {
+        spec: Some(McpServerSpec::new(format!("http://{}/other", mock.addr))),
+        enabled: None,
+    };
+    let forbidden = (StatusCode::FORBIDDEN, "insufficient_role".to_owned());
+
+    // A key that only calls sees none of the registry.
+    assert_eq!(
+        api_error(caller.mcp_servers().await).0,
+        StatusCode::FORBIDDEN
+    );
+
+    for lesser in [&reader, &operator] {
+        assert_eq!(
+            api_error(lesser.create_mcp_server(&notes()).await),
+            forbidden
+        );
+    }
+    admin.create_mcp_server(&notes()).await.unwrap();
+
+    assert_eq!(reader.mcp_servers().await.unwrap().len(), 1);
+    assert_eq!(reader.mcp_server("notes").await.unwrap().name, "notes");
+    reader.mcp_client_config("notes", None).await.unwrap();
+    assert_eq!(
+        api_error(reader.update_mcp_server("notes", &toggle(false)).await),
+        forbidden
+    );
+
+    // An operator switches a server on and off, and does nothing else to it.
+    let off = operator
+        .update_mcp_server("notes", &toggle(false))
+        .await
+        .unwrap();
+    assert!(!off.enabled);
+    operator
+        .update_mcp_server("notes", &toggle(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        api_error(operator.update_mcp_server("notes", &respec()).await),
+        forbidden
+    );
+    assert_eq!(
+        api_error(operator.set_mcp_key("notes", "a-key-0123456789abc").await),
+        forbidden
+    );
+    assert_eq!(api_error(operator.clear_mcp_key("notes").await), forbidden);
+    assert_eq!(
+        api_error(
+            operator
+                .set_client_grants("caller", &grant(&["notes"]))
+                .await
+        ),
+        forbidden
+    );
+    assert_eq!(
+        api_error(operator.remove_mcp_server("notes").await),
+        forbidden
+    );
+
+    admin.update_mcp_server("notes", &respec()).await.unwrap();
+    admin
+        .set_mcp_key("notes", "a-key-0123456789abc")
+        .await
+        .unwrap();
+    admin
+        .set_client_grants("caller", &grant(&["notes"]))
+        .await
+        .unwrap();
+    admin.clear_mcp_key("notes").await.unwrap();
+    admin.remove_mcp_server("notes").await.unwrap();
+}
+
+#[tokio::test]
+async fn calls_are_logged_apart_from_what_providers_were_asked() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(config_for(mock.addr)).await;
+    let admin = socket_client(&running);
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("{}/mcp/tools?x=1", running.url()))
+        .header("authorization", format!("Bearer {CLIENT_KEY}"))
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let answer = resp.bytes().await.unwrap();
+
+    // The row is written when the answer has ended.
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = admin.requests(10, None).await.unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0].summary;
+    assert_eq!(row.provider, "tools");
+    assert_eq!(row.surface, "mcp");
+    assert_eq!(row.client, "laptop");
+    assert_eq!(row.method, "POST");
+    // Neither the far end's path nor the caller's query is kept.
+    assert_eq!(row.path, "/");
+    assert_eq!(row.status, 200);
+    assert_eq!(row.bytes, answer.len() as u64);
+    assert!(row.completed && row.usage.is_none());
+    assert_eq!(admin.requests(10, Some("tools")).await.unwrap().len(), 1);
+
+    // It is no inference request: usage reports do not count it, as a
+    // request or as one whose usage could not be read.
+    let report = admin
+        .usage(0, i64::MAX / 2, None, &[UsageBy::Provider])
+        .await
+        .unwrap();
+    assert!(report.rows.is_empty(), "{:?}", report.rows);
+    assert_eq!(report.total.requests, 0);
+    // And a server has no balance to be asked for.
+    assert!(admin.balances().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_subscriber_that_does_not_know_the_new_event_is_told_to_read_again() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = socket_client(&running);
+    let key = new_key(&admin, "window", Role::Read).await;
+
+    // A client of this version asks for the events about MCP servers.
+    let mut events = admin.events(None).await.unwrap();
+    // One from before they existed asks as it always did.
+    let mut older = reqwest::Client::new()
+        .get(format!("{}/api/v1/events", running.url()))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(older.status(), 200);
+
+    admin
+        .create_mcp_server(&server("notes", format!("http://{}/notes", mock.addr)))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("no event arrived")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        event.kind,
+        EventKind::McpServerChanged {
+            name: "notes".into(),
+            change: Change::Created,
+        }
+    );
+
+    let mut seen = String::new();
+    while !seen.contains("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), older.chunk())
+            .await
+            .expect("no event arrived")
+            .unwrap()
+            .expect("the feed ended");
+        seen.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(seen.contains("event: reset"), "{seen}");
+    assert!(seen.contains(&format!("id: {}", event.seq)), "{seen}");
+    assert!(!seen.contains("mcp_server_changed"), "{seen}");
+}
+
+// ---------------------------------------------------------------------------
+// A real MCP server behind the gateway
+// ---------------------------------------------------------------------------
+
+/// A second gateway stands in for somebody else's MCP server: its own `/mcp`
+/// is a real one that wants a bearer key. The first gateway proxies it.
+async fn behind() -> (common::Running, common::Running, String, String) {
+    let far = spawn_with_socket(Config::default()).await;
+    let far_key = new_key(&socket_client(&far), "gateway", Role::Read).await;
+    let near = spawn_with_socket(Config::default()).await;
+    let admin = socket_client(&near);
+    admin
+        .create_mcp_server(&server("far", format!("{}/mcp", far.url())))
+        .await
+        .unwrap();
+    admin.set_mcp_key("far", &far_key).await.unwrap();
+    let key = new_key(&admin, "agent", Role::Inference).await;
+    admin
+        .set_client_grants("agent", &grant(&["far"]))
+        .await
+        .unwrap();
+    (near, far, key, far_key)
+}
+
+async fn tools_through(
+    near: &common::Running,
+    key: &str,
+    lifecycle: ClientLifecycleMode,
+) -> Result<Vec<String>, String> {
+    let config = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp/far", near.url()))
+        .auth_header(key.to_owned());
+    let agent = ClientConfig::default()
+        .serve_with_lifecycle(
+            StreamableHttpClientTransport::from_config(config),
+            lifecycle,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let tools = agent.list_all_tools().await.map_err(|e| e.to_string())?;
+    Ok(tools.into_iter().map(|t| t.name.into_owned()).collect())
+}
+
+#[tokio::test]
+async fn an_mcp_client_works_through_the_gateway_in_both_protocol_styles() {
+    let (near, far, key, far_key) = behind().await;
+    for lifecycle in [
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+        ClientLifecycleMode::Initialize,
+    ] {
+        let tools = tools_through(&near, &key, lifecycle).await.unwrap();
+        assert!(tools.iter().any(|t| t == "list_providers"), "{tools:?}");
+    }
+
+    // The far server saw its own key's name, not the caller's.
+    let seen = socket_client(&far).audit(50).await.unwrap();
+    assert!(!serde_json::to_string(&seen).unwrap().contains("agent"));
+    // And the calls are in the near gateway's log, under the server's name.
+    let admin = socket_client(&near);
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = admin.requests(50, Some("far")).await.unwrap();
+        if rows.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.summary.surface == "mcp"));
+    assert!(rows.iter().all(|r| r.summary.client == "agent"));
+
+    // What the far server refuses comes back as it was sent. The far key
+    // itself is not a key of the near gateway.
+    assert!(
+        tools_through(&near, &far_key, ClientLifecycleMode::Initialize)
+            .await
+            .is_err()
+    );
+    socket_client(&near).clear_mcp_key("far").await.unwrap();
+    let bare = reqwest::Client::new()
+        .post(format!("{}/mcp/far", near.url()))
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), 401);
+    // The refusal is the far gateway's, passed on with its challenge.
+    assert_eq!(refusal(&bare).1, "missing_client_key");
+}

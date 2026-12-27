@@ -2,17 +2,19 @@
 //! audit log. The proxy never reads it per request; it reads a snapshot that
 //! the gateway rebuilds after each change.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use homebase_api::{
-    Anchor, AuditEntry, Decimal, ProviderSpec, RequestRecord, RequestSummary, Role, Usage,
+    Anchor, AuditEntry, Decimal, McpServerSpec, ProviderSpec, RequestRecord, RequestSummary, Role,
+    Usage,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -135,6 +137,34 @@ CREATE TABLE pending_changes (
 CREATE INDEX pending_by_state ON pending_changes (state, created_at);
 ";
 
+/// Added in schema version 5: proxied MCP servers, their keys, and which
+/// client keys may reach which of them.
+const SCHEMA_V5: &str = "
+CREATE TABLE mcp_servers (
+    name       TEXT PRIMARY KEY,
+    spec       TEXT NOT NULL,
+    enabled    INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE mcp_server_keys (
+    server      TEXT PRIMARY KEY REFERENCES mcp_servers(name) ON DELETE CASCADE,
+    nonce       BLOB NOT NULL,
+    ciphertext  BLOB NOT NULL,
+    origins     TEXT NOT NULL,
+    hint        TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    set_at      INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE client_mcp_grants (
+    client TEXT NOT NULL REFERENCES client_keys(name) ON DELETE CASCADE,
+    server TEXT NOT NULL,
+    PRIMARY KEY (client, server)
+) STRICT;
+";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,6 +194,17 @@ pub struct KeyRow {
     pub set_at: i64,
 }
 
+/// A proxied MCP server as stored.
+#[derive(Debug, Clone)]
+pub struct McpServerRow {
+    pub name: String,
+    pub spec: McpServerSpec,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub key: Option<KeyRow>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientRow {
     pub name: String,
@@ -171,6 +212,9 @@ pub struct ClientRow {
     pub role: Role,
     pub prefix: String,
     pub created_at: i64,
+    /// The MCP servers the key may reach, sorted. Not written by
+    /// `insert_client`: a key is created without any.
+    pub mcp: Vec<String>,
 }
 
 /// One line of the audit log, written in the same transaction as the change
@@ -380,7 +424,7 @@ impl Store {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let mut upgraded_from = None;
         // What an older database lacks, oldest first.
-        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+        let steps = [SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
         match version {
             SCHEMA_VERSION => {}
             0 => {
@@ -836,6 +880,15 @@ impl Store {
                 r.get::<_, i64>(4)?,
             ))
         })?;
+        let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut granted =
+            conn.prepare("SELECT client, server FROM client_mcp_grants ORDER BY client, server")?;
+        for grant in
+            granted.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        {
+            let (client, server) = grant?;
+            grants.entry(client).or_default().push(server);
+        }
         let mut out = Vec::new();
         for row in rows {
             let (name, hash, role, prefix, created_at) = row?;
@@ -846,6 +899,7 @@ impl Store {
                 role: role
                     .parse()
                     .map_err(|e| anyhow!("stored role of client {name:?}: {e}"))?,
+                mcp: grants.remove(&name).unwrap_or_default(),
                 name,
                 prefix,
                 created_at,
@@ -874,6 +928,183 @@ impl Store {
     pub fn delete_client(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
         let changed = self.write(audit, |tx| {
             tx.execute("DELETE FROM client_keys WHERE name = ?1", [name])
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Replace the MCP servers a stored client key may reach. Returns false
+    /// when no such client key is stored.
+    pub fn set_client_grants(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        servers: &[String],
+    ) -> Result<bool> {
+        self.write(audit, |tx| {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM client_keys WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM client_mcp_grants WHERE client = ?1", [name])?;
+            for server in servers {
+                tx.execute(
+                    "INSERT OR IGNORE INTO client_mcp_grants (client, server) VALUES (?1, ?2)",
+                    params![name, server],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    // -- MCP servers --------------------------------------------------------
+
+    pub fn mcp_servers(&self) -> Result<Vec<McpServerRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT s.name, s.spec, s.enabled, s.created_at, s.updated_at,
+                    k.nonce, k.ciphertext, k.origins, k.hint, k.fingerprint, k.set_at
+             FROM mcp_servers s LEFT JOIN mcp_server_keys k ON k.server = s.name
+             ORDER BY s.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let key = match r.get::<_, Option<Vec<u8>>>(5)? {
+                None => None,
+                Some(nonce) => Some((
+                    nonce,
+                    r.get::<_, Vec<u8>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                )),
+            };
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                key,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, spec, enabled, created_at, updated_at, key) = row?;
+            let spec: McpServerSpec = serde_json::from_str(&spec)
+                .with_context(|| format!("stored description of MCP server {name:?}"))?;
+            let key = match key {
+                None => None,
+                Some((nonce, ciphertext, origins, hint, fingerprint, set_at)) => Some(KeyRow {
+                    nonce,
+                    ciphertext,
+                    origins: serde_json::from_str(&origins)
+                        .with_context(|| format!("stored key origins of MCP server {name:?}"))?,
+                    hint,
+                    fingerprint,
+                    set_at,
+                }),
+            };
+            out.push(McpServerRow {
+                name,
+                spec,
+                enabled,
+                created_at,
+                updated_at,
+                key,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn mcp_server(&self, name: &str) -> Result<Option<McpServerRow>> {
+        Ok(self.mcp_servers()?.into_iter().find(|s| s.name == name))
+    }
+
+    pub fn insert_mcp_server(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        spec: &McpServerSpec,
+        enabled: bool,
+    ) -> Result<()> {
+        let spec = serde_json::to_string(spec)?;
+        let at = now();
+        self.write(audit, |tx| {
+            tx.execute(
+                "INSERT INTO mcp_servers (name, spec, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![name, spec, enabled, at],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Returns false when no such MCP server is stored.
+    pub fn update_mcp_server(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        spec: Option<&McpServerSpec>,
+        enabled: Option<bool>,
+    ) -> Result<bool> {
+        let spec = spec.map(serde_json::to_string).transpose()?;
+        let at = now();
+        let changed = self.write(audit, |tx| {
+            tx.execute(
+                "UPDATE mcp_servers
+                 SET spec = COALESCE(?2, spec), enabled = COALESCE(?3, enabled), updated_at = ?4
+                 WHERE name = ?1",
+                params![name, spec, enabled, at],
+            )
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Remove an MCP server, its key, and every grant that names it: a
+    /// server registered later under the same name is a different server.
+    pub fn delete_mcp_server(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
+        let changed = self.write(audit, |tx| {
+            tx.execute("DELETE FROM client_mcp_grants WHERE server = ?1", [name])?;
+            tx.execute("DELETE FROM mcp_servers WHERE name = ?1", [name])
+        })?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_mcp_key(&self, audit: Audit<'_>, server: &str, key: &KeyRow) -> Result<()> {
+        let origins = serde_json::to_string(&key.origins)?;
+        self.write(audit, |tx| {
+            tx.execute(
+                "INSERT INTO mcp_server_keys (server, nonce, ciphertext, origins, hint, fingerprint, set_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (server) DO UPDATE SET
+                     nonce = excluded.nonce, ciphertext = excluded.ciphertext,
+                     origins = excluded.origins, hint = excluded.hint,
+                     fingerprint = excluded.fingerprint, set_at = excluded.set_at",
+                params![
+                    server,
+                    key.nonce,
+                    key.ciphertext,
+                    origins,
+                    key.hint,
+                    key.fingerprint,
+                    key.set_at
+                ],
+            )?;
+            tx.execute(
+                "UPDATE mcp_servers SET updated_at = ?2 WHERE name = ?1",
+                params![server, key.set_at],
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn clear_mcp_key(&self, audit: Audit<'_>, server: &str) -> Result<bool> {
+        let changed = self.write(audit, |tx| {
+            tx.execute("DELETE FROM mcp_server_keys WHERE server = ?1", [server])
         })?;
         Ok(changed > 0)
     }
@@ -1040,6 +1271,7 @@ impl Store {
                         + 64 * (COALESCE(images, 0) > 0)
              FROM requests
              WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR provider = ?3)
+               AND surface != 'mcp'
              GROUP BY 1, 2, 3, 4, 5, 20
              ORDER BY 1, 2, 3, 4, 5, 20"
         );
@@ -1534,6 +1766,7 @@ mod tests {
             role: Role::Admin,
             prefix: "hb_1234".into(),
             created_at: 9,
+            mcp: Vec::new(),
         };
         store
             .insert_client(audit("client.create", "laptop"), &client)
@@ -1708,5 +1941,170 @@ mod tests {
         }
         let err = Store::open(&path).err().unwrap();
         assert!(format!("{err:#}").contains("schema version 99"));
+    }
+
+    #[test]
+    fn a_version_4_database_gains_mcp_servers_and_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO client_keys (name, hash, role, prefix, created_at)
+                 VALUES ('laptop', ?1, 'inference', 'hb_1234', 9)",
+                [vec![7u8; 32]],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(4));
+        // The database as it was is kept beside it.
+        let backup = Store::backup_path(&path, 4);
+        assert!(backup.ends_with("homebase.db.before-v5"));
+        let version: i64 = Connection::open(&backup)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+
+        // The key that was there reaches no MCP server.
+        let clients = store.clients().unwrap();
+        assert_eq!(clients.len(), 1);
+        assert!(clients[0].mcp.is_empty());
+        assert!(store.mcp_servers().unwrap().is_empty());
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().upgraded_from(), None);
+    }
+
+    #[test]
+    fn mcp_servers_keys_and_grants() {
+        let store = Store::in_memory().unwrap();
+        let spec = McpServerSpec::new("https://a/mcp");
+        store
+            .insert_mcp_server(audit("mcp_server.create", "notes"), "notes", &spec, true)
+            .unwrap();
+        // A name is taken once.
+        assert!(
+            store
+                .insert_mcp_server(audit("mcp_server.create", "notes"), "notes", &spec, true)
+                .is_err()
+        );
+        store
+            .insert_mcp_server(audit("mcp_server.create", "wiki"), "wiki", &spec, false)
+            .unwrap();
+        store
+            .set_mcp_key(audit("mcp_server.set_key", "notes"), "notes", &key())
+            .unwrap();
+
+        let rows = store.mcp_servers().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "notes");
+        assert!(rows[0].enabled && !rows[1].enabled);
+        assert_eq!(rows[0].key.as_ref().unwrap().hint, "wxyz");
+        assert!(rows[1].key.is_none());
+        assert_eq!(store.mcp_server("wiki").unwrap().unwrap().spec, spec);
+        assert!(store.mcp_server("nothing").unwrap().is_none());
+
+        for name in ["laptop", "phone"] {
+            let client = ClientRow {
+                name: name.into(),
+                hash: [name.len() as u8; 32],
+                role: Role::Inference,
+                prefix: "hb_1234".into(),
+                created_at: 9,
+                mcp: Vec::new(),
+            };
+            store
+                .insert_client(audit("client.create", name), &client)
+                .unwrap();
+        }
+        let grants =
+            |servers: &[&str]| -> Vec<String> { servers.iter().map(|s| (*s).to_owned()).collect() };
+        assert!(
+            store
+                .set_client_grants(
+                    audit("client.grant", "laptop"),
+                    "laptop",
+                    &grants(&["wiki", "notes"])
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_client_grants(audit("client.grant", "phone"), "phone", &grants(&["*"]))
+                .unwrap()
+        );
+        // A key that does not exist is granted nothing, and no row is left.
+        assert!(
+            !store
+                .set_client_grants(
+                    audit("client.grant", "nobody"),
+                    "nobody",
+                    &grants(&["notes"])
+                )
+                .unwrap()
+        );
+        let reaches = |store: &Store| -> Vec<(String, Vec<String>)> {
+            store
+                .clients()
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.name, c.mcp))
+                .collect()
+        };
+        assert_eq!(
+            reaches(&store),
+            [
+                ("laptop".to_owned(), grants(&["notes", "wiki"])),
+                ("phone".to_owned(), grants(&["*"])),
+            ]
+        );
+        // The list is replaced, not added to.
+        store
+            .set_client_grants(
+                audit("client.grant", "laptop"),
+                "laptop",
+                &grants(&["notes"]),
+            )
+            .unwrap();
+        assert_eq!(reaches(&store)[0].1, grants(&["notes"]));
+
+        // Removing a server takes its key and the grants that name it, and
+        // leaves `all` alone.
+        assert!(
+            store
+                .delete_mcp_server(audit("mcp_server.remove", "notes"), "notes")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_mcp_server(audit("mcp_server.remove", "notes"), "notes")
+                .unwrap()
+        );
+        assert_eq!(
+            reaches(&store),
+            [
+                ("laptop".to_owned(), Vec::new()),
+                ("phone".to_owned(), grants(&["*"])),
+            ]
+        );
+        store
+            .insert_mcp_server(audit("mcp_server.create", "notes"), "notes", &spec, true)
+            .unwrap();
+        assert!(store.mcp_server("notes").unwrap().unwrap().key.is_none());
+
+        // Removing a key removes its grants with it.
+        store
+            .delete_client(audit("client.remove", "phone"), "phone")
+            .unwrap();
+        let left: i64 = store
+            .lock()
+            .query_row("SELECT count(*) FROM client_mcp_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

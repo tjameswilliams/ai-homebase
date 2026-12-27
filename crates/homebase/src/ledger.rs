@@ -167,7 +167,11 @@ impl Gateway {
     /// Report a proxied request that has ended: announce it, and queue it for
     /// the log. Never blocks and never fails.
     pub(crate) fn finished(&self, summary: RequestSummary) {
-        lock(&self.ledger.active).insert(summary.provider.clone());
+        // A call to an MCP server is logged under the server's name, which
+        // is not a provider's and has no balance to read.
+        if summary.surface != crate::route::SurfaceKind::Mcp.as_str() {
+            lock(&self.ledger.active).insert(summary.provider.clone());
+        }
         {
             let mut pending = lock(&self.ledger.pending);
             if pending.len() < PENDING_LIMIT {

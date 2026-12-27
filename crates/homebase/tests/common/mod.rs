@@ -71,6 +71,7 @@ pub async fn spawn_mock() -> Mock {
         .route("/o/images/generations", post(slow_headers))
         .route("/o/rerank", post(stalls_mid_body))
         .route("/o/realtime", get(ws_echo))
+        .route("/quiet", any(quiet_then_speaks))
         .route("/m/models", get(model_listing))
         .route("/m/balance", get(balance))
         .route("/claude/v1/models", get(anthropic_listing))
@@ -413,6 +414,26 @@ async fn stalls_mid_body() -> Response {
     });
     Response::builder()
         .header("content-type", "application/octet-stream")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Sends a chunk, says nothing for `gap_ms`, sends another and ends: what a
+/// stream that only listens for news looks like.
+async fn quiet_then_speaks(Query(q): Query<HashMap<String, String>>) -> Response {
+    let gap = Duration::from_millis(q.get("gap_ms").and_then(|v| v.parse().ok()).unwrap_or(800));
+    let stream = futures_util::stream::unfold(0u8, move |i| async move {
+        match i {
+            0 => Some((Ok::<_, Infallible>(Bytes::from_static(b"first\n")), 1)),
+            1 => {
+                tokio::time::sleep(gap).await;
+                Some((Ok(Bytes::from_static(b"second\n")), 2))
+            }
+            _ => None,
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
         .body(Body::from_stream(stream))
         .unwrap()
 }

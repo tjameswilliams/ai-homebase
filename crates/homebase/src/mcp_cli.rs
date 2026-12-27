@@ -1,5 +1,6 @@
-//! `homebase mcp`: a stdio MCP server for agents on this machine, and the
-//! settings that point an agent at the gateway's MCP server.
+//! `homebase mcp`: a stdio MCP server for agents on this machine, the
+//! settings that point an agent at the gateway's MCP server, and the
+//! registry of other people's MCP servers that the gateway proxies.
 //!
 //! The stdio server holds no tools of its own. It carries each message to
 //! the gateway's `/mcp` endpoint and the answer back, so an agent started
@@ -7,15 +8,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
-use clap::Subcommand;
-use homebase_api::Role;
+use anyhow::{Result, bail};
+use clap::{Args, Subcommand};
+use homebase_api::{
+    AuthSpec, CreateMcpServer, McpServerSpec, McpServerView, NamedAuth, Role, Source,
+    UpdateMcpServer,
+};
 use homebase_client::Client;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::{Cli, connect, print_json};
+use crate::{Cli, connect, print_json, read_secret, table, when};
 
 #[derive(Subcommand)]
 pub enum McpCmd {
@@ -25,12 +29,319 @@ pub enum McpCmd {
         #[arg(long, default_value = "read")]
         role: Role,
     },
-    /// Print the settings that add the gateway's MCP server to an agent
+    /// Print the settings that add an MCP server to an agent: the gateway's
+    /// own when no name is given, else the proxied server of that name
     Connect {
+        /// A proxied MCP server (see `homebase mcp list`)
+        name: Option<String>,
         /// The address agents use to reach the gateway
         #[arg(long, value_name = "URL")]
         gateway_url: Option<String>,
     },
+    /// List the MCP servers the gateway proxies
+    List,
+    /// Show one proxied MCP server
+    Show { name: String },
+    /// Register an MCP server, to be reached at /mcp/<name> on the gateway
+    ///
+    /// For a server that takes a fixed key or needs none. One that signs
+    /// each person in with OAuth cannot be proxied: add it to the agent
+    /// directly. No client key reaches a new server until it is granted
+    /// with `homebase client grant`.
+    Add {
+        name: String,
+        /// The server's address, as an agent would be given it
+        // Not `url`: that is the global option that says where the gateway is.
+        #[arg(value_name = "URL")]
+        server_url: String,
+        #[command(flatten)]
+        options: ServerArgs,
+        /// Register it switched off
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Change a proxied MCP server's address, key header or timeouts
+    Update {
+        name: String,
+        /// A new address
+        #[arg(long, value_name = "URL")]
+        server_url: Option<String>,
+        #[command(flatten)]
+        options: ServerArgs,
+    },
+    /// Store the server's key (prompted, or read from standard input)
+    SetKey { name: String },
+    /// Delete the stored key
+    ClearKey { name: String },
+    /// Switch a proxied MCP server on
+    Enable { name: String },
+    /// Switch a proxied MCP server off without removing it
+    Disable { name: String },
+    /// Remove a proxied MCP server, its key and every grant of it
+    Remove { name: String },
+}
+
+#[derive(Args, Default)]
+pub struct ServerArgs {
+    /// How the key is sent: bearer, x-api-key, none, or the name of a header
+    /// that carries the bare key [default: bearer]
+    #[arg(long, value_name = "HEADER")]
+    auth_header: Option<String>,
+    /// Longest wait for a connection
+    #[arg(long, value_name = "SECONDS")]
+    connect_timeout: Option<f64>,
+    /// Longest wait for the first byte of an answer
+    #[arg(long, value_name = "SECONDS")]
+    first_byte_timeout: Option<f64>,
+    /// Longest silence allowed in the answer to a call; 0 disables it
+    #[arg(long, value_name = "SECONDS")]
+    idle_timeout: Option<f64>,
+}
+
+impl ServerArgs {
+    fn is_empty(&self) -> bool {
+        self.auth_header.is_none()
+            && self.connect_timeout.is_none()
+            && self.first_byte_timeout.is_none()
+            && self.idle_timeout.is_none()
+    }
+
+    fn apply(self, mut spec: McpServerSpec) -> McpServerSpec {
+        if let Some(header) = self.auth_header {
+            spec.auth = Some(auth_named(&header));
+        }
+        spec.connect_timeout_secs = self.connect_timeout.or(spec.connect_timeout_secs);
+        spec.first_byte_timeout_secs = self.first_byte_timeout.or(spec.first_byte_timeout_secs);
+        spec.idle_timeout_secs = self.idle_timeout.or(spec.idle_timeout_secs);
+        spec
+    }
+}
+
+/// What `--auth-header` means: one of the named ways, else a header name.
+fn auth_named(value: &str) -> AuthSpec {
+    match value.to_ascii_lowercase().as_str() {
+        "bearer" => AuthSpec::Named(NamedAuth::Bearer),
+        "x-api-key" => AuthSpec::Named(NamedAuth::XApiKey),
+        "none" => AuthSpec::Named(NamedAuth::None),
+        _ => AuthSpec::Custom {
+            header: value.to_owned(),
+            scheme: None,
+        },
+    }
+}
+
+fn auth_in_words(auth: Option<&AuthSpec>) -> String {
+    match auth {
+        None | Some(AuthSpec::Named(NamedAuth::Bearer)) => "Authorization: Bearer <key>".to_owned(),
+        Some(AuthSpec::Named(NamedAuth::XApiKey)) => "x-api-key: <key>".to_owned(),
+        Some(AuthSpec::Named(NamedAuth::Both)) => {
+            "Authorization: Bearer <key> and x-api-key: <key>".to_owned()
+        }
+        Some(AuthSpec::Named(NamedAuth::None)) => "no key is sent".to_owned(),
+        Some(AuthSpec::Custom { header, scheme }) => match scheme {
+            Some(scheme) => format!("{header}: {scheme} <key>"),
+            None => format!("{header}: <key>"),
+        },
+    }
+}
+
+fn key_summary(server: &McpServerView) -> String {
+    match (&server.key, server.has_key) {
+        (Some(key), _) if !key.unbound_surfaces.is_empty() => "re-enter (URL moved)".to_owned(),
+        (Some(key), _) if key.hint.is_empty() => "set".to_owned(),
+        (Some(key), _) => format!("...{}", key.hint),
+        (None, true) => "from config".to_owned(),
+        (None, false) => "none".to_owned(),
+    }
+}
+
+fn show_server(server: &McpServerView) {
+    println!("{}", server.name);
+    println!(
+        "  state:    {}",
+        if server.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
+        "  source:   {}",
+        match server.source {
+            Source::Config => "config file (read-only here)",
+            Source::Stored => "registry",
+        }
+    );
+    println!("  url:      {}", server.spec.url);
+    println!("  reached:  /mcp/{} on the gateway", server.name);
+    println!("  key sent: {}", auth_in_words(server.spec.auth.as_ref()));
+    let timeout = |v: Option<f64>, default: &str| match v {
+        Some(v) => format!("{v} s"),
+        None => format!("{default} (default)"),
+    };
+    println!(
+        "  timeouts: connect {}, first byte {}, idle {}",
+        timeout(server.spec.connect_timeout_secs, "10 s"),
+        timeout(server.spec.first_byte_timeout_secs, "300 s"),
+        timeout(server.spec.idle_timeout_secs, "300 s"),
+    );
+    match &server.key {
+        Some(key) => {
+            println!(
+                "  key:      {} (fingerprint {})",
+                if key.hint.is_empty() {
+                    "set".to_owned()
+                } else {
+                    format!("ends in {}", key.hint)
+                },
+                key.fingerprint
+            );
+            println!("    may be sent to: {}", key.origins.join(", "));
+            if !key.unbound_surfaces.is_empty() {
+                println!(
+                    "    NOT sent now: the server's URL moved to another address after the key was entered; run `homebase mcp set-key {}` to allow it",
+                    server.name
+                );
+            }
+        }
+        None if server.has_key => println!("  key:      from the config file"),
+        None => println!("  key:      none"),
+    }
+    if server.created_at != 0 {
+        println!("  added:    {}", when(server.created_at));
+    }
+}
+
+async fn servers(cli: &Cli, command: McpCmd) -> Result<()> {
+    let client = connect(cli)?;
+    let show = |server: &McpServerView| {
+        if cli.json {
+            print_json(server)
+        } else {
+            show_server(server);
+            Ok(())
+        }
+    };
+    let set_enabled = |enabled: bool| UpdateMcpServer {
+        spec: None,
+        enabled: Some(enabled),
+    };
+    match command {
+        McpCmd::Stdio { .. } | McpCmd::Connect { .. } => unreachable!("handled by run"),
+        McpCmd::List => {
+            let servers = client.mcp_servers().await?;
+            if cli.json {
+                return print_json(&servers);
+            }
+            if servers.is_empty() {
+                println!("No MCP servers yet. Add one with: homebase mcp add <name> <url>");
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = servers
+                .iter()
+                .map(|server| {
+                    vec![
+                        server.name.clone(),
+                        if server.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                        .to_owned(),
+                        server.spec.url.clone(),
+                        key_summary(server),
+                        match server.source {
+                            Source::Config => "config",
+                            Source::Stored => "registry",
+                        }
+                        .to_owned(),
+                    ]
+                })
+                .collect();
+            table(&["NAME", "STATE", "URL", "KEY", "SOURCE"], &rows);
+        }
+        McpCmd::Show { name } => show(&client.mcp_server(&name).await?)?,
+        McpCmd::Add {
+            name,
+            server_url,
+            options,
+            disabled,
+        } => {
+            let created = client
+                .create_mcp_server(&CreateMcpServer {
+                    name: name.clone(),
+                    spec: options.apply(McpServerSpec::new(server_url)),
+                    enabled: disabled.then_some(false),
+                })
+                .await?;
+            show(&created)?;
+            if !cli.json {
+                println!(
+                    "\nIf this server needs a key, store it with: homebase mcp set-key {name}\n\
+                     No client key reaches it yet. Grant it with: homebase client grant <client> {name}"
+                );
+            }
+        }
+        McpCmd::Update {
+            name,
+            server_url,
+            options,
+        } => {
+            if server_url.is_none() && options.is_empty() {
+                bail!("nothing to change; see `homebase mcp update --help`");
+            }
+            let mut spec = client.mcp_server(&name).await?.spec;
+            if let Some(url) = server_url {
+                spec.url = url;
+            }
+            let request = UpdateMcpServer {
+                spec: Some(options.apply(spec)),
+                enabled: None,
+            };
+            show(&client.update_mcp_server(&name, &request).await?)?;
+        }
+        McpCmd::SetKey { name } => {
+            // Fail before prompting if the server does not exist.
+            client.mcp_server(&name).await?;
+            let key = read_secret(&format!(
+                "Key for the MCP server {name} (input is hidden): "
+            ))?;
+            let updated = client.set_mcp_key(&name, &key).await?;
+            drop(key);
+            show(&updated)?;
+        }
+        McpCmd::ClearKey { name } => show(&client.clear_mcp_key(&name).await?)?,
+        McpCmd::Enable { name } => {
+            show(&client.update_mcp_server(&name, &set_enabled(true)).await?)?
+        }
+        McpCmd::Disable { name } => {
+            show(&client.update_mcp_server(&name, &set_enabled(false)).await?)?
+        }
+        McpCmd::Remove { name } => {
+            client.remove_mcp_server(&name).await?;
+            if !cli.json {
+                println!("removed {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The settings that point an agent at the proxied server `name`.
+async fn server_settings(cli: &Cli, name: &str, gateway_url: Option<String>) -> Result<()> {
+    let config = connect(cli)?
+        .mcp_client_config(name, gateway_url.as_deref())
+        .await?;
+    if cli.json {
+        return print_json(&config);
+    }
+    for snippet in &config.snippets {
+        println!("# {}\n{}", snippet.title, snippet.content);
+    }
+    for note in &config.notes {
+        eprintln!("note: {note}");
+    }
+    Ok(())
 }
 
 pub async fn run(cli: &Cli, command: McpCmd) -> Result<()> {
@@ -43,7 +354,15 @@ pub async fn run(cli: &Cli, command: McpCmd) -> Result<()> {
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
             relay(client, role, stdin, tokio::io::stdout()).await
         }
-        McpCmd::Connect { gateway_url } => settings(cli, gateway_url).await,
+        McpCmd::Connect {
+            name: None,
+            gateway_url,
+        } => settings(cli, gateway_url).await,
+        McpCmd::Connect {
+            name: Some(name),
+            gateway_url,
+        } => server_settings(cli, &name, gateway_url).await,
+        command => servers(cli, command).await,
     }
 }
 

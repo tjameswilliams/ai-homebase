@@ -23,7 +23,7 @@ use tokio::sync::watch;
 
 use crate::clientcfg;
 use crate::config::{
-    BaseUrl, Config, Provider, check_secret, resolve_provider, validate_name,
+    BaseUrl, Config, McpServer, Provider, check_secret, resolve_provider, validate_name,
     validate_provider_name,
 };
 use crate::crypto::{self, Sealer};
@@ -37,6 +37,7 @@ use crate::templates;
 use crate::upstream::{ClientPair, Upstreams};
 
 mod approval;
+mod mcp_servers;
 mod web;
 
 use approval::Operation;
@@ -98,6 +99,8 @@ type Op<T> = Result<T, OpError>;
 
 pub struct Snapshot {
     pub providers: BTreeMap<String, Arc<ProviderEntry>>,
+    /// The MCP servers proxied under `/mcp/<name>`.
+    pub mcp_servers: BTreeMap<String, Arc<McpEntry>>,
     pub clients: Vec<ClientCred>,
     /// Inference needs no client key: the listener is loopback-only and no
     /// client key exists. The admin API is never open.
@@ -113,10 +116,29 @@ pub struct ProviderEntry {
     pub clients: ClientPair,
 }
 
+/// A proxied MCP server as the proxy needs it.
+pub struct McpEntry {
+    pub server: McpServer,
+    pub enabled: bool,
+    /// The origins the stored key may be sent to. `None` for servers from
+    /// the config file, whose key and address are declared side by side.
+    pub key_origins: Option<BTreeSet<String>>,
+    pub clients: ClientPair,
+}
+
 pub struct ClientCred {
     pub name: String,
     pub hash: [u8; 32],
     pub role: Role,
+    /// The MCP servers this key may reach.
+    pub mcp: BTreeSet<String>,
+}
+
+impl ClientCred {
+    /// Whether this key was granted the MCP server `name`.
+    pub fn may_reach(&self, name: &str) -> bool {
+        self.mcp.contains(homebase_api::ALL_MCP_SERVERS) || self.mcp.contains(name)
+    }
 }
 
 impl Snapshot {
@@ -151,6 +173,9 @@ pub struct Gateway {
     /// Serialises "write, then rebuild the snapshot".
     reload_lock: Mutex<()>,
     models: Mutex<HashMap<String, CachedModels>>,
+    /// When a refused call to an MCP server was last written to the audit
+    /// log, by client key and server.
+    refused_mcp: Mutex<HashMap<(String, String), Instant>>,
     /// Enrolments and approvals under way in browsers.
     ceremonies: Mutex<approval::Ceremonies>,
     /// Browser sessions and the links that lead to the gateway's pages.
@@ -206,11 +231,13 @@ impl Gateway {
             upstreams: Upstreams::new()?,
             snapshot: ArcSwap::from_pointee(Snapshot {
                 providers: BTreeMap::new(),
+                mcp_servers: BTreeMap::new(),
                 clients: Vec::new(),
                 open_access: false,
             }),
             reload_lock: Mutex::new(()),
             models: Mutex::new(HashMap::new()),
+            refused_mcp: Mutex::default(),
             ceremonies: Mutex::default(),
             web: Mutex::default(),
             events: EventBus::new(),
@@ -335,6 +362,8 @@ impl Gateway {
             );
         }
 
+        let mcp_servers = self.mcp_entries()?;
+
         let mut clients: Vec<ClientCred> = self
             .config
             .clients
@@ -343,6 +372,7 @@ impl Gateway {
                 name: c.name.clone(),
                 hash: crypto::hash_client_key(c.key.expose()),
                 role: c.role,
+                mcp: c.mcp.iter().cloned().collect(),
             })
             .collect();
         for row in self.store.clients()? {
@@ -354,12 +384,14 @@ impl Gateway {
                 name: row.name,
                 hash: row.hash,
                 role: row.role,
+                mcp: row.mcp.into_iter().collect(),
             });
         }
 
         let open_access = clients.is_empty() && self.config.listen.ip().is_loopback();
         self.snapshot.store(Arc::new(Snapshot {
             providers,
+            mcp_servers,
             clients,
             open_access,
         }));
@@ -417,6 +449,8 @@ impl Gateway {
             providers: snapshot.providers.len(),
             providers_enabled: snapshot.providers.values().filter(|p| p.enabled).count(),
             clients: snapshot.clients.len(),
+            mcp_servers: snapshot.mcp_servers.len(),
+            mcp_servers_enabled: snapshot.mcp_servers.values().filter(|s| s.enabled).count(),
             master_key_source: self.key_source.clone(),
             persistent: self.persistent,
             event_seq: self.events.last_seq(),
@@ -883,6 +917,7 @@ impl Gateway {
                 source: Source::Config,
                 prefix: String::new(),
                 created_at: 0,
+                mcp: c.mcp.clone(),
             })
             .collect();
         for row in self.store.clients()? {
@@ -924,6 +959,7 @@ impl Gateway {
             role: req.role,
             prefix: key[..7].to_owned(),
             created_at: now(),
+            mcp: Vec::new(),
         };
         self.store.insert_client(
             Audit {
@@ -1018,10 +1054,10 @@ impl Gateway {
         self.settings()
     }
 
-    /// Settings that point a harness at `name` through this gateway.
-    pub fn client_config(&self, name: &str, gateway_url: Option<&str>) -> Op<ClientConfig> {
-        let provider = self.provider(name)?;
-        let gateway_url = match gateway_url {
+    /// The address generated settings use: the one asked for, else the
+    /// public URL, else where the gateway listens.
+    fn gateway_url(&self, asked: Option<&str>) -> Op<String> {
+        Ok(match asked {
             Some(url) => {
                 BaseUrl::parse(url).map_err(invalid)?;
                 url.trim_end_matches('/').to_owned()
@@ -1030,7 +1066,13 @@ impl Gateway {
                 .settings()?
                 .public_url
                 .unwrap_or_else(|| format!("http://{}", self.config.listen)),
-        };
+        })
+    }
+
+    /// Settings that point a harness at `name` through this gateway.
+    pub fn client_config(&self, name: &str, gateway_url: Option<&str>) -> Op<ClientConfig> {
+        let provider = self.provider(name)?;
+        let gateway_url = self.gateway_url(gateway_url)?;
         let model = self
             .cached_models(name)
             .and_then(|c| c.models.first().cloned());
@@ -1129,6 +1171,7 @@ fn client_view(row: &ClientRow) -> ClientView {
         source: Source::Stored,
         prefix: row.prefix.clone(),
         created_at: row.created_at,
+        mcp: row.mcp.clone(),
     }
 }
 
@@ -1571,6 +1614,8 @@ mod tests {
                 "UPDATE providers SET spec = json_remove(spec, '$.balance');
                  DROP TABLE requests; DROP TABLE anchors; DROP TABLE balance_readings;
                  DROP TABLE passkeys; DROP TABLE pending_changes;
+                 DROP TABLE client_mcp_grants; DROP TABLE mcp_server_keys;
+                 DROP TABLE mcp_servers;
                  PRAGMA user_version = 1;",
             )
             .unwrap();

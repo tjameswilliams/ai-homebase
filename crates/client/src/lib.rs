@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use bytes::{Bytes, BytesMut};
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, ModelsView, PageLink, PasskeyView,
-    PendingChange, ProviderView, RequestRecord, SetAnchor, SetKey, Settings, Status, TemplateView,
-    TestResult, UpdateProvider, UsageBy, UsageReport,
+    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, McpServerView,
+    ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord, SetAnchor,
+    SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
+    UpdateProvider, UsageBy, UsageReport,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -384,6 +385,70 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Replace the MCP servers a client key may reach.
+    pub async fn set_client_grants(&self, name: &str, mcp: &[String]) -> Result<ClientView> {
+        let req = UpdateClient { mcp: mcp.to_vec() };
+        self.with_body(Method::PATCH, &format!("/clients/{name}"), &req)
+            .await
+    }
+
+    // -- MCP servers --------------------------------------------------------
+
+    pub async fn mcp_servers(&self) -> Result<Vec<McpServerView>> {
+        self.get("/mcp-servers").await
+    }
+
+    pub async fn mcp_server(&self, name: &str) -> Result<McpServerView> {
+        self.get(&format!("/mcp-servers/{name}")).await
+    }
+
+    pub async fn create_mcp_server(&self, req: &CreateMcpServer) -> Result<McpServerView> {
+        self.with_body(Method::POST, "/mcp-servers", req).await
+    }
+
+    pub async fn update_mcp_server(
+        &self,
+        name: &str,
+        req: &UpdateMcpServer,
+    ) -> Result<McpServerView> {
+        self.with_body(Method::PATCH, &format!("/mcp-servers/{name}"), req)
+            .await
+    }
+
+    pub async fn remove_mcp_server(&self, name: &str) -> Result<()> {
+        self.call::<serde_json::Value>(Method::DELETE, &format!("/mcp-servers/{name}"), None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Store the key of an MCP server. Like [`Client::set_key`], it sends one.
+    pub async fn set_mcp_key(&self, name: &str, key: &str) -> Result<McpServerView> {
+        let req = SetKey {
+            key: key.to_owned(),
+        };
+        self.with_body(Method::PUT, &format!("/mcp-servers/{name}/key"), &req)
+            .await
+    }
+
+    pub async fn clear_mcp_key(&self, name: &str) -> Result<McpServerView> {
+        self.call(Method::DELETE, &format!("/mcp-servers/{name}/key"), None)
+            .await?
+            .ok_or_else(empty)
+    }
+
+    /// Settings that point a harness at a proxied MCP server.
+    pub async fn mcp_client_config(
+        &self,
+        name: &str,
+        gateway_url: Option<&str>,
+    ) -> Result<ClientConfig> {
+        let query = gateway_url
+            .map(|url| format!("?gateway_url={}", encode_query(url)))
+            .unwrap_or_default();
+        self.get(&format!("/mcp-servers/{name}/client-config{query}"))
+            .await
+    }
+
     /// Post one JSON message to the gateway's MCP server and return the
     /// answer as it came: status, content type and body. The answer is
     /// complete when this returns; the server does not hold streams open.
@@ -502,7 +567,14 @@ impl Client {
     /// seen to be sent what was missed since.
     pub async fn events(&self, last_seen: Option<u64>) -> Result<EventStream> {
         let response = self
-            .send(Method::GET, "/events", None, "text/event-stream", last_seen)
+            // `mcp=1`: this build can read the events about MCP servers.
+            .send(
+                Method::GET,
+                "/events?mcp=1",
+                None,
+                "text/event-stream",
+                last_seen,
+            )
             .await?;
         let status = response.status();
         if !status.is_success() {

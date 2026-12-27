@@ -15,6 +15,10 @@ pub enum SurfaceKind {
     OpenAi,
     Anthropic,
     Raw,
+    /// Not a provider's surface: a proxied MCP server, reached under
+    /// `/mcp/<name>`. It appears here so its calls can be told apart in the
+    /// request log.
+    Mcp,
 }
 
 impl SurfaceKind {
@@ -23,6 +27,7 @@ impl SurfaceKind {
             SurfaceKind::OpenAi => "openai",
             SurfaceKind::Anthropic => "anthropic",
             SurfaceKind::Raw => "raw",
+            SurfaceKind::Mcp => "mcp",
         }
     }
 }

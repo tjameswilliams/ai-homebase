@@ -20,9 +20,10 @@ use axum::{Extension, Json, Router};
 use futures_util::Stream;
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateProvider, CreatedClient, Enrolment, Event, EventKind, ModelsView, PageLink, PasskeyView,
-    PendingChange, ProviderView, RequestRecord, Role, SetAnchor, SetKey, Settings, Status,
-    TemplateView, TestResult, UpdateProvider, UsageBy, UsageReport,
+    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, Event, EventKind, McpServerView,
+    ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord, Role, SetAnchor,
+    SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
+    UpdateProvider, UsageBy, UsageReport,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -239,7 +240,25 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
         .route("/usage", get(usage))
         .route("/requests", get(requests))
         .route("/clients", get(list_clients).post(create_client))
-        .route("/clients/{name}", axum::routing::delete(remove_client))
+        .route(
+            "/clients/{name}",
+            axum::routing::delete(remove_client).patch(update_client),
+        )
+        .route(
+            "/mcp-servers",
+            get(list_mcp_servers).post(create_mcp_server),
+        )
+        .route(
+            "/mcp-servers/{name}",
+            get(get_mcp_server)
+                .patch(update_mcp_server)
+                .delete(remove_mcp_server),
+        )
+        .route(
+            "/mcp-servers/{name}/key",
+            put(set_mcp_key).delete(clear_mcp_key),
+        )
+        .route("/mcp-servers/{name}/client-config", get(mcp_client_config))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/audit", get(audit))
         .route("/pending", get(pending_changes))
@@ -408,6 +427,114 @@ async fn remove_client(
     require(&caller, Role::Admin)?;
     gw.remove_client(&caller.actor, &name)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replace the MCP servers a client key may reach.
+async fn update_client(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    req: Result<Json<UpdateClient>, JsonRejection>,
+) -> Api<ClientView> {
+    require(&caller, Role::Admin)?;
+    let req = body(req)?;
+    Ok(Json(gw.set_client_grants(
+        &caller.actor,
+        &name,
+        &req.mcp,
+    )?))
+}
+
+// ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+async fn list_mcp_servers(State(gw): State<Arc<Gateway>>) -> Api<Vec<McpServerView>> {
+    Ok(Json(gw.mcp_servers()?))
+}
+
+async fn get_mcp_server(
+    State(gw): State<Arc<Gateway>>,
+    Path(name): Path<String>,
+) -> Api<McpServerView> {
+    Ok(Json(gw.mcp_server(&name)?))
+}
+
+async fn create_mcp_server(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    req: Result<Json<CreateMcpServer>, JsonRejection>,
+) -> Result<(StatusCode, Json<McpServerView>), ApiError> {
+    require(&caller, Role::Admin)?;
+    let view = gw.create_mcp_server(&caller.actor, body(req)?)?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn update_mcp_server(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    req: Result<Json<UpdateMcpServer>, JsonRejection>,
+) -> Api<McpServerView> {
+    let req = body(req)?;
+    // As for a provider: on and off is an operator's job, the address an
+    // administrator's.
+    require(
+        &caller,
+        if req.spec.is_some() {
+            Role::Admin
+        } else {
+            Role::Operate
+        },
+    )?;
+    Ok(Json(gw.update_mcp_server(&caller.actor, &name, req)?))
+}
+
+async fn remove_mcp_server(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require(&caller, Role::Admin)?;
+    gw.remove_mcp_server(&caller.actor, &name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_mcp_key(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    req: Result<Json<SetKey>, JsonRejection>,
+) -> Api<McpServerView> {
+    require(&caller, Role::Admin)?;
+    // The rejection text is not echoed here: it could quote the request body.
+    let Json(req) = req.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "expected a JSON body of the form {\"key\": \"...\"}",
+        )
+    })?;
+    Ok(Json(gw.set_mcp_key(&caller.actor, &name, &req.key)?))
+}
+
+async fn clear_mcp_key(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Api<McpServerView> {
+    require(&caller, Role::Admin)?;
+    Ok(Json(gw.clear_mcp_key(&caller.actor, &name)?))
+}
+
+async fn mcp_client_config(
+    State(gw): State<Arc<Gateway>>,
+    Path(name): Path<String>,
+    Query(query): Query<ClientConfigQuery>,
+) -> Api<ClientConfig> {
+    Ok(Json(
+        gw.mcp_client_config(&name, query.gateway_url.as_deref())?,
+    ))
 }
 
 async fn get_settings(State(gw): State<Arc<Gateway>>) -> Api<Settings> {
@@ -622,6 +749,21 @@ async fn audit(
 #[derive(Deserialize)]
 struct EventsQuery {
     last_event_id: Option<u64>,
+    /// Set (to anything but 0) by a subscriber that knows the events about
+    /// MCP servers. One that does not would fail to read them, so it is
+    /// sent `reset` in their place and reads everything again.
+    mcp: Option<u8>,
+}
+
+/// `event` as this subscriber can read it.
+fn for_subscriber(event: Event, knows_mcp: bool) -> Event {
+    match event.kind {
+        EventKind::McpServerChanged { .. } if !knows_mcp => Event {
+            kind: EventKind::Reset,
+            ..event
+        },
+        _ => event,
+    }
 }
 
 fn sse(event: &Event) -> SseEvent {
@@ -656,11 +798,13 @@ async fn events(
         Backlog::Reset => VecDeque::from([reset(&gw)]),
     };
     let closing = gw.closing();
+    let knows_mcp = query.mcp.is_some_and(|flag| flag != 0);
 
     let stream = futures_util::stream::unfold(
         (pending, rx, closing, gw),
         move |(mut pending, mut rx, mut closing, gw)| async move {
             if let Some(event) = pending.pop_front() {
+                let event = for_subscriber(event, knows_mcp);
                 return Some((Ok(sse(&event)), (pending, rx, closing, gw)));
             }
             if *closing.borrow() {
@@ -675,6 +819,7 @@ async fn events(
                     Err(RecvError::Closed) => return None,
                 },
             };
+            let event = for_subscriber(event, knows_mcp);
             Some((Ok(sse(&event)), (pending, rx, closing, gw)))
         },
     );

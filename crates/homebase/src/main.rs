@@ -312,9 +312,27 @@ enum ClientCmd {
         /// inference, read, operate or admin
         #[arg(long, default_value = "inference")]
         role: Role,
+        /// Proxied MCP servers the key may reach, or `all`
+        #[arg(long, value_name = "SERVER", value_delimiter = ',')]
+        mcp: Vec<String>,
     },
     /// Revoke a client key
     Remove { name: String },
+    /// Let a client key reach proxied MCP servers (see `homebase mcp list`)
+    ///
+    /// Calls made with the key then use the server's stored key. `all`
+    /// means every server, including ones added later.
+    Grant {
+        client: String,
+        #[arg(required = true, value_name = "SERVER")]
+        servers: Vec<String>,
+    },
+    /// Stop a client key reaching proxied MCP servers
+    Revoke {
+        client: String,
+        #[arg(required = true, value_name = "SERVER")]
+        servers: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -508,9 +526,10 @@ fn check(cli: &Cli) -> Result<()> {
     };
     let config = Config::load(&path)?;
     println!(
-        "{}: ok ({} provider(s), {} client key(s), listen {})",
+        "{}: ok ({} provider(s), {} MCP server(s), {} client key(s), listen {})",
         path.display(),
         config.providers.len(),
+        config.mcp_servers.len(),
         config.clients.len(),
         config.listen
     );
@@ -915,26 +934,51 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                         } else {
                             when(c.created_at)
                         },
+                        grants_in_words(&c.mcp),
                     ]
                 })
                 .collect();
-            table(&["NAME", "ROLE", "KEY", "CREATED"], &rows);
+            table(&["NAME", "ROLE", "KEY", "CREATED", "MCP SERVERS"], &rows);
         }
-        ClientCmd::Add { name, role } => {
-            let created = client.create_client(&CreateClient { name, role }).await?;
+        ClientCmd::Add { name, role, mcp } => {
+            let mut created = client
+                .create_client(&CreateClient {
+                    name: name.clone(),
+                    role,
+                })
+                .await?;
+            // The key exists from here on, so it is printed before anything
+            // that can still wait or fail. It goes to standard output alone,
+            // so it can be captured; everything else goes to standard error.
+            if !cli.json {
+                eprintln!(
+                    "Created client key {:?} with the {} role. It is shown once:\n",
+                    created.client.name, created.client.role
+                );
+                println!("{}", created.key);
+                eprintln!(
+                    "\nGive it to a client as HOMEBASE_CLIENT_KEY, or wherever it asks for an API key."
+                );
+            }
+            if !mcp.is_empty() {
+                let granted = client.set_client_grants(&name, &grant_names(&mcp)).await;
+                match granted {
+                    Ok(view) => created.client = view,
+                    Err(e) => {
+                        if cli.json {
+                            print_json(&created)?;
+                        }
+                        eprintln!("\nThe key was created; its MCP servers were not granted yet.");
+                        return Err(e.into());
+                    }
+                }
+                if !cli.json {
+                    eprintln!("It may reach: {}", grants_in_words(&created.client.mcp));
+                }
+            }
             if cli.json {
                 return print_json(&created);
             }
-            // The key goes to standard output alone, so it can be captured;
-            // everything else goes to standard error.
-            eprintln!(
-                "Created client key {:?} with the {} role. It is shown once:\n",
-                created.client.name, created.client.role
-            );
-            println!("{}", created.key);
-            eprintln!(
-                "\nGive it to a client as HOMEBASE_CLIENT_KEY, or wherever it asks for an API key."
-            );
         }
         ClientCmd::Remove { name } => {
             client.remove_client(&name).await?;
@@ -942,7 +986,78 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                 println!("removed {name}");
             }
         }
+        ClientCmd::Grant {
+            client: name,
+            servers,
+        } => {
+            let mut mcp = granted_to(&client, &name).await?;
+            mcp.extend(grant_names(&servers));
+            show_grants(cli, &client.set_client_grants(&name, &mcp).await?)?;
+        }
+        ClientCmd::Revoke {
+            client: name,
+            servers,
+        } => {
+            let mut mcp = granted_to(&client, &name).await?;
+            let taken = grant_names(&servers);
+            if let Some(missing) = taken.iter().find(|server| !mcp.contains(server)) {
+                bail!(
+                    "{name} was not granted {}; it may reach: {}",
+                    if missing == homebase_api::ALL_MCP_SERVERS {
+                        "every server"
+                    } else {
+                        missing.as_str()
+                    },
+                    grants_in_words(&mcp)
+                );
+            }
+            mcp.retain(|server| !taken.contains(server));
+            show_grants(cli, &client.set_client_grants(&name, &mcp).await?)?;
+        }
     }
+    Ok(())
+}
+
+/// Server names as typed, with `all` turned into the name that means it.
+fn grant_names(servers: &[String]) -> Vec<String> {
+    servers
+        .iter()
+        .map(|server| match server.as_str() {
+            "all" => homebase_api::ALL_MCP_SERVERS.to_owned(),
+            other => other.to_owned(),
+        })
+        .collect()
+}
+
+fn grants_in_words(mcp: &[String]) -> String {
+    if mcp
+        .iter()
+        .any(|server| server == homebase_api::ALL_MCP_SERVERS)
+    {
+        "all".to_owned()
+    } else if mcp.is_empty() {
+        "-".to_owned()
+    } else {
+        mcp.join(", ")
+    }
+}
+
+/// The MCP servers a client key may reach now.
+async fn granted_to(client: &Client, name: &str) -> Result<Vec<String>> {
+    Ok(client
+        .clients()
+        .await?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| anyhow!("there is no client key {name:?}"))?
+        .mcp)
+}
+
+fn show_grants(cli: &Cli, view: &homebase_api::ClientView) -> Result<()> {
+    if cli.json {
+        return print_json(view);
+    }
+    println!("{} may reach: {}", view.name, grants_in_words(&view.mcp));
     Ok(())
 }
 
@@ -1195,6 +1310,10 @@ async fn status(cli: &Cli) -> Result<()> {
         "  providers:    {} ({} enabled)",
         status.providers, status.providers_enabled
     );
+    println!(
+        "  MCP servers:  {} ({} enabled)",
+        status.mcp_servers, status.mcp_servers_enabled
+    );
     println!("  client keys:  {}", status.clients);
     println!(
         "  inference:    {}",
@@ -1258,6 +1377,10 @@ async fn follow_events(cli: &Cli) -> Result<()> {
                 }
                 EventKind::BalanceChanged { provider } => format!("balance of {provider} updated"),
                 EventKind::Reset => "events were missed; state may have changed".to_owned(),
+                EventKind::McpServerChanged { name, change } => {
+                    format!("MCP server {name}: {change:?}")
+                }
+                EventKind::Unknown => "an event this version does not know".to_owned(),
             };
             println!("{:>6}  {text}", event.seq);
         }
@@ -1532,6 +1655,25 @@ mod tests {
     fn the_command_line_is_well_formed() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn an_mcp_servers_address_is_not_taken_for_the_gateways() {
+        let cli = Cli::try_parse_from(["homebase", "mcp", "add", "notes", "https://a.example/mcp"])
+            .unwrap();
+        assert_eq!(cli.url, None);
+        let cli = Cli::try_parse_from([
+            "homebase",
+            "--url",
+            "https://gw.example",
+            "mcp",
+            "update",
+            "notes",
+            "--server-url",
+            "https://b.example/mcp",
+        ])
+        .unwrap();
+        assert_eq!(cli.url.as_deref(), Some("https://gw.example"));
     }
 
     #[test]
