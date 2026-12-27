@@ -157,7 +157,7 @@ pub(crate) fn attach_key(
 /// Set a stored credential on a request to `uri`, in the headers `auth`
 /// names, if there is one and `uri` is at an origin it was entered for
 /// (`bound`; `None` when the key was declared beside the address).
-fn attach(
+pub(crate) fn attach(
     headers: &mut HeaderMap,
     key: Option<&Secret>,
     bound: Option<&BTreeSet<String>>,

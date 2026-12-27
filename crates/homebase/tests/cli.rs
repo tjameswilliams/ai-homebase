@@ -1181,6 +1181,12 @@ async fn mcp_servers_and_grants_from_the_command_line() {
     ok(cli(dir, &["mcp", "disable", "notes"]));
     assert_eq!(call(key.clone()).await.unwrap().status(), 503);
     ok(cli(dir, &["mcp", "enable", "notes"]));
+    // The mock answers, but not as an MCP server: the check says so, in a
+    // table, and the command fails.
+    let tested = cli(dir, &["mcp", "test"]);
+    let table = String::from_utf8_lossy(&tested.stdout).into_owned();
+    assert!(row(&table, "notes").contains("FAILED"), "{table}");
+    assert!(fails(tested).contains("failed its test"));
     assert!(fails(cli(dir, &["mcp", "update", "notes"])).contains("nothing to change"));
     let moved = ok(cli(
         dir,

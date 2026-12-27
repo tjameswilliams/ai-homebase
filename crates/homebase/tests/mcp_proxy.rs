@@ -1095,3 +1095,102 @@ async fn an_mcp_client_works_through_the_gateway_in_both_protocol_styles() {
     // The refusal is the far gateway's, passed on with its challenge.
     assert_eq!(refusal(&bare).1, "missing_client_key");
 }
+
+#[tokio::test]
+async fn a_server_is_checked_as_a_client_would_find_it() {
+    let (near, far, key, far_key) = behind().await;
+    let mock = spawn_mock().await;
+    let admin = socket_client(&near);
+    let update = |url: String| UpdateMcpServer {
+        spec: Some(McpServerSpec::new(url)),
+        enabled: None,
+    };
+
+    // It answers, accepts the key, and offers what a client would be shown.
+    let offered = tools_through(&near, &key, ClientLifecycleMode::Initialize)
+        .await
+        .unwrap()
+        .len();
+    let result = admin.test_mcp_server("far").await.unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.server, "far");
+    assert_eq!(result.tools, Some(offered));
+    assert_eq!(result.protocol.as_deref(), Some("2026-07-28"));
+    assert!(result.implementation.is_some() && result.error.is_none());
+    // A server that is switched off can be checked before it is switched on.
+    let off = UpdateMcpServer {
+        spec: None,
+        enabled: Some(false),
+    };
+    admin.update_mcp_server("far", &off).await.unwrap();
+    assert!(admin.test_mcp_server("far").await.unwrap().ok);
+
+    // A key the server does not know.
+    let wrong = "not-the-key-0123456789";
+    admin.set_mcp_key("far", wrong).await.unwrap();
+    let result = admin.test_mcp_server("far").await.unwrap();
+    assert!(!result.ok && result.tools.is_none(), "{result:?}");
+    assert_eq!(
+        result.error.as_deref(),
+        Some("the MCP server rejected the stored key")
+    );
+    // No key, where one is wanted.
+    admin.clear_mcp_key("far").await.unwrap();
+    let result = admin.test_mcp_server("far").await.unwrap();
+    assert!(!result.ok);
+    let error = result.error.unwrap();
+    assert!(error.contains("no key is stored"), "{error}");
+
+    // A key that was entered for another address is not sent to this one,
+    // and the check says so without asking the server anything.
+    admin.set_mcp_key("far", &far_key).await.unwrap();
+    assert!(admin.test_mcp_server("far").await.unwrap().ok);
+    let before = socket_client(&far).requests(50, None).await.unwrap().len();
+    admin
+        .update_mcp_server("far", &update(format!("http://{}/echo", mock.addr)))
+        .await
+        .unwrap();
+    let result = admin.test_mcp_server("far").await.unwrap();
+    assert!(!result.ok);
+    let error = result.error.unwrap();
+    assert!(error.contains("enter the key again"), "{error}");
+    assert_eq!(
+        socket_client(&far).requests(50, None).await.unwrap().len(),
+        before
+    );
+
+    // Something that answers, but is no MCP server; and nothing at all.
+    admin
+        .create_mcp_server(&server("echo", format!("http://{}/echo", mock.addr)))
+        .await
+        .unwrap();
+    let result = admin.test_mcp_server("echo").await.unwrap();
+    assert!(!result.ok, "{result:?}");
+    let mut dead = server("dead", "http://127.0.0.1:1/mcp".into());
+    dead.spec.connect_timeout_secs = Some(2.0);
+    admin.create_mcp_server(&dead).await.unwrap();
+    let result = admin.test_mcp_server("dead").await.unwrap();
+    assert!(!result.ok, "{result:?}");
+    assert_eq!(
+        api_error(admin.test_mcp_server("nothing").await).0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Checking is an operator's job, and is written down. Neither key is
+    // in what the check returned or recorded.
+    let reader = tcp_client(&near, &new_key(&admin, "reader", Role::Read).await);
+    assert_eq!(
+        api_error(reader.test_mcp_server("far").await).0,
+        StatusCode::FORBIDDEN
+    );
+    let operator = tcp_client(&near, &new_key(&admin, "operator", Role::Operate).await);
+    let result = operator.test_mcp_server("echo").await.unwrap();
+    let audit = admin.audit(100).await.unwrap();
+    let tests = audit
+        .iter()
+        .filter(|entry| entry.action == "mcp_server.test")
+        .count();
+    assert_eq!(tests, 9);
+    let text = serde_json::to_string(&audit).unwrap() + &serde_json::to_string(&result).unwrap();
+    assert!(!text.contains(wrong) && !text.contains(&far_key));
+}

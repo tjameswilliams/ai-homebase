@@ -79,6 +79,9 @@ pub enum McpCmd {
     Disable { name: String },
     /// Remove a proxied MCP server, its key and every grant of it
     Remove { name: String },
+    /// Check that a proxied MCP server answers and accepts its key (all of
+    /// them when no name is given)
+    Test { name: Option<String> },
 }
 
 #[derive(Args, Default)]
@@ -321,6 +324,53 @@ async fn servers(cli: &Cli, command: McpCmd) -> Result<()> {
             client.remove_mcp_server(&name).await?;
             if !cli.json {
                 println!("removed {name}");
+            }
+        }
+        McpCmd::Test { name } => {
+            let names = match name {
+                Some(name) => vec![name],
+                None => client
+                    .mcp_servers()
+                    .await?
+                    .into_iter()
+                    .map(|server| server.name)
+                    .collect(),
+            };
+            let mut results = Vec::new();
+            for name in names {
+                results.push(client.test_mcp_server(&name).await?);
+            }
+            if cli.json {
+                print_json(&results)?;
+            } else if results.is_empty() {
+                println!("No MCP servers yet. Add one with: homebase mcp add <name> <url>");
+            } else {
+                let rows: Vec<Vec<String>> = results
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.server.clone(),
+                            if r.ok { "ok" } else { "FAILED" }.to_owned(),
+                            format!("{} ms", r.latency_ms),
+                            match (&r.error, r.tools) {
+                                (Some(error), _) => error.clone(),
+                                (None, tools) => [
+                                    tools.map(|n| format!("{n} tool(s)")),
+                                    r.implementation.clone(),
+                                    r.protocol.as_ref().map(|v| format!("protocol {v}")),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            },
+                        ]
+                    })
+                    .collect();
+                table(&["SERVER", "RESULT", "TIME", "DETAIL"], &rows);
+            }
+            if results.iter().any(|r| !r.ok) {
+                bail!("at least one MCP server failed its test");
             }
         }
     }

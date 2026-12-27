@@ -21,9 +21,9 @@ use futures_util::Stream;
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
     CreateMcpServer, CreateProvider, CreatedClient, Enrolment, Event, EventKind, McpServerView,
-    ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord, Role, SetAnchor,
-    SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
-    UpdateProvider, UsageBy, UsageReport,
+    McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord,
+    Role, SetAnchor, SetKey, Settings, Status, TemplateView, TestResult, UpdateClient,
+    UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -258,6 +258,7 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
             "/mcp-servers/{name}/key",
             put(set_mcp_key).delete(clear_mcp_key),
         )
+        .route("/mcp-servers/{name}/test", post(test_mcp_server))
         .route("/mcp-servers/{name}/client-config", get(mcp_client_config))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/audit", get(audit))
@@ -525,6 +526,15 @@ async fn clear_mcp_key(
 ) -> Api<McpServerView> {
     require(&caller, Role::Admin)?;
     Ok(Json(gw.clear_mcp_key(&caller.actor, &name)?))
+}
+
+async fn test_mcp_server(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Api<McpTestResult> {
+    require(&caller, Role::Operate)?;
+    Ok(Json(gw.test_mcp_server(&caller.actor, &name).await?))
 }
 
 async fn mcp_client_config(

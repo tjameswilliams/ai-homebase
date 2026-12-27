@@ -203,6 +203,46 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     }
 
+    // -- proxied MCP servers ------------------------------------------------
+    if let Some(client) = &running {
+        match client.mcp_servers().await {
+            Err(e) => report.fail(format!("could not list MCP servers: {e}")),
+            // Nothing to say when none is registered: most gateways have none.
+            Ok(servers) => {
+                for server in servers {
+                    let name = &server.name;
+                    if !server.enabled {
+                        report.info(format!("MCP server {name}: disabled, not tested"));
+                        continue;
+                    }
+                    if let Some(key) = &server.key
+                        && !key.unbound_surfaces.is_empty()
+                    {
+                        report.warn(format!(
+                            "MCP server {name}: its key will not be sent, because the server's URL moved after the key was entered; run `homebase mcp set-key {name}`"
+                        ));
+                        continue;
+                    }
+                    match client.test_mcp_server(name).await {
+                        Ok(result) if result.ok => report.ok(format!(
+                            "MCP server {name}: answered in {} ms{}",
+                            result.latency_ms,
+                            result
+                                .tools
+                                .map(|n| format!(", {n} tool(s)"))
+                                .unwrap_or_default()
+                        )),
+                        Ok(result) => report.fail(format!(
+                            "MCP server {name}: {}",
+                            result.error.unwrap_or_else(|| "test failed".into())
+                        )),
+                        Err(e) => report.fail(format!("MCP server {name}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
     // -- the host -----------------------------------------------------------
     if cfg!(target_os = "linux") {
         match systemd_version() {

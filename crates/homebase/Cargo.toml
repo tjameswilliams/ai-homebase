@@ -47,8 +47,11 @@ libc = "0.2.192"
 pin-project-lite = "0.2.19"
 ratatui = "=0.30.2"
 rpassword = "7.5.5"
+# The HTTP client behind the SDK's MCP client, which `homebase mcp test` uses.
+# On rustls and aws-lc, as the proxy's own client is.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 # Pinned: the SDK is released often and its API still moves between minor versions.
-rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server", "client", "transport-streamable-http-client-reqwest"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }

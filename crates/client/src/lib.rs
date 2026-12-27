@@ -11,8 +11,8 @@ use bytes::{Bytes, BytesMut};
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
     CreateMcpServer, CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, McpServerView,
-    ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord, SetAnchor,
-    SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
+    McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord,
+    SetAnchor, SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
     UpdateProvider, UsageBy, UsageReport,
 };
 use http::{Method, Request, Response, StatusCode};
@@ -432,6 +432,13 @@ impl Client {
 
     pub async fn clear_mcp_key(&self, name: &str) -> Result<McpServerView> {
         self.call(Method::DELETE, &format!("/mcp-servers/{name}/key"), None)
+            .await?
+            .ok_or_else(empty)
+    }
+
+    /// Check that a proxied MCP server answers and accepts its key.
+    pub async fn test_mcp_server(&self, name: &str) -> Result<McpTestResult> {
+        self.call(Method::POST, &format!("/mcp-servers/{name}/test"), None)
             .await?
             .ok_or_else(empty)
     }

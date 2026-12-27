@@ -52,7 +52,7 @@ Version 0.1. It runs on Linux and macOS.
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
-| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to | A command that tests one; views of them in the terminal interface, the desktop window and the status page; tools for agents |
+| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to | Views of them in the terminal interface, the desktop window and the status page; tools for agents |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -496,11 +496,19 @@ about the gateway's [own MCP server](#for-agents-the-mcp-server).)
 ```bash
 homebase mcp list
 homebase mcp show notes
+homebase mcp test               # every server, or one by name
 homebase mcp update notes --server-url https://mcp.example.com/v2/mcp
 homebase mcp disable notes      # and enable
 homebase mcp clear-key notes
 homebase mcp remove notes       # with its key and every grant of it
 ```
+
+`homebase mcp test` connects to a server as an MCP client would, in the
+current protocol style or the older one, whichever the server speaks, and
+says whether it answered, whether it accepted the stored key and how many
+tools it offers. `homebase doctor` does the same for every enabled server.
+A failure is reported in the gateway's own words and never in the server's;
+the gateway's log has the rest.
 
 A stored key is bound to the address it was entered for, as a provider's
 is: after a move to another host, port or scheme the gateway refuses to
@@ -1018,6 +1026,7 @@ typed client in `homebase-client`.
 | `PATCH /mcp-servers/{name}` | operate to enable or disable, admin to change the address | |
 | `DELETE /mcp-servers/{name}` | admin | remove one, its key and its grants |
 | `PUT`, `DELETE /mcp-servers/{name}/key` | admin | set or clear its key |
+| `POST /mcp-servers/{name}/test` | operate | check that it answers as an MCP server and accepts its key |
 | `GET /mcp-servers/{name}/client-config` | read | harness settings |
 | `GET`, `PUT /settings` | read, admin | the address clients are told to use |
 | `GET /audit` | read | who changed what |
@@ -1111,7 +1120,9 @@ that a key reaches only what it was granted and learns nothing about the
 rest, that keyless loopback access is refused, that a stored key does not
 follow a server to another address, that an answer streams and only a
 listening stream may go quiet, and that calls are logged apart from
-inference, with their method and tool name and none of their arguments. One test puts a second gateway's own MCP server behind the first
+inference, with their method and tool name and none of their arguments.
+The check is run against a real MCP server, a wrong key, a key entered for
+another address and addresses that are no MCP server at all. One test puts a second gateway's own MCP server behind the first
 and drives it through `/mcp/<name>` with the SDK's client in both protocol
 styles. The approvals tests cover each change that waits, and the
 command-line test the whole life of a server through the real binary,

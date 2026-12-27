@@ -533,6 +533,26 @@ pub struct TestResult {
     pub error: Option<String>,
 }
 
+/// What a check of a proxied MCP server found. Like [`TestResult`], it never
+/// carries anything the server answered beyond what is named here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTestResult {
+    pub server: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    /// The protocol version the server and the gateway settled on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// What the server calls itself, with its version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<String>,
+    /// How many tools it offers the stored key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Client keys
 // ---------------------------------------------------------------------------
