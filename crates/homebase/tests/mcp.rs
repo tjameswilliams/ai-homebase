@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 
 type Agent = RunningService<RoleClient, ClientConfig>;
 
+/// The key of a proxied MCP server, as a person would enter it.
+const MCP_KEY: &str = "mcp-upstream-key-do-not-leak-7c1e";
+
 fn current() -> ClientLifecycleMode {
     ClientLifecycleMode::Discover {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
@@ -107,9 +110,9 @@ async fn an_agent_reads_and_manages_the_registry_as_far_as_its_role_allows() {
     let reading = tool_names(&reader).await;
     let operating = tool_names(&operator).await;
     let managing = tool_names(&boss).await;
-    assert_eq!(reading.len(), 10, "{reading:?}");
-    assert_eq!(operating.len(), 13, "{operating:?}");
-    assert_eq!(managing.len(), 18, "{managing:?}");
+    assert_eq!(reading.len(), 12, "{reading:?}");
+    assert_eq!(operating.len(), 17, "{operating:?}");
+    assert_eq!(managing.len(), 25, "{managing:?}");
     assert!(
         reading
             .iter()
@@ -364,6 +367,20 @@ async fn nothing_an_agent_can_ask_for_contains_a_key() {
     // and a fingerprint. An agent is shown neither.
     let shown = admin.provider("m").await.unwrap().key.unwrap();
     assert!(UPSTREAM_KEY.ends_with(&shown.hint) && !shown.hint.is_empty());
+    // The same of a proxied MCP server's key.
+    ok(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "tools", "spec": {"url": format!("http://{}/echo", mock.addr)}}),
+    )
+    .await;
+    admin.set_mcp_key("tools", MCP_KEY).await.unwrap();
+    admin
+        .set_client_grants("laptop", &["tools".to_owned()])
+        .await
+        .unwrap();
+    let mcp_shown = admin.mcp_server("tools").await.unwrap().key.unwrap();
+    assert!(MCP_KEY.ends_with(&mcp_shown.hint) && !mcp_shown.hint.is_empty());
 
     let tools = boss.list_all_tools().await.unwrap();
     let mut everything = serde_json::to_string(&tools).unwrap();
@@ -383,18 +400,238 @@ async fn nothing_an_agent_can_ask_for_contains_a_key() {
             "set_provider_enabled",
             json!({"name": "m", "enabled": true}),
         ),
+        ("list_mcp_servers", json!({})),
+        ("get_mcp_server", json!({"name": "tools"})),
+        ("test_mcp_server", json!({"name": "tools"})),
+        (
+            "set_mcp_server_enabled",
+            json!({"name": "tools", "enabled": true}),
+        ),
+        (
+            "update_mcp_server",
+            json!({"name": "tools", "spec": {"url": format!("http://{}/echo", mock.addr), "idle_timeout_secs": 60}}),
+        ),
         ("get_audit_log", json!({"limit": 200})),
     ] {
         let result = call(&boss, tool, arguments).await;
         assert_ne!(result.is_error, Some(true), "{tool}: {:?}", result.content);
         everything.push_str(&serde_json::to_string(&result).unwrap());
     }
-    for secret in [UPSTREAM_KEY, boss_key.as_str(), other_key.as_str()] {
+    for secret in [UPSTREAM_KEY, MCP_KEY, boss_key.as_str(), other_key.as_str()] {
         assert!(!everything.contains(secret), "a key reached an agent");
     }
     assert!(!everything.contains(&shown.fingerprint));
+    assert!(!everything.contains(&mcp_shown.fingerprint));
+    // The record of the key being entered is there, without its traces.
+    assert!(everything.contains("mcp_server.set_key"), "{everything}");
     assert!(!everything.contains("\"hint\""));
     assert!(!everything.contains("\"fingerprint\""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_manages_proxied_mcp_servers_but_not_their_keys_or_grants() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = admin(&running);
+    let reader = agent(
+        &running,
+        &key(&admin, "reader", Role::Read).await,
+        current(),
+    )
+    .await;
+    let operator = agent(
+        &running,
+        &key(&admin, "operator", Role::Operate).await,
+        older(),
+    )
+    .await;
+    let boss = agent(&running, &key(&admin, "boss", Role::Admin).await, current()).await;
+    key(&admin, "laptop", Role::Inference).await;
+
+    // Reading is for every role with tools; changing is not.
+    let reading = tool_names(&reader).await;
+    for tool in ["list_mcp_servers", "get_mcp_server"] {
+        assert!(reading.contains(&tool.to_owned()), "{reading:?}");
+    }
+    let operating = tool_names(&operator).await;
+    for tool in ["test_mcp_server", "set_mcp_server_enabled"] {
+        assert!(operating.contains(&tool.to_owned()) && !reading.contains(&tool.to_owned()));
+    }
+    for tool in [
+        "register_mcp_server",
+        "update_mcp_server",
+        "remove_mcp_server",
+    ] {
+        assert!(!operating.contains(&tool.to_owned()), "{operating:?}");
+    }
+    // No tool, for any role, enters a key or says who may reach a server.
+    let managing = tool_names(&boss).await;
+    assert!(
+        !managing
+            .iter()
+            .any(|tool| tool.contains("key") || tool.contains("grant")),
+        "{managing:?}"
+    );
+    assert_eq!(
+        ok(&reader, "list_mcp_servers", json!({})).await,
+        json!({"mcp_servers": []})
+    );
+    let url = format!("http://{}/echo", mock.addr);
+    let said = refused(
+        &operator,
+        "register_mcp_server",
+        json!({"name": "tools", "spec": {"url": url}}),
+    )
+    .await;
+    assert!(said.contains("admin"), "{said}");
+
+    // Registered: there, and unusable until a person has done two things.
+    let made = ok(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "tools", "spec": {"url": url, "auth": "x-api-key"}}),
+    )
+    .await;
+    assert_eq!(made["path"], "/mcp/tools");
+    assert_eq!(made["has_key"], false);
+    assert_eq!(made["reached_by"], json!([]));
+    let steps = serde_json::to_string(&made["next_steps"]).unwrap();
+    assert!(steps.contains("homebase mcp set-key tools"), "{steps}");
+    assert!(
+        steps.contains("homebase client grant <client> tools"),
+        "{steps}"
+    );
+    // What is not a description of a server is refused, in words.
+    let said = refused(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "other", "spec": {"url": url, "api_key": "no"}}),
+    )
+    .await;
+    assert!(said.contains("not valid for this tool"), "{said}");
+    let said = refused(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "tools", "spec": {"url": url}}),
+    )
+    .await;
+    assert!(said.contains("already"), "{said}");
+
+    // The person's part, at the command line.
+    admin.set_mcp_key("tools", MCP_KEY).await.unwrap();
+    admin
+        .set_client_grants("laptop", &["tools".to_owned()])
+        .await
+        .unwrap();
+    let listed = ok(&reader, "list_mcp_servers", json!({})).await;
+    let server = &listed["mcp_servers"][0];
+    assert_eq!(server["name"], "tools");
+    assert_eq!(server["url"], url);
+    assert_eq!(server["has_key"], true);
+    assert_eq!(server["key_usable"], true);
+    assert_eq!(server["reached_by"], json!(["laptop"]));
+    assert_eq!(server["next_steps"], json!([]));
+
+    // In full, with settings for a harness that hold a placeholder.
+    let detail = ok(&reader, "get_mcp_server", json!({"name": "tools"})).await;
+    assert_eq!(detail["spec"]["auth"], "x-api-key");
+    assert_eq!(detail["reached_by"], json!(["laptop"]));
+    let settings = serde_json::to_string(&detail["client_settings"]).unwrap();
+    assert!(settings.contains("/mcp/tools"), "{settings}");
+    let said = refused(&reader, "get_mcp_server", json!({"name": "nothing"})).await;
+    assert!(said.contains("nothing"), "{said}");
+
+    // Checking and switching are an operator's. The mock answers, but not
+    // as an MCP server; the agent is told so in the gateway's own words.
+    let said = refused(&reader, "test_mcp_server", json!({"name": "tools"})).await;
+    assert!(said.contains("operate"), "{said}");
+    let checked = ok(&operator, "test_mcp_server", json!({"name": "tools"})).await;
+    assert_eq!(checked["ok"], false);
+    assert!(checked["error"].as_str().is_some_and(|e| !e.is_empty()));
+    let off = ok(
+        &operator,
+        "set_mcp_server_enabled",
+        json!({"name": "tools", "enabled": false}),
+    )
+    .await;
+    assert_eq!(off["enabled"], false);
+    let steps = serde_json::to_string(&off["next_steps"]).unwrap();
+    assert!(steps.contains("switched off"), "{steps}");
+
+    // Moved to another address, the key stays behind until entered again.
+    let moved = ok(
+        &boss,
+        "update_mcp_server",
+        json!({"name": "tools", "spec": {"url": "http://127.0.0.1:9/mcp", "auth": "x-api-key"}}),
+    )
+    .await;
+    assert_eq!(moved["key_usable"], false);
+    let steps = serde_json::to_string(&moved["next_steps"]).unwrap();
+    assert!(steps.contains("enter it again"), "{steps}");
+
+    // A server that does answer as one: the gateway's own, reached with a
+    // key that may read. The agent learns that it works and how many tools
+    // it has, and nothing the far server wrote about itself.
+    let far_key = key(&admin, "far", Role::Read).await;
+    ok(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "self", "spec": {"url": format!("{}/mcp", running.url())}}),
+    )
+    .await;
+    admin.set_mcp_key("self", &far_key).await.unwrap();
+    // One that takes no credential has none to be entered.
+    let open = ok(
+        &boss,
+        "register_mcp_server",
+        json!({"name": "open", "spec": {"url": url, "auth": "none"}}),
+    )
+    .await;
+    let steps = serde_json::to_string(&open["next_steps"]).unwrap();
+    assert!(
+        !steps.contains("set-key") && steps.contains("client grant"),
+        "{steps}"
+    );
+    ok(&boss, "remove_mcp_server", json!({"name": "open"})).await;
+    let checked = ok(&operator, "test_mcp_server", json!({"name": "self"})).await;
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["tools"], 12, "{checked}");
+    let fields: Vec<&str> = checked
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(
+        fields
+            .iter()
+            .all(|f| ["server", "ok", "latency_ms", "tools"].contains(f)),
+        "{fields:?}"
+    );
+    assert!(!checked.to_string().contains(&far_key));
+    ok(&boss, "remove_mcp_server", json!({"name": "self"})).await;
+
+    // Each change is recorded as the agent's.
+    let audit = admin.audit(50).await.unwrap();
+    for action in ["mcp_server.create", "mcp_server.update", "mcp_server.test"] {
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.action == action && entry.actor.ends_with("(mcp)")),
+            "{action} by an agent is not in the audit log"
+        );
+    }
+
+    // Removed, with its key and every grant of it.
+    let said = refused(&operator, "remove_mcp_server", json!({"name": "tools"})).await;
+    assert!(said.contains("admin"), "{said}");
+    assert_eq!(
+        ok(&boss, "remove_mcp_server", json!({"name": "tools"})).await,
+        json!({"removed": "tools"})
+    );
+    assert!(admin.mcp_servers().await.unwrap().is_empty());
+    let clients = admin.clients().await.unwrap();
+    assert!(clients.iter().all(|client| client.mcp.is_empty()));
 }
 
 /// One JSON-RPC message over plain HTTP, with whatever headers the test sets.
@@ -458,18 +695,18 @@ async fn the_endpoint_admits_only_whom_the_admin_api_admits() {
     assert_eq!(status, 403);
 
     // The role header lowers a role and never raises one.
-    assert_eq!(count(&post(&url, Some(&boss), None, list()).await.1), 18);
+    assert_eq!(count(&post(&url, Some(&boss), None, list()).await.1), 25);
     assert_eq!(
         count(&post(&url, Some(&boss), Some("read"), list()).await.1),
-        10
+        12
     );
     assert_eq!(
         count(&post(&url, Some(&boss), Some("operate"), list()).await.1),
-        13
+        17
     );
     assert_eq!(
         count(&post(&url, Some(&reader), Some("admin"), list()).await.1),
-        10
+        12
     );
     let (status, _) = post(&url, Some(&boss), Some("inference"), list()).await;
     assert_eq!(status, 400);
@@ -544,6 +781,6 @@ async fn the_endpoint_admits_only_whom_the_admin_api_admits() {
             count(&serde_json::from_slice(&body).unwrap())
         }
     };
-    assert_eq!(over_socket(None).await, 18);
-    assert_eq!(over_socket(Some("read")).await, 10);
+    assert_eq!(over_socket(None).await, 25);
+    assert_eq!(over_socket(Some("read")).await, 12);
 }

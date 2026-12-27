@@ -1221,6 +1221,65 @@ async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
     local.set_client_grants("agent", &[]).await.unwrap();
     assert_eq!(call().await.unwrap().status(), 403);
 
+    // An agent with an administrator's tools is held to the same: what it
+    // may switch is switched, what would add or remove a server waits, and
+    // it is told so with the page where a person approves.
+    let tool = async |name: &str, arguments: Value| -> (bool, String) {
+        let message = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        let (status, _, body) = local
+            .post_mcp(
+                serde_json::to_vec(&message).unwrap(),
+                &[("mcp-protocol-version", "2025-06-18")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        (
+            answer["result"]["isError"] == true,
+            answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let (refused, told) = tool(
+        "set_mcp_server_enabled",
+        json!({"name": "notes", "enabled": true}),
+    )
+    .await;
+    assert!(!refused, "{told}");
+    let waiting = local.pending(false).await.unwrap().len();
+    for (name, arguments) in [
+        (
+            "register_mcp_server",
+            json!({"name": "more", "spec": {"url": format!("{mock}/more")}}),
+        ),
+        (
+            "update_mcp_server",
+            json!({"name": "notes", "spec": {"url": "http://127.0.0.1:9/elsewhere"}}),
+        ),
+        ("remove_mcp_server", json!({"name": "notes"})),
+    ] {
+        let (refused, told) = tool(name, arguments).await;
+        assert!(refused && told.starts_with("Not done."), "{name}: {told}");
+        assert!(told.contains("/ui/approve/"), "{name}: {told}");
+    }
+    let asked = local.pending(false).await.unwrap();
+    assert_eq!(asked.len(), waiting + 3);
+    assert_eq!(local.mcp_servers().await.unwrap().len(), 1);
+    assert_eq!(
+        local.mcp_server("notes").await.unwrap().spec.url,
+        format!("{mock}/notes")
+    );
+    for change in asked.iter().filter(|c| c.requested_by.ends_with("(mcp)")) {
+        local.withdraw_pending(&change.id).await.unwrap();
+    }
+    assert_eq!(local.pending(false).await.unwrap().len(), waiting);
+
     // Deleting the key, and removing the server, wait.
     let change = held(local.clear_mcp_key("notes").await);
     assert_eq!(change.action, "mcp_server.clear_key");

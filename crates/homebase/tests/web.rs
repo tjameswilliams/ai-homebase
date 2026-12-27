@@ -10,8 +10,8 @@ use common::passkey::{Browser, PRESENT, Passkey};
 use common::{spawn_mock, spawn_with_socket};
 use homebase::Config;
 use homebase_api::{
-    AddPasskey, AskPage, CreateClient, CreateProvider, PendingState, ProviderSpec, Role,
-    SurfaceSpec,
+    AddPasskey, AskPage, AuthSpec, CreateClient, CreateMcpServer, CreateProvider, McpServerSpec,
+    NamedAuth, PendingState, ProviderSpec, Role, SurfaceSpec,
 };
 use homebase_client::{Client, Endpoint, Error};
 use serde_json::{Value, json};
@@ -252,6 +252,10 @@ async fn the_status_page_is_read_by_a_browser_signed_in_with_a_link() {
     // The page: what the gateway holds, and nothing that changes it.
     let (status, page) = visitor.get("/ui/").await;
     assert_eq!(status, 200, "{page}");
+    assert!(
+        !page.contains("MCP servers"),
+        "none is registered, so the page has nothing to say of them:\n{page}"
+    );
     for expected in [
         "Gateway status",
         "signed in with a link from local-socket",
@@ -278,6 +282,64 @@ async fn the_status_page_is_read_by_a_browser_signed_in_with_a_link() {
         "a link only reads:\n{page}"
     );
     assert!(!page.contains(common::UPSTREAM_KEY));
+
+    // A proxied MCP server gets a card of its own: where it is, the state
+    // of its key and which client keys reach it.
+    const MCP_KEY: &str = "mcp-upstream-key-do-not-leak-52aa";
+    for (name, enabled) in [("notes", None), ("spare", Some(false))] {
+        let mut spec = McpServerSpec::new(format!("http://{}/echo", mock.addr));
+        if name == "spare" {
+            spec.auth = Some(AuthSpec::Named(NamedAuth::None));
+        }
+        local
+            .create_mcp_server(&CreateMcpServer {
+                name: name.into(),
+                spec,
+                enabled,
+            })
+            .await
+            .unwrap();
+    }
+    local.set_mcp_key("notes", MCP_KEY).await.unwrap();
+    local
+        .set_client_grants("app", &["notes".to_owned()])
+        .await
+        .unwrap();
+    let (status, page) = visitor.get("/ui/").await;
+    assert_eq!(status, 200, "{page}");
+    for expected in [
+        "<h2>MCP servers</h2>",
+        "<strong>notes</strong><span class=\"dim grow\">",
+        &format!("http://{}/echo", mock.addr),
+        "/mcp/notes</dd>",
+        &format!("stored, ends in {}", &MCP_KEY[MCP_KEY.len() - 4..]),
+        "<div><dt>Reached by</dt><dd>app</dd></div>",
+        "<strong>spare</strong><span class=\"tag\">off</span>",
+        "<dd>none: this server is sent no key</dd>",
+        "no client key: grant it with <code>homebase client grant</code>",
+        "<div><dt>MCP servers</dt><dd>2 (1 switched on)</dd></div>",
+    ] {
+        assert!(
+            page.contains(expected),
+            "{expected:?} is missing from:\n{page}"
+        );
+    }
+    assert!(!page.contains(MCP_KEY));
+    assert!(
+        !page.contains("<button class=\"small\""),
+        "an MCP server's key is entered at a terminal:\n{page}"
+    );
+    // Everyone's key reaches a server granted to all.
+    local
+        .set_client_grants("reader", &["*".to_owned()])
+        .await
+        .unwrap();
+    let (_, page) = visitor.get("/ui/").await;
+    assert!(
+        page.contains("<dd>app, reader</dd>") && page.contains("<dd>reader</dd>"),
+        "{page}"
+    );
+
     let (status, refused) = visitor
         .post("/ui/key-link", &json!({"provider": "bare"}))
         .await;

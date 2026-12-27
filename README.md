@@ -52,7 +52,7 @@ Version 0.1. It runs on Linux and macOS.
 | Approval of sensitive changes with a passkey | |
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
-| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to, with a view of them in the terminal interface and the desktop window | Cards for them on the status page; tools for agents |
+| Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -92,7 +92,7 @@ still change between versions.
   came from the provider or is the gateway's own estimate.
 - Serves all of this to agents as an MCP server, with the tools on offer
   decided by the role of the key the agent holds, and no tool that touches
-  a provider key.
+  a key or says who may reach what.
 - Proxies remote MCP servers that take a fixed key, at `/mcp/<name>`: the
   server's key stays on the gateway, and a client key reaches only the
   servers it was granted.
@@ -402,9 +402,14 @@ The role of the key decides which tools the agent is offered:
 
 | Role | Tools |
 |---|---|
-| `read` | `get_status`, `list_providers`, `get_provider`, `list_models`, `get_balances`, `get_usage`, `list_requests`, `get_client_settings`, `list_templates`, `get_audit_log` |
-| `operate` | also `test_provider`, `refresh_balance`, `set_provider_enabled` |
-| `admin` | also `register_provider`, `update_provider`, `set_price`, `set_starting_balance`, `remove_provider` |
+| `read` | `get_status`, `list_providers`, `get_provider`, `list_models`, `get_balances`, `get_usage`, `list_requests`, `get_client_settings`, `list_templates`, `get_audit_log`, `list_mcp_servers`, `get_mcp_server` |
+| `operate` | also `test_provider`, `refresh_balance`, `set_provider_enabled`, `test_mcp_server`, `set_mcp_server_enabled` |
+| `admin` | also `register_provider`, `update_provider`, `set_price`, `set_starting_balance`, `remove_provider`, `register_mcp_server`, `update_mcp_server`, `remove_mcp_server` |
+
+The tools with `mcp_server` in their names are about the
+[MCP servers the gateway proxies](#proxying-mcp-servers), not about this
+one. `list_mcp_servers` says for each what a person still has to do before
+it can be called: enter its key, or grant it to a client key.
 
 A tool above the key's role is neither listed nor callable. `homebase mcp
 stdio` asks for `read` unless told otherwise with `--role`; that keeps an
@@ -415,8 +420,9 @@ Changes made through MCP are marked `(mcp)` in the audit log.
 Give everyday agents a `read` key. An agent acts on whatever it reads, and a
 web page or a file can tell it to do things you did not ask for. With an
 `admin` key it can carry them out, unless a passkey is enrolled: then
-`remove_provider`, and a `register_provider` or `update_provider` that sends
-requests somewhere new, are not made. The tool answers that the change is
+`remove_provider`, a `register_provider` or `update_provider` that sends
+requests somewhere new, and the same three for a proxied MCP server, are
+not made. The tool answers that the change is
 waiting and gives the page where you approve it. See
 [Approving sensitive changes](#approving-sensitive-changes).
 
@@ -428,8 +434,20 @@ waiting and gives the page where you approve it. See
   you to run `homebase provider set-key <name>` in your own terminal. Do not
   paste keys into a conversation. No tool hands out a link to the
   [page where a key is entered](#entering-a-key-in-a-browser) either.
-- **Redirect a key.** Moving a provider to another host leaves its key
-  unusable there until you enter it again, the same as everywhere else.
+- **Touch the key of a proxied MCP server**, in the same way: it is entered
+  with `homebase mcp set-key <name>`.
+- **Redirect a key.** Moving a provider or a proxied MCP server to another
+  host leaves its key unusable there until you enter it again, the same as
+  everywhere else.
+- **Decide who reaches a proxied MCP server.** An agent can register one,
+  and it is then reachable by nobody: no tool grants a server to a client
+  key or takes a grant away. That is `homebase client grant`, by a person.
+  Otherwise an agent told to by something it read could add a server and
+  hand itself, or every other agent, the way to it.
+- **Hear from a proxied MCP server through a check.** `test_mcp_server`
+  reports that the server answered, how many tools it has and how long it
+  took, or what kind of failure it was, in the gateway's words. What the
+  server itself said is in the gateway's log, not in the result.
 - **Create or remove client keys**, or change the gateway's address.
 - **Approve a change.** No tool, and no call in the admin API, approves one.
 
@@ -840,8 +858,10 @@ What this does and does not protect:
 
 `/ui/` on the gateway's address shows, in a browser, what `homebase status`,
 `balance` and `usage` show at a terminal: each provider with its key's last
-characters, balance and the last 24 hours of use, the changes waiting for
-approval with a link to approve each, and the gateway's own settings. It
+characters, balance and the last 24 hours of use, each
+[proxied MCP server](#proxying-mcp-servers) with its address, the state of
+its key and the client keys that reach it, the changes waiting for approval
+with a link to approve each, and the gateway's own settings. It
 reloads every half minute while it is in view.
 
 The page never takes a client key. A browser is signed in one of two ways:
@@ -1114,14 +1134,18 @@ verified and answering its own challenge; that the cookie is hidden from
 scripts and marked for HTTPS anywhere but on this machine; that a browser
 signed in with a link cannot ask for a key page; that a first key entered on
 the page is stored and a replacement waits for approval; and that a session
-ends when its passkey is removed.
+ends when its passkey is removed. The status page's cards for proxied MCP
+servers are checked too: present only when there is a server, with the last
+characters of a key and never the key.
 
 The MCP server is driven by the official SDK's own client, in the current
 protocol style and the older one, over HTTP and through `homebase mcp
 stdio`. The tests check that each role sees and can call only its own tools,
-that nothing any tool returns contains a provider key, a client key or a
-key's fingerprint, and that the endpoint refuses whoever the admin API
-refuses.
+that nothing any tool returns contains a provider key, the key of a proxied
+MCP server, a client key or a key's fingerprint, that no tool enters a key
+or grants a server, that a server an agent registers is reachable by nobody
+until a person has granted it, and that the endpoint refuses whoever the
+admin API refuses.
 
 Proxied MCP servers are tested against the mock, which reports what it was
 sent: that the gateway key is replaced by the server's and reaches nowhere,

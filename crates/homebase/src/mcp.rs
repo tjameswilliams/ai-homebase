@@ -3,16 +3,19 @@
 //! It is served at `/mcp` beside the admin API and behind the same check of
 //! who is calling, so a client key's role decides which tools exist for it.
 //! The tools call the same operations as the admin API and add no powers of
-//! their own, with two deliberate omissions: no tool takes, returns or
-//! describes a provider key, and none creates or removes client keys.
-//! Secrets are entered by a person, at a terminal.
+//! their own, with deliberate omissions: no tool takes, returns or
+//! describes the key of a provider or of a proxied MCP server, none
+//! creates or removes client keys, and none says which MCP servers a
+//! client key may reach. Secrets are entered, and access is granted, by a
+//! person at a terminal.
 
 use std::sync::{Arc, LazyLock};
 
 use futures_util::future::join_all;
 use homebase_api::{
-    CreateProvider, Decimal, Price, PricingSpec, ProviderSpec, ProviderView, Role, SetAnchor,
-    UpdateProvider, UsageBy,
+    ALL_MCP_SERVERS, AuthSpec, ClientView, CreateMcpServer, CreateProvider, Decimal, McpServerSpec,
+    McpServerView, NamedAuth, Price, PricingSpec, ProviderSpec, ProviderView, Role, SetAnchor,
+    UpdateMcpServer, UpdateProvider, UsageBy,
 };
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
@@ -49,7 +52,14 @@ transcribed, images) and prices the user configured; requests whose model has no
 they used are left out and counted in `unpriced`.
 
 Provider API keys cannot be read, set or changed through these tools. When a provider needs a \
-key, ask the user to run `homebase provider set-key <name>` in their own terminal.";
+key, ask the user to run `homebase provider set-key <name>` in their own terminal.
+
+The gateway also proxies remote MCP servers that take a fixed key, each at `/mcp/<name>` (not \
+this server, which is `/mcp`). A harness reaches one with a gateway client key that was granted \
+that server. Neither such a server's key nor a grant can be read, set or changed through these \
+tools: the user runs `homebase mcp set-key <name>` and `homebase client grant <client> <server>` \
+in their own terminal. Servers that sign each person in (OAuth) cannot be proxied and stay \
+configured in each harness.";
 
 /// A failure the calling model should read and can act on.
 struct ToolError(String);
@@ -142,6 +152,37 @@ fn entry(
             .with_title(title)
             .with_annotations(hints),
     }
+}
+
+fn mcp_server_name() -> Value {
+    json!({"type": "string", "description": "The proxied MCP server's name in the gateway, as list_mcp_servers gives it."})
+}
+
+fn mcp_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "A proxied MCP server: where it is and how the gateway authenticates to it.",
+        "properties": {
+            "url": {"type": "string", "description": "The server's one endpoint (Streamable HTTP), e.g. https://mcp.example.com/mcp."},
+            "auth": {
+                "description": "Which header carries the server's credential, once a person has entered it: bearer (the default), x-api-key, both, none for a server that takes no credential, or {\"header\": name, \"scheme\": optional word before the value}.",
+                "anyOf": [
+                    {"type": "string", "enum": ["bearer", "x-api-key", "both", "none"]},
+                    {
+                        "type": "object",
+                        "properties": {"header": {"type": "string"}, "scheme": {"type": "string"}},
+                        "required": ["header"],
+                        "additionalProperties": false
+                    }
+                ]
+            },
+            "connect_timeout_secs": {"type": "number", "description": "Default 10."},
+            "first_byte_timeout_secs": {"type": "number", "description": "Default 300."},
+            "idle_timeout_secs": {"type": "number", "description": "Longest silence allowed in an answer. Default 300; 0 disables it."}
+        },
+        "required": ["url"],
+        "additionalProperties": false
+    })
 }
 
 fn provider_name() -> Value {
@@ -411,6 +452,75 @@ static TOOLS: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             "Remove a provider and delete its stored key. The key cannot be recovered afterwards. Ask the user before calling this.",
             schema(json!({"name": provider_name()}), &["name"]),
         ),
+        entry(
+            Read,
+            Look,
+            "list_mcp_servers",
+            "List proxied MCP servers",
+            "Every remote MCP server the gateway proxies: its address, the path harnesses reach it at, whether it is enabled, whether a credential is stored for it (`key_usable` is false when one is stored but not sent because the server's address changed), and the names of the client keys that may reach it. `next_steps` says what a person still has to do.",
+            schema(json!({}), &[]),
+        ),
+        entry(
+            Read,
+            Look,
+            "get_mcp_server",
+            "Proxied MCP server details",
+            "One proxied MCP server in full: its description, credential state, who may reach it, and ready-to-paste settings that add it to Claude Code or opencode through the gateway. The credential itself is never included.",
+            schema(json!({"name": mcp_server_name()}), &["name"]),
+        ),
+        entry(
+            Operate,
+            Reach,
+            "test_mcp_server",
+            "Check a proxied MCP server",
+            "Check that a proxied MCP server answers and accepts its stored credential, by connecting to it as an MCP client and listing its tools. Reports whether it worked, how many tools it offers and how long it took; on failure, what kind of failure. Nothing the server itself says is passed on.",
+            schema(json!({"name": mcp_server_name()}), &["name"]),
+        ),
+        entry(
+            Operate,
+            Change,
+            "set_mcp_server_enabled",
+            "Enable or disable a proxied MCP server",
+            "Turn a proxied MCP server on or off. A disabled one keeps its description, its credential and its grants but refuses calls.",
+            schema(
+                json!({"name": mcp_server_name(), "enabled": {"type": "boolean"}}),
+                &["name", "enabled"],
+            ),
+        ),
+        entry(
+            Admin,
+            Change,
+            "register_mcp_server",
+            "Register an MCP server to proxy",
+            "Add a remote MCP server that takes a fixed credential, to be reached through the gateway at /mcp/<name>. Nothing can call it afterwards until a person has done two things in their own terminal: entered its credential (`homebase mcp set-key <name>`, unless it takes none) and granted it to a client key (`homebase client grant <client> <name>`). Never ask the user to paste a credential into the conversation. Not for servers that sign people in with OAuth.",
+            schema(
+                json!({
+                    "name": {"type": "string", "description": "Lower-case letters, digits and hyphens. It becomes the last part of the path, /mcp/<name>."},
+                    "spec": mcp_spec_schema(),
+                    "enabled": {"type": "boolean", "description": "Default true."}
+                }),
+                &["name", "spec"],
+            ),
+        ),
+        entry(
+            Admin,
+            Change,
+            "update_mcp_server",
+            "Change a proxied MCP server's description",
+            "Replace a proxied MCP server's whole description. Read it with get_mcp_server first and send back everything you are not changing, or it is lost. If the address moves to a different host, port or scheme, the stored credential is not sent there until a person enters it again.",
+            schema(
+                json!({"name": mcp_server_name(), "spec": mcp_spec_schema()}),
+                &["name", "spec"],
+            ),
+        ),
+        entry(
+            Admin,
+            Destroy,
+            "remove_mcp_server",
+            "Remove a proxied MCP server",
+            "Remove a proxied MCP server, delete its stored credential and take it away from every client key it was granted to. None of that can be recovered by another call. Ask the user before calling this.",
+            schema(json!({"name": mcp_server_name()}), &["name"]),
+        ),
     ]
 });
 
@@ -480,6 +590,13 @@ struct EnableArgs {
 struct UpdateArgs {
     name: String,
     spec: ProviderSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpUpdateArgs {
+    name: String,
+    spec: McpServerSpec,
 }
 
 #[derive(Deserialize)]
@@ -591,6 +708,79 @@ fn detail(provider: &ProviderView) -> ToolResult {
     without_key_traces(&mut out);
     if let (Some(step), Some(object)) = (key_step(provider), out.as_object_mut()) {
         object.insert("next_step".into(), step.into());
+    }
+    Ok(out)
+}
+
+/// What a person still has to do before a proxied MCP server can be
+/// called, given the names of the client keys that reach it.
+fn mcp_next_steps(server: &McpServerView, reached_by: &[String]) -> Vec<String> {
+    let name = &server.name;
+    let mut steps = Vec::new();
+    let sends_no_key = matches!(server.spec.auth, Some(AuthSpec::Named(NamedAuth::None)));
+    match &server.key {
+        // Registered as taking no credential: there is none to enter.
+        None if sends_no_key => {}
+        None if !server.has_key => steps.push(format!(
+            "No credential is stored. If this server needs one, a person must enter it: homebase mcp set-key {name}"
+        )),
+        Some(key) if !key.unbound_surfaces.is_empty() => steps.push(format!(
+            "The stored credential is not sent, because the server's address is not the one it was entered for. A person must enter it again: homebase mcp set-key {name}"
+        )),
+        _ => {}
+    }
+    if reached_by.is_empty() {
+        steps.push(format!(
+            "No client key may reach it. A person must grant it to one: homebase client grant <client> {name}"
+        ));
+    }
+    if !server.enabled {
+        steps.push("It is switched off, and refuses calls until it is enabled.".to_owned());
+    }
+    steps
+}
+
+/// One proxied MCP server for a list.
+fn mcp_summary(server: &McpServerView, clients: &[ClientView]) -> Value {
+    let reached_by: Vec<String> = clients
+        .iter()
+        .filter(|client| {
+            client
+                .mcp
+                .iter()
+                .any(|granted| granted == &server.name || granted == ALL_MCP_SERVERS)
+        })
+        .map(|client| client.name.clone())
+        .collect();
+    let mut out = json!({
+        "name": server.name,
+        "enabled": server.enabled,
+        "source": server.source,
+        "url": server.spec.url,
+        "path": format!("{PATH}/{}", server.name),
+        "has_key": server.has_key,
+        "next_steps": mcp_next_steps(server, &reached_by),
+        "reached_by": reached_by,
+    });
+    if let (Some(key), Some(object)) = (&server.key, out.as_object_mut()) {
+        object.insert("key_usable".into(), key.unbound_surfaces.is_empty().into());
+    }
+    out
+}
+
+/// One proxied MCP server in full, with nothing of its key but whether one
+/// is stored and where it may be sent.
+fn mcp_detail(server: &McpServerView, clients: &[ClientView]) -> ToolResult {
+    let mut out = value(server)?;
+    without_key_traces(&mut out);
+    if let (Value::Object(summary), Some(object)) =
+        (mcp_summary(server, clients), out.as_object_mut())
+    {
+        for field in ["path", "reached_by", "next_steps", "key_usable"] {
+            if let Some(found) = summary.get(field) {
+                object.insert(field.to_owned(), found.clone());
+            }
+        }
     }
     Ok(out)
 }
@@ -752,6 +942,68 @@ impl McpServer {
             "remove_provider" => {
                 let Named { name } = parse(args)?;
                 gw.remove_provider(&actor, &name)?;
+                Ok(json!({"removed": name}))
+            }
+            "list_mcp_servers" => {
+                let clients = gw.clients()?;
+                let servers: Vec<Value> = gw
+                    .mcp_servers()?
+                    .iter()
+                    .map(|server| mcp_summary(server, &clients))
+                    .collect();
+                Ok(json!({"mcp_servers": servers}))
+            }
+            "get_mcp_server" => {
+                let Named { name } = parse(args)?;
+                let mut out = mcp_detail(&gw.mcp_server(&name)?, &gw.clients()?)?;
+                if let Some(object) = out.as_object_mut() {
+                    object.insert(
+                        "client_settings".into(),
+                        value(&gw.mcp_client_config(&name, None)?)?,
+                    );
+                }
+                Ok(out)
+            }
+            "test_mcp_server" => {
+                let Named { name } = parse(args)?;
+                let mut out = value(&gw.test_mcp_server(&actor, &name).await?)?;
+                // What the far server calls itself is its own text, and an
+                // agent acts on what it reads. A person sees it at the
+                // command line; an agent is told only what the gateway
+                // measured and concluded.
+                if let Some(object) = out.as_object_mut() {
+                    object.remove("implementation");
+                    object.remove("protocol");
+                }
+                Ok(out)
+            }
+            "set_mcp_server_enabled" => {
+                let EnableArgs { name, enabled } = parse(args)?;
+                let change = UpdateMcpServer {
+                    spec: None,
+                    enabled: Some(enabled),
+                };
+                let server = gw.update_mcp_server(&actor, &name, change)?;
+                Ok(mcp_summary(&server, &gw.clients()?))
+            }
+            "register_mcp_server" => {
+                let request: CreateMcpServer = parse(args)?;
+                mcp_detail(&gw.create_mcp_server(&actor, request)?, &gw.clients()?)
+            }
+            "update_mcp_server" => {
+                let McpUpdateArgs { name, spec } = parse(args)?;
+                let change = UpdateMcpServer {
+                    spec: Some(spec),
+                    enabled: None,
+                };
+                mcp_detail(
+                    &gw.update_mcp_server(&actor, &name, change)?,
+                    &gw.clients()?,
+                )
+            }
+            "remove_mcp_server" => {
+                let Named { name } = parse(args)?;
+                gw.remove_mcp_server(&actor, &name)?;
                 Ok(json!({"removed": name}))
             }
             _ => unreachable!("the caller checked that the tool exists"),

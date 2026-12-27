@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use homebase_api::{
-    BalanceSource, BalanceView, PendingChange, PendingState, ProviderView, Source, UsageBy,
-    UsageRow,
+    ALL_MCP_SERVERS, AuthSpec, BalanceSource, BalanceView, ClientView, McpServerView, NamedAuth,
+    PendingChange, PendingState, ProviderView, Source, UsageBy, UsageRow,
 };
 use homebase_app_state::format;
 use http::header::{CACHE_CONTROL, COOKIE, HOST, SET_COOKIE};
@@ -434,6 +434,74 @@ fn provider_card(
     )
 }
 
+/// A proxied MCP server: where it is, the state of its key and who may
+/// reach it. Its key is entered at a terminal, so the card has no button.
+fn mcp_card(server: &McpServerView, clients: &[ClientView], base: &str) -> String {
+    let mut tags = String::new();
+    if !server.enabled {
+        tags.push_str("<span class=\"tag\">off</span>");
+    }
+    let mut about = vec![escape(&server.spec.url)];
+    if server.source == Source::Config {
+        about.push("from the config file".to_owned());
+    }
+    let sends_no_key = matches!(server.spec.auth, Some(AuthSpec::Named(NamedAuth::None)));
+    let (key, wrong) = match (&server.key, server.has_key) {
+        (Some(key), _) if !key.unbound_surfaces.is_empty() => (
+            "stored, but not sent: the address changed since the key was entered. Enter it again with <code>homebase mcp set-key</code>.".to_owned(),
+            true,
+        ),
+        (Some(key), _) => {
+            let ending = if key.hint.is_empty() {
+                String::new()
+            } else {
+                format!(", ends in {}", escape(&key.hint))
+            };
+            (
+                format!("stored{ending}, entered {}", stamp(key.set_at)),
+                false,
+            )
+        }
+        (None, true) => ("set in the config file".to_owned(), false),
+        (None, false) if sends_no_key => ("none: this server is sent no key".to_owned(), false),
+        (None, false) => ("none".to_owned(), false),
+    };
+    let granted: Vec<String> = clients
+        .iter()
+        .filter(|client| {
+            client
+                .mcp
+                .iter()
+                .any(|name| name == &server.name || name == ALL_MCP_SERVERS)
+        })
+        .map(|client| escape(&client.name))
+        .collect();
+    let (reached, unreached) = if granted.is_empty() {
+        (
+            "no client key: grant it with <code>homebase client grant</code>".to_owned(),
+            true,
+        )
+    } else {
+        (granted.join(", "), false)
+    };
+    format!(
+        r#"<div class="card">
+<div class="head"><strong>{name}</strong>{tags}<span class="dim grow">{about}</span></div>
+<dl>
+<div><dt>Clients use</dt><dd>{base}/mcp/{name}</dd></div>
+<div><dt>Key</dt><dd{key_class}>{key}</dd></div>
+<div><dt>Reached by</dt><dd{reached_class}>{reached}</dd></div>
+</dl>
+</div>
+"#,
+        name = escape(&server.name),
+        about = about.join(" · "),
+        base = escape(base),
+        key_class = if wrong { " class=\"bad\"" } else { "" },
+        reached_class = if unreached { " class=\"dim\"" } else { "" },
+    )
+}
+
 fn waiting_card(change: &PendingChange) -> String {
     let title = match &change.approve_url {
         Some(url) => format!(
@@ -526,6 +594,20 @@ fn status_body(gw: &Gateway, session: &SessionView) -> anyhow::Result<String> {
         ));
     }
 
+    // Only where there are some: most gateways proxy none.
+    let mcp_servers = gw.mcp_servers()?;
+    if !mcp_servers.is_empty() {
+        let clients = gw.clients()?;
+        let base = match &settings.public_url {
+            Some(url) => url.trim_end_matches('/').to_owned(),
+            None => format!("http://{}", status.listen),
+        };
+        body.push_str("<h2>MCP servers</h2>\n");
+        for server in &mcp_servers {
+            body.push_str(&mcp_card(server, &clients, &base));
+        }
+    }
+
     body.push_str("<h2>Last 24 hours</h2>\n");
     body.push_str(&format!("<p>{}</p>\n", escape(&used(&usage.total))));
     if !usage.total.cost.is_empty() || usage.total.unpriced > 0 {
@@ -561,6 +643,15 @@ fn status_body(gw: &Gateway, session: &SessionView) -> anyhow::Result<String> {
             status.providers, status.providers_enabled
         ),
     ));
+    if status.mcp_servers > 0 {
+        body.push_str(&fact(
+            "MCP servers",
+            &format!(
+                "{} ({} switched on)",
+                status.mcp_servers, status.mcp_servers_enabled
+            ),
+        ));
+    }
     body.push_str(&fact("Client keys", &status.clients.to_string()));
     body.push_str(&fact(
         "Open access",

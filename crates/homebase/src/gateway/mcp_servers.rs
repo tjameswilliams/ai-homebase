@@ -107,7 +107,9 @@ async fn probe(entry: &McpEntry) -> Result<Probed, String> {
     let tools = tools?.len();
     let info = info.ok_or_else(|| "the server did not say which protocol it speaks".to_owned())?;
     Ok(Probed {
-        protocol: info.protocol_version.to_string(),
+        // The server's to say, like its name, and kept as plain.
+        protocol: plain_name(&info.protocol_version.to_string())
+            .unwrap_or_else(|| "unknown".to_owned()),
         implementation: info
             .server_info
             .as_ref()

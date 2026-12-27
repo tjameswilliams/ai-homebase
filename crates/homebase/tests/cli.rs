@@ -985,7 +985,7 @@ async fn an_agent_on_this_machine_reaches_the_mcp_server_over_stdio() {
     // Without --role the agent may only read, in either protocol style.
     for lifecycle in [ClientLifecycleMode::Initialize, current()] {
         let agent = stdio_agent(dir, None, lifecycle).await;
-        assert_eq!(agent.list_all_tools().await.unwrap().len(), 10);
+        assert_eq!(agent.list_all_tools().await.unwrap().len(), 12);
         let listed = agent
             .call_tool(CallToolRequestParams::new("list_providers"))
             .await
@@ -1006,10 +1006,10 @@ async fn an_agent_on_this_machine_reaches_the_mcp_server_over_stdio() {
 
     // With --role it may do more, and what it does is on record as its own.
     let operator = stdio_agent(dir, Some("operate"), current()).await;
-    assert_eq!(operator.list_all_tools().await.unwrap().len(), 13);
+    assert_eq!(operator.list_all_tools().await.unwrap().len(), 17);
     operator.cancel().await.unwrap();
     let boss = stdio_agent(dir, Some("admin"), ClientLifecycleMode::Initialize).await;
-    assert_eq!(boss.list_all_tools().await.unwrap().len(), 18);
+    assert_eq!(boss.list_all_tools().await.unwrap().len(), 25);
     // Several calls at once come back to the right callers.
     let calls = (0..8).map(|_| boss.call_tool(CallToolRequestParams::new("get_status")));
     for answer in futures_util::future::join_all(calls).await {
