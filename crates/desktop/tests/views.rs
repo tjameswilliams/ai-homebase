@@ -8,13 +8,14 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use homebase_api::{
     Approvals, AuditEntry, BalanceSource, BalanceView, ClientConfig, ClientView, CreatedClient,
-    Detail, Event, EventKind, KeyView, McpServerSpec, McpServerView, McpTestResult, Money,
-    PendingChange, PendingState, ProviderSpec, ProviderView, RequestSummary, Role, Settings,
-    Snippet, Source, Status, SurfaceSpec, TemplateView, Usage, UsageBy, UsageReport, UsageRow,
+    Decimal, Detail, Event, EventKind, KeyView, LimitMetric, LimitPeriod, LimitSpec, LimitView,
+    McpServerSpec, McpServerView, McpTestResult, Money, PendingChange, PendingState, ProviderSpec,
+    ProviderView, RequestSummary, Role, Settings, Snippet, Source, Status, SurfaceSpec,
+    TemplateView, Usage, UsageBy, UsageReport, UsageRow,
 };
 use homebase_app_state::{
-    Action, Command, Link, Loadable, McpTestState, Modal, Model, ModelsState, Msg, Outcome, Period,
-    Tab, UsageSheet, describe, update,
+    Action, Command, Link, Loadable, Loaded, McpTestState, Modal, Model, ModelsState, Msg, Outcome,
+    Period, Tab, UsageSheet, describe, update,
 };
 use homebase_desktop::ask;
 use homebase_desktop::connect::{Edit, Form, Place};
@@ -473,6 +474,146 @@ fn every_view_shows_what_the_gateway_holds() {
             "Open the approval page",
             "Copy the link",
         ],
+    );
+}
+
+/// The Client keys view with a third key selected: one held to some models
+/// and servers, with a note, an expiry and three limits, of which what was
+/// used has been read.
+fn limited_key() -> Model {
+    let limit = |rule: &str, metric: LimitMetric, amount: &str, period: LimitPeriod| LimitSpec {
+        rule: rule.into(),
+        metric,
+        amount: amount.parse().unwrap(),
+        currency: (metric == LimitMetric::Cost).then(|| "USD".to_owned()),
+        period,
+    };
+    let limits = vec![
+        limit("*", LimitMetric::Requests, "600", LimitPeriod::Hour),
+        limit(
+            "openai/gpt-5*",
+            LimitMetric::Tokens,
+            "2000000",
+            LimitPeriod::Day,
+        ),
+        limit("openai", LimitMetric::Cost, "25", LimitPeriod::Month),
+    ];
+    let mut model = on(Tab::Clients);
+    let Loadable::Ready(clients) = &mut model.clients else {
+        unreachable!()
+    };
+    clients.push(ClientView {
+        name: "team-ci".into(),
+        role: Role::Inference,
+        source: Source::Stored,
+        prefix: "hb_7a1e".into(),
+        created_at: NOW - 86_400 * 12,
+        mcp: vec!["notes/search*".into()],
+        allow: vec!["anthropic".into(), "openai/gpt-5*".into()],
+        disabled: false,
+        expires_at: Some(NOW + 86_400 * 30),
+        note: Some("the build machines".into()),
+        last_used_at: Some(NOW - 140),
+        limits: limits.clone(),
+    });
+    model.selected.client = 2;
+    let standing = |limit: &LimitSpec, used: &str, resets_in: i64, unmetered: u64| {
+        let used: Decimal = used.parse().unwrap();
+        LimitView {
+            limit: limit.clone(),
+            used,
+            left: limit
+                .amount
+                .checked_sub(used)
+                .filter(|left| *left > Decimal::ZERO)
+                .unwrap_or(Decimal::ZERO),
+            period_start: NOW - 3600,
+            resets_at: NOW + resets_in,
+            unmetered,
+        }
+    };
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::ClientLimits {
+            client: "team-ci".into(),
+            limits: vec![
+                standing(&limits[0], "42", 1_500, 0),
+                standing(&limits[1], "2000000", 9 * 3600, 3),
+                standing(&limits[2], "7.2531", 86_400 * 4, 0),
+            ],
+        }),
+    );
+    model
+}
+
+#[test]
+fn a_client_key_shows_what_it_may_use_and_what_it_has_used() {
+    // The list says whether each key works and how many limits it has; the
+    // rest is said of the one that is chosen.
+    let (labels, _) = shown(&limited_key(), None);
+    has(
+        &labels,
+        &[
+            "team-ci",
+            "switched on · role inference · kept in the registry",
+            "in 30d (2027-01-23 00:58 UTC)",
+            "the build machines",
+            "starts hb_7a1e… · created 12d ago · last used 2m ago",
+            "anthropic, every model",
+            "openai, the models named gpt-5*",
+            "notes/search*",
+            "600 requests per hour",
+            "42 used · 558 left · starts again in 25m",
+            "2,000,000 tokens per day at openai/gpt-5*",
+            "2,000,000 used · none left, so refused · starts again in 9h",
+            "3 answers were not counted",
+            "25.00 USD per month at openai",
+            "7.25 used · 17.75 left · starts again in 4d",
+            "Changed with homebase client scope",
+        ],
+    );
+    // What it offers for the key is what it offered before.
+    offers(
+        &limited_key(),
+        &[
+            "New client key",
+            "MCP servers for team-ci",
+            "Remove team-ci",
+        ],
+        &[],
+    );
+
+    // A key that reaches everything and has no limits says so.
+    let mut model = on(Tab::Clients);
+    model.selected.client = 1;
+    let (labels, _) = shown(&model, None);
+    has(&labels, &["every provider and model", "notes"]);
+    assert!(labels.iter().any(|label| label == "none"), "{labels:?}");
+
+    // One that was switched off, and has nothing it may use.
+    let mut model = limited_key();
+    let Loadable::Ready(clients) = &mut model.clients else {
+        unreachable!()
+    };
+    clients[2].disabled = true;
+    clients[2].allow.clear();
+    let (labels, _) = shown(&model, None);
+    has(
+        &labels,
+        &[
+            "off",
+            "switched off: refused everywhere until it is switched on",
+            "nothing: no rule names a provider",
+        ],
+    );
+
+    // Coming to a key with limits asks the gateway what it has used.
+    let mut model = limited_key();
+    model.selected.client = 0;
+    let commands = update(&mut model, Msg::Action(Action::Select(2)));
+    assert!(
+        matches!(commands.as_slice(), [Command::LoadClientLimits(name)] if name == "team-ci"),
+        "{commands:?}"
     );
 }
 
@@ -1310,8 +1451,8 @@ fn an_mcp_server_is_registered_keyed_and_granted_through_the_window() {
 
     // Which servers a client key reaches is set on the key.
     press(&mut window, "Client keys");
-    has(&said(&window), &["MCP servers", "notes"]);
     press(&mut window, "macbook");
+    has(&said(&window), &["MCP servers", "notes"]);
     press(&mut window, "MCP servers for macbook");
     has(&said(&window), &["all for every one, now and later"]);
     fill(&mut window, "MCP servers", "notes, nowhere");
@@ -1667,6 +1808,7 @@ fn pictures_of_every_view() {
         for tab in Tab::ALL {
             picture(theme, &tab.title().replace(' ', "-"), &on(tab));
         }
+        picture(theme, "client-key-with-limits", &limited_key());
     }
 
     // Each dialog, reached the way a reader reaches it.

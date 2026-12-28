@@ -666,55 +666,73 @@ fn clients(ui: &mut Ui, model: &Model, asked: &mut Asked) {
         ui.add_space(6.0);
         return act(ui, asked, "New client key", Action::Add);
     }
-    ui.horizontal(|ui| {
-        act(ui, asked, "New client key", Action::Add);
-        // A key the config file declares is changed and removed there.
-        if let Some(client) = model.selected_client()
-            && client.source != Source::Config
-        {
-            act(
+    // The keys, and beside them what the chosen one may do and has used.
+    egui::Panel::left("client-key-list")
+        .resizable(true)
+        .default_size(420.0)
+        .show(ui, |ui| {
+            ui.add_space(2.0);
+            act(ui, asked, "New client key", Action::Add);
+            ui.add_space(2.0);
+            let clicked = table(
                 ui,
-                asked,
-                &format!("MCP servers for {}", client.name),
-                Action::Edit,
+                "clients",
+                &[
+                    ("Name", flexible()),
+                    ("Role", fixed(80.0)),
+                    ("State", fixed(60.0)),
+                    ("Limits", fixed(50.0)),
+                ],
+                list.len(),
+                model.selected.client,
+                |index, row| {
+                    let c = &list[index];
+                    cell(row, &c.name, Tone::Plain);
+                    cell(row, c.role.to_string(), Tone::Plain);
+                    let state = format::key_state(c, model.now);
+                    let tone = match state {
+                        "on" => Tone::Good,
+                        "off" => Tone::Dim,
+                        _ => Tone::Warn,
+                    };
+                    cell(row, state, tone);
+                    if c.limits.is_empty() {
+                        cell(row, "-", Tone::Dim);
+                    } else {
+                        cell(row, c.limits.len().to_string(), Tone::Plain);
+                    }
+                },
             );
-            act(
-                ui,
-                asked,
-                &format!("Remove {}", client.name),
-                Action::Remove,
-            );
-        }
-    });
-    ui.add_space(2.0);
-    let clicked = table(
-        ui,
-        "clients",
-        &[
-            ("Name", flexible()),
-            ("Role", fixed(90.0)),
-            ("Key starts", fixed(120.0)),
-            ("Kept in", fixed(90.0)),
-            ("Created", fixed(100.0)),
-            ("MCP servers", fixed(200.0)),
-        ],
-        list.len(),
-        model.selected.client,
-        |index, row| {
-            let c = &list[index];
-            cell(row, &c.name, Tone::Plain);
-            cell(row, c.role.to_string(), Tone::Plain);
-            cell(row, format!("{}…", c.prefix), Tone::Plain);
-            cell(row, format::source(c.source), Tone::Plain);
-            cell(row, format::ago(model.now, c.created_at), Tone::Plain);
-            if c.mcp.is_empty() {
-                cell(row, "-", Tone::Dim);
-            } else {
-                cell(row, format::grants(&c.mcp), Tone::Plain);
+            select(asked, clicked);
+        });
+    egui::CentralPanel::default().show(ui, |ui| {
+        let Some(client) = model.selected_client() else {
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading(&client.name);
+            ui.add_space(4.0);
+            // A key the config file declares is changed and removed there.
+            if client.source != Source::Config {
+                ui.horizontal_wrapped(|ui| {
+                    act(
+                        ui,
+                        asked,
+                        &format!("MCP servers for {}", client.name),
+                        Action::Edit,
+                    );
+                    act(
+                        ui,
+                        asked,
+                        &format!("Remove {}", client.name),
+                        Action::Remove,
+                    );
+                });
+                ui.add_space(8.0);
             }
-        },
-    );
-    select(asked, clicked);
+            sheet(ui, &describe::client(model, client));
+        });
+    });
 }
 
 fn activity(ui: &mut Ui, model: &Model, asked: &mut Asked) {

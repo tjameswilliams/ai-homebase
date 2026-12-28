@@ -645,8 +645,8 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 In the Providers list an estimated balance is marked `~`, an old reading
 `old`, and the detail pane spells out where the figure comes from.
 
-In the Client keys view, what a key has used under its limits is read for
-the key that is selected, and again within a few seconds of requests
+In the Client keys view, here and in the desktop window, what a key has
+used under its limits is read for the key that is selected, and again within a few seconds of requests
 finishing, so the figures move while it is watched. A limit that is used up
 says so, and so does one that answers went by without being counted. The
 view shows a key's rules, expiry and limits; they are changed with
@@ -687,10 +687,11 @@ keep; the release tarballs for macOS hold the same app. On Linux,
 
 A window with the views of the terminal interface: providers with their
 keys' last characters, balances and checks, usage by provider and model for
-a day, a week or a month, client keys with the MCP servers each may reach,
-activity as it happens, the audit log, the gateway's status, the changes
-waiting for approval, and the proxied MCP servers. It follows
-the gateway's event feed, so it stays current by itself.
+a day, a week or a month, client keys with what each may use and reach and
+what the selected one has used of its [limits](#limits-on-use), activity as
+it happens, the audit log, the gateway's status, the changes waiting for
+approval, and the proxied MCP servers. It follows the gateway's event feed,
+so it stays current by itself.
 
 It does what the terminal interface does, with a button where that has a
 key:
