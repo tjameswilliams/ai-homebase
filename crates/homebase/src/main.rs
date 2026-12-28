@@ -562,24 +562,31 @@ fn connect(cli: &Cli) -> Result<Client> {
     Ok(Client::new(endpoint)?)
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
+/// Resolves when the daemon is asked to stop. The signals are listened for
+/// from the moment this is called, not from when what it returns is first
+/// awaited: call it before the daemon can be reached, so that a stop which
+/// comes the moment it can be is one it hears, and not one that kills it.
+fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    async fn heard(signal: Option<Signal>) {
+        match signal {
+            Some(mut signal) => {
+                signal.recv().await;
             }
-            Err(_) => std::future::pending::<()>().await,
+            None => std::future::pending().await,
         }
-    };
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
     }
-    tracing::info!("shutdown requested; letting in-flight streams finish");
-    lifecycle::stopping();
+    let interrupt = signal(SignalKind::interrupt()).ok();
+    let terminate = signal(SignalKind::terminate()).ok();
+    async move {
+        tokio::select! {
+            _ = heard(interrupt) => {}
+            _ = heard(terminate) => {}
+        }
+        tracing::info!("shutdown requested; letting in-flight streams finish");
+        lifecycle::stopping();
+    }
 }
 
 /// A failure that has already been written to the log, as the log is
@@ -664,6 +671,8 @@ async fn serving(cli: &Cli, args: &ServeArgs, config: Result<Config>) -> Result<
     let listen = config.listen;
 
     let gateway = Gateway::open(config, StateLocation::Dir(state_dir.clone()))?;
+    // Before the socket, which is when the daemon can first be reached.
+    let shutdown = shutdown_signal();
     let admin_socket = server::bind_admin_socket(&socket_path)?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -687,7 +696,7 @@ async fn serving(cli: &Cli, args: &ServeArgs, config: Result<Config>) -> Result<
     }
     lifecycle::ready(listen);
 
-    let result = server::serve(listener, Some(admin_socket), gateway, shutdown_signal()).await;
+    let result = server::serve(listener, Some(admin_socket), gateway, shutdown).await;
     let _ = std::fs::remove_file(&socket_path);
     result
 }

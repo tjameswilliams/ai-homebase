@@ -427,6 +427,21 @@ fn register(dir: &Path, mock: std::net::SocketAddr) {
     ));
 }
 
+/// A daemon can be reached as soon as its admin socket is there, and a
+/// service manager may stop it that soon. It stops as it would later: on
+/// its own, with success, and without leaving its socket behind.
+#[test]
+fn a_daemon_stopped_the_moment_it_can_be_reached_stops_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for round in 0..10 {
+        let daemon = Daemon::start(dir, free_port(), &[]);
+        let status = daemon.stop();
+        assert!(status.success(), "round {round}: {status:?}");
+        assert!(!Daemon::socket(dir).exists(), "round {round}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_master_key_is_kept_wrapped_by_a_key_in_aws_kms() {
     let mock = spawn_mock().await;
