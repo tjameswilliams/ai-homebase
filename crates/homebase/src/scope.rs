@@ -15,7 +15,27 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use homebase_api::ALL_PROVIDERS;
 
-use crate::config::validate_provider_name;
+use crate::config::{validate_mcp_server_name, validate_provider_name};
+
+/// What a list of rules is about: it decides which names a rule may hold
+/// and the words of a complaint about one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Providers and their models.
+    Inference,
+    /// Proxied MCP servers and their tools.
+    Mcp,
+}
+
+impl Kind {
+    /// What the part of a rule after the `/` names.
+    fn part(self) -> &'static str {
+        match self {
+            Kind::Inference => "model",
+            Kind::Mcp => "tool",
+        }
+    }
+}
 
 /// The longest pattern a rule may carry.
 const PATTERN_LIMIT: usize = 200;
@@ -28,17 +48,27 @@ const RULES_LIMIT: usize = 200;
 pub struct Pattern(String);
 
 impl Pattern {
-    fn parse(text: &str) -> Result<Self> {
+    fn parse(text: &str, kind: Kind) -> Result<Self> {
+        let part = kind.part();
         if text.is_empty() {
-            bail!("a rule ends in '/' with no model after it");
+            let rule = match kind {
+                Kind::Inference => "rule",
+                Kind::Mcp => "grant",
+            };
+            bail!("a {rule} ends in '/' with no {part} after it");
         }
         if text.len() > PATTERN_LIMIT {
-            bail!("a model pattern is longer than {PATTERN_LIMIT} characters");
+            bail!("a {part} pattern is longer than {PATTERN_LIMIT} characters");
         }
         if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            bail!("the model pattern {text:?} contains a space or a control character");
+            bail!("the {part} pattern {text:?} contains a space or a control character");
         }
         Ok(Self(text.to_owned()))
+    }
+
+    /// True when the pattern is a name and nothing else.
+    fn is_a_name(&self) -> bool {
+        !self.0.contains('*')
     }
 
     pub fn as_str(&self) -> &str {
@@ -88,6 +118,10 @@ pub struct Rule {
 impl Rule {
     /// Read `*`, `<provider>` or `<provider>/<model pattern>`.
     pub fn parse(rule: &str) -> Result<Self> {
+        Self::parse_as(rule, Kind::Inference)
+    }
+
+    fn parse_as(rule: &str, kind: Kind) -> Result<Self> {
         if rule == ALL_PROVIDERS {
             return Ok(Self {
                 provider: None,
@@ -95,15 +129,23 @@ impl Rule {
             });
         }
         let (provider, pattern) = match rule.split_once('/') {
-            Some((provider, pattern)) => (provider, Some(Pattern::parse(pattern)?)),
+            Some((provider, pattern)) => (provider, Some(Pattern::parse(pattern, kind)?)),
             None => (rule, None),
         };
         if provider == ALL_PROVIDERS {
-            bail!(
-                "{rule:?} names no provider; a rule is '*', a provider, or <provider>/<model pattern>"
-            );
+            match kind {
+                Kind::Inference => bail!(
+                    "{rule:?} names no provider; a rule is '*', a provider, or <provider>/<model pattern>"
+                ),
+                Kind::Mcp => bail!(
+                    "{rule:?} names no MCP server; a grant is 'all', a server, or <server>/<tool pattern>"
+                ),
+            }
         }
-        validate_provider_name(provider)?;
+        match kind {
+            Kind::Inference => validate_provider_name(provider)?,
+            Kind::Mcp => validate_mcp_server_name(provider)?,
+        }
         Ok(Self {
             provider: Some(provider.to_owned()),
             // A pattern of nothing but `*` is every model.
@@ -175,12 +217,27 @@ impl Scope {
     /// Read rules as an administrator wrote them. A rule made redundant by a
     /// wider one is dropped, so the result reads back in its shortest form.
     pub fn parse<S: AsRef<str>>(rules: &[S]) -> Result<Self> {
+        Self::parse_as(rules, Kind::Inference)
+    }
+
+    /// Read the proxied MCP servers a client key was granted, in the same
+    /// form: `*` for every server, `<server>` for all of one, and
+    /// `<server>/<pattern>` for its tools whose names match. Here the
+    /// scope's providers are servers and its models are tools.
+    pub fn parse_grants<S: AsRef<str>>(grants: &[S]) -> Result<Self> {
+        Self::parse_as(grants, Kind::Mcp)
+    }
+
+    fn parse_as<S: AsRef<str>>(rules: &[S], kind: Kind) -> Result<Self> {
         if rules.len() > RULES_LIMIT {
-            bail!("a client key may have at most {RULES_LIMIT} rules");
+            match kind {
+                Kind::Inference => bail!("a client key may have at most {RULES_LIMIT} rules"),
+                Kind::Mcp => bail!("a client key may have at most {RULES_LIMIT} grants"),
+            }
         }
         let mut scope = Self::default();
         for rule in rules {
-            let Rule { provider, model } = Rule::parse(rule.as_ref())?;
+            let Rule { provider, model } = Rule::parse_as(rule.as_ref(), kind)?;
             let Some(provider) = provider else {
                 scope.everything = true;
                 continue;
@@ -250,6 +307,27 @@ impl Scope {
         }
     }
 
+    /// True when this scope lets through everything `other` does, as far
+    /// as that can be told without knowing every name: a pattern counts as
+    /// covered by the same pattern, or, where it is a plain name, by a
+    /// pattern that matches the name. When this is false, `other` may be
+    /// wider.
+    pub fn covers(&self, other: &Scope) -> bool {
+        if other.everything {
+            return self.everything;
+        }
+        other
+            .providers
+            .iter()
+            .all(|(provider, models)| match (self.access(provider), models) {
+                (Access::Every, _) => true,
+                (Access::Refused, _) | (Access::Matching(_), Models::Every) => false,
+                (Access::Matching(mine), Models::Matching(theirs)) => theirs
+                    .iter()
+                    .all(|p| mine.contains(p) || (p.is_a_name() && allows(mine, p.as_str()))),
+            })
+    }
+
     /// Whether the key may be shown that `model` exists at `provider`.
     pub fn reaches(&self, provider: &str, model: &str) -> bool {
         match self.access(provider) {
@@ -294,7 +372,7 @@ mod tests {
     use super::*;
 
     fn pattern(text: &str) -> Pattern {
-        Pattern::parse(text).unwrap()
+        Pattern::parse(text, Kind::Inference).unwrap()
     }
 
     #[test]

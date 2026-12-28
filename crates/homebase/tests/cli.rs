@@ -1225,6 +1225,63 @@ async fn mcp_servers_and_grants_from_the_command_line() {
     assert!(fails(cli(dir, &["client", "revoke", "plain", "notes"])).contains("was not granted"));
     let revoked = ok(cli(dir, &["client", "revoke", "plain", "all"]));
     assert_eq!(revoked.trim(), "plain may reach: -");
+    assert_eq!(call(plain.clone()).await.unwrap().status(), 403);
+
+    // Some tools of a server: the key calls those and no others.
+    let some = ok(cli(
+        dir,
+        &["client", "grant", "plain", "notes/search*", "notes/get*"],
+    ));
+    assert_eq!(some.trim(), "plain may reach: notes/get*, notes/search*");
+    let tool = |name: &str| {
+        reqwest::Client::new()
+            .post(format!("{gateway}/mcp/notes"))
+            .header("authorization", format!("Bearer {plain}"))
+            .header("content-type", "application/json")
+            .body(format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}"}}}}"#
+            ))
+            .send()
+    };
+    let sent = tool("search_notes").await.unwrap();
+    assert!(sent.headers().get("x-homebase-error").is_none());
+    let got: serde_json::Value = sent.json().await.unwrap();
+    assert_eq!(got["path"], "/notes/mcp");
+    let refused = tool("delete_note").await.unwrap();
+    assert_eq!(
+        refused.headers()["x-homebase-error"],
+        "mcp_tool_not_granted"
+    );
+    let clients = ok(cli(dir, &["client", "list"]));
+    assert!(
+        row(&clients, "plain").ends_with("notes/get*, notes/search*"),
+        "{clients}"
+    );
+    // One grant is taken as it was written; the whole server replaces the
+    // grants of some of its tools; and a server's name takes all of them.
+    let fewer = ok(cli(dir, &["client", "revoke", "plain", "notes/get*"]));
+    assert_eq!(fewer.trim(), "plain may reach: notes/search*");
+    assert!(
+        fails(cli(dir, &["client", "revoke", "plain", "notes/get*"])).contains("was not granted")
+    );
+    assert!(fails(cli(dir, &["client", "grant", "plain", "notes/"])).contains("no tool after it"));
+    let whole = ok(cli(dir, &["client", "grant", "plain", "notes/*"]));
+    assert_eq!(whole.trim(), "plain may reach: notes");
+    assert_eq!(
+        tool("delete_note")
+            .await
+            .unwrap()
+            .headers()
+            .get("x-homebase-error"),
+        None
+    );
+    ok(cli(dir, &["client", "revoke", "plain", "notes"]));
+    ok(cli(
+        dir,
+        &["client", "grant", "plain", "notes/a", "notes/b"],
+    ));
+    let none = ok(cli(dir, &["client", "revoke", "plain", "notes"]));
+    assert_eq!(none.trim(), "plain may reach: -");
     assert_eq!(call(plain).await.unwrap().status(), 403);
 
     // The settings for an agent point at the gateway and name a variable.

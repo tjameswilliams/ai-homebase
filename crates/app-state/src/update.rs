@@ -999,7 +999,7 @@ fn on_client_action(model: &mut Model, action: Action) -> Vec<Command> {
                         fields: vec![Field::text(
                             GRANTS,
                             crate::format::grants(&client.mcp),
-                            "names of proxied MCP servers, separated by commas; all for every one, now and later; empty for none",
+                            "names of proxied MCP servers, separated by commas; name/tool* for only the tools of one that match; all for every one, now and later; empty for none",
                         )],
                         focus: 0,
                         purpose: FormPurpose::ClientGrants { name: client.name },
@@ -1263,13 +1263,15 @@ fn grants_from_form(model: &Model, form: &Form) -> Result<Vec<String>, String> {
         if name == "all" || name == ALL_MCP_SERVERS {
             return Ok(vec![ALL_MCP_SERVERS.to_owned()]);
         }
-        if !model.mcp_servers.iter().any(|s| s.name == name) {
+        // A server, or `<server>/<tool pattern>` for some of its tools.
+        let server = name.split_once('/').map_or(name, |(server, _)| server);
+        if !model.mcp_servers.iter().any(|s| s.name == server) {
             let known: Vec<&str> = model.mcp_servers.iter().map(|s| s.name.as_str()).collect();
             return Err(if known.is_empty() {
-                format!("there is no MCP server named {name}; none is registered yet")
+                format!("there is no MCP server named {server}; none is registered yet")
             } else {
                 format!(
-                    "there is no MCP server named {name}; there is: {}",
+                    "there is no MCP server named {server}; there is: {}",
                     known.join(", ")
                 )
             });

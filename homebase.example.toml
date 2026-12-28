@@ -45,7 +45,9 @@ key_env = "HOMEBASE_CLIENT_KEY"        # at least 16 characters
 #                                      # with * for any run of characters.
 #                                      # Left out, or ["all"]: everything.
 # mcp = ["notes"]                      # proxied MCP servers it may reach
-#                                      # (see the end of this file), or ["all"]
+#                                      # (see the end of this file), or ["all"].
+#                                      # "notes/search*" is only the tools of
+#                                      # notes whose names match.
 #
 # Limits on what the key may use, up to fifty of them. `metric` is "requests",
 # "tokens" or "cost" (with a `currency`); `period` is "minute", "hour", "day"

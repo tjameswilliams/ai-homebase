@@ -7,8 +7,8 @@
 //! how to act on a line in its own terms ([`Hint`]).
 
 use homebase_api::{
-    ALL_MCP_SERVERS, AuditEntry, BalanceSource, McpServerView, Money, PendingChange, PendingState,
-    ProviderView, RequestSummary, UsageReport, UsageRow,
+    AuditEntry, BalanceSource, McpServerView, Money, PendingChange, PendingState, ProviderView,
+    RequestSummary, UsageReport, UsageRow, grant_reaches,
 };
 
 use crate::format;
@@ -563,7 +563,7 @@ pub fn mcp_server(model: &Model, s: &McpServerView) -> Lines {
         Loadable::Ready(clients) => {
             let granted: Vec<&str> = clients
                 .iter()
-                .filter(|c| c.mcp.iter().any(|g| g == &s.name || g == ALL_MCP_SERVERS))
+                .filter(|c| c.mcp.iter().any(|g| grant_reaches(g, &s.name)))
                 .map(|c| c.name.as_str())
                 .collect();
             if granted.is_empty() {

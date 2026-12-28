@@ -53,7 +53,7 @@ Version 0.1. It runs on Linux and macOS.
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
-| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use. Not yet released | Which tools of an MCP server a key may call |
+| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -499,8 +499,10 @@ about the gateway's [own MCP server](#for-agents-the-mcp-server).)
 - **One address, one server.** A request to `/mcp/<name>` goes to the
   registered address exactly, with the caller's query string, and the answer
   comes back as the server sent it, event streams included. The gateway does
-  not read or change the messages, and does not merge several servers behind
-  one address. Nothing is served below `/mcp/<name>/`.
+  not change the messages, reads them only for a key that was
+  [granted some of a server's tools](#some-tools-of-a-server), and does not
+  merge several servers behind one address. Nothing is served below
+  `/mcp/<name>/`.
 - **The key is swapped.** The caller's gateway key (`Authorization: Bearer`
   or `x-api-key`) is removed, and the server's stored key is sent as
   `Authorization: Bearer <key>`. `--auth-header` changes that: `x-api-key`,
@@ -521,6 +523,60 @@ about the gateway's [own MCP server](#for-agents-the-mcp-server).)
   harness directly, as before, so that each person signs in as themself.
   Servers started as a local command (stdio) and the older HTTP+SSE
   transport are not proxied either.
+
+### Some tools of a server
+
+A grant can be for some of a server's tools: `<server>/<tool>`, where `*`
+in the tool stands for any run of characters. A key may have several such
+grants for one server.
+
+```bash
+homebase client grant ci 'notes/search*' notes/read_note
+homebase client revoke ci 'notes/search*'    # that grant, as it was written
+homebase client revoke ci notes              # everything granted there
+homebase client grant ci notes               # the whole server again
+```
+
+A key granted a whole server is forwarded as before, unread. For a key
+granted some tools, the gateway holds each message the key posts to that
+server, up to 1 MiB, reads it, and sends on the same bytes or nothing:
+
+- **A tool call goes on only if the tool's name matches a grant.** A call
+  to another tool is answered by the gateway, as a JSON-RPC error to that
+  call (`-32602`, the code a server gives for a tool it does not have),
+  with status 200 and `x-homebase-error: mcp_tool_not_granted`. A harness
+  reads that as one tool failing, where an HTTP error would read as the
+  server being down.
+- **`resources/read`, `resources/subscribe` and `prompts/get` do not go
+  on.** They hand back what the server holds without being tools. They
+  are answered the same way, with `-32601` and `mcp_method_not_granted`.
+- **Everything else goes on**, the handshake and the listings included.
+  The answer to `tools/list` is not filtered: the key sees every tool the
+  server offers, and can call only its own.
+- **What cannot be judged is refused**, with `invalid_request` and status
+  400: a message that says `method`, `params` or the tool's `name` twice,
+  a tool call whose parameters are not an object that names the tool, a
+  body that is not JSON, and `Mcp-Method` or `Mcp-Name` headers that say
+  something other than the message does, since a server may go by them.
+  A message over 1 MiB is refused with `body_too_large`, and a compressed
+  one, or a request that is not `POST`, `GET` or `DELETE`, with
+  `scope_not_enforceable`.
+
+The gateway checks the name a call carries. What a tool does once called
+is the server's business, so a tool that runs other tools, or takes a
+command as an argument, is as wide as the server makes it. Calls that were
+refused never reach the request log; the first is written to the audit log
+with the tool's name, and then at most one every ten minutes for each key
+and server.
+
+Narrowing a grant to some tools is done at once. Adding a tool, loosening
+a pattern, or going back to the whole server lets the key do more with the
+server's key, and once a passkey is enrolled it
+[waits for approval](#approving-sensitive-changes) as any grant does. A
+pattern counts as no wider only when the key already has that pattern, or
+when it is a plain name that a pattern the key has already matches.
+
+### Checking and changing a server
 
 ```bash
 homebase mcp list
@@ -945,7 +1001,7 @@ interface, the admin API, the admin socket or an agent over MCP.
 | Creating a client key with the `admin` role | Client keys with any other role, and removing a client key |
 | Registering a proxied MCP server, or moving one to another host, port or scheme | Switching one on or off, its timeouts, how its key is sent |
 | Replacing or deleting an MCP server's key, and removing the server | Entering an MCP server's first key |
-| Granting an MCP server to a client key | Taking a grant away |
+| Granting an MCP server to a client key, or more of its tools | Taking a grant away, or narrowing one to some tools |
 | Enrolling or removing a passkey | The address clients are told to use |
 
 A change that waits is not made. The command line prints what was asked for
@@ -1305,7 +1361,9 @@ admin API refuses.
 Proxied MCP servers are tested against the mock, which reports what it was
 sent: that the gateway key is replaced by the server's and reaches nowhere,
 that a key reaches only what it was granted and learns nothing about the
-rest, that keyless loopback access is refused, that a stored key does not
+rest, that a key granted some tools of a server calls only those (against
+the mock, message by message, and with the SDK's client in both protocol
+styles), that keyless loopback access is refused, that a stored key does not
 follow a server to another address, that an answer streams and only a
 listening stream may go quiet, and that calls are logged apart from
 inference, with their method and tool name and none of their arguments.
@@ -1328,6 +1386,7 @@ across a restart.
 | `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
 | `crates/homebase/src/scope.rs`, `admit.rs` | what a client key may reach, and the reading of a request before it is forwarded for a key whose rules or limits need it |
 | `crates/homebase/src/limits.rs` | limits on what a client key may use, and the counts kept under them |
+| `crates/homebase/src/tools.rs` | the reading of a message to a proxied MCP server, for a client key granted only some of the server's tools |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |

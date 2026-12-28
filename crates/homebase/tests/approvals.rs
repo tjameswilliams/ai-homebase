@@ -1165,7 +1165,7 @@ async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
         "{shown:?}"
     );
     assert!(
-        shown.contains(&("Would reach".into(), "notes".into())),
+        shown.contains(&("Would reach".into(), "notes (every tool)".into())),
         "{shown:?}"
     );
     assert_eq!(call().await.unwrap().status(), 403);
@@ -1189,6 +1189,71 @@ async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
         wider.details
     );
     local.withdraw_pending(&wider.id).await.unwrap();
+
+    // Holding the key to some of the server's tools takes nothing new, and
+    // is done at once. So is naming a tool that a pattern covers already.
+    let narrowed = local
+        .set_client_grants("agent", &["notes/search*".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(narrowed.mcp, ["notes/search*"]);
+    local
+        .set_client_grants(
+            "agent",
+            &["notes/search*".to_owned(), "notes/search_all".to_owned()],
+        )
+        .await
+        .unwrap();
+    // Another tool is more than it had, and waits; the approver is shown
+    // the tools by name.
+    let more = held(
+        local
+            .set_client_grants(
+                "agent",
+                &["notes/search*".to_owned(), "notes/delete*".to_owned()],
+            )
+            .await,
+    );
+    assert_eq!(
+        more.summary,
+        r#"Let the client key "agent" reach more MCP servers or tools"#
+    );
+    let shown = details(&more);
+    assert!(
+        shown.contains(&(
+            "Reaches now".into(),
+            "notes (tools named search*, search_all)".into()
+        )),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&(
+            "Would reach".into(),
+            "notes (tools named delete*, search*)".into()
+        )),
+        "{shown:?}"
+    );
+    local.withdraw_pending(&more.id).await.unwrap();
+    // A pattern that might match more than the ones it replaces waits too:
+    // the gateway does not know every tool's name.
+    let looser = held(
+        local
+            .set_client_grants("agent", &["notes/s*".to_owned()])
+            .await,
+    );
+    local.withdraw_pending(&looser.id).await.unwrap();
+    // So does going back to the whole server.
+    let whole = held(
+        local
+            .set_client_grants("agent", &["notes".to_owned()])
+            .await,
+    );
+    assert_eq!(
+        local.clients().await.unwrap()[0].mcp,
+        ["notes/search*", "notes/search_all"]
+    );
+    approve(&whole).await;
+    assert_eq!(local.clients().await.unwrap()[0].mcp, ["notes"]);
 
     // Replacing the key waits; neither key is shown to the approver.
     let second = "other-key-9876543210";

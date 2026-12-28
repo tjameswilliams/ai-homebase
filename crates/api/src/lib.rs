@@ -425,6 +425,16 @@ impl fmt::Debug for SetKey {
 /// It is not a valid server name, so it cannot be mistaken for one.
 pub const ALL_MCP_SERVERS: &str = "*";
 
+/// True when the grant `grant` of a client key lets it reach the MCP server
+/// `server`, for all of its tools or for some. A grant is
+/// [`ALL_MCP_SERVERS`], a server's name, or `<server>/<tool pattern>`.
+pub fn grant_reaches(grant: &str, server: &str) -> bool {
+    grant == ALL_MCP_SERVERS
+        || grant
+            .strip_prefix(server)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Everything about a proxied MCP server except its credential. The same
 /// shape is used in the config file, in the database and over the API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -566,8 +576,11 @@ pub struct ClientView {
     /// from the config file.
     pub prefix: String,
     pub created_at: i64,
-    /// The MCP servers this key may reach through the gateway, by name;
-    /// [`ALL_MCP_SERVERS`] stands for every one. Sorted.
+    /// The MCP servers this key may reach through the gateway: each entry
+    /// is a server's name (every tool there) or `<server>/<pattern>`, where
+    /// `*` in the pattern stands for any run of characters in a tool's
+    /// name; [`ALL_MCP_SERVERS`] stands for every server. Sorted. See
+    /// [`grant_reaches`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
     /// The providers and models this key may send inference to: each entry

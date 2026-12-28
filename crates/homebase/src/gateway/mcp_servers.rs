@@ -27,6 +27,7 @@ use crate::config::{
 };
 use crate::mcp;
 use crate::proxy::CredentialError;
+use crate::scope::Scope;
 use crate::secret::Secret;
 use crate::store::{Audit, KeyRow, McpServerRow, now};
 
@@ -560,7 +561,13 @@ impl Gateway {
         servers: &[String],
     ) -> Op<ClientView> {
         let (current, wanted) = self.new_client_grants(client, servers)?;
-        if wanted.iter().any(|server| !current.contains(server)) {
+        // Wider unless what the key has now is seen to cover it: more
+        // servers, a whole server in place of some tools, or more tools.
+        let had = Scope::parse_grants(&current).unwrap_or_default();
+        let wider = Scope::parse_grants(&wanted)
+            .map(|wanted| !had.covers(&wanted))
+            .map_err(invalid)?;
+        if wider {
             self.gate(
                 actor,
                 Operation::SetClientGrants {
@@ -594,11 +601,15 @@ impl Gateway {
         // A grant for a server that does not exist is more likely a slip of
         // the hand than a plan, unless it was already there.
         let known = self.snapshot();
-        for server in &wanted {
+        for grant in &wanted {
+            let (server, _) = crate::scope::rule_columns(grant);
             let exists = server == ALL_MCP_SERVERS
                 || known.mcp_servers.contains_key(server)
                 || self.store.mcp_server(server)?.is_some();
-            if !exists && !current.contains(server) {
+            let had = current
+                .iter()
+                .any(|had| crate::scope::rule_columns(had).0 == server);
+            if !exists && !had {
                 return Err(no_server(server));
             }
         }
@@ -648,6 +659,19 @@ impl Gateway {
             "mcp_server.refused",
             server,
             "the client key was not granted this server",
+        );
+    }
+
+    /// Record a call the proxy refused because the key was granted only
+    /// some tools of the server, and this was not one: as for a server that
+    /// was not granted, once in a while for each key and server.
+    pub(crate) fn note_refused_mcp_tool(&self, client: &str, server: &str, reason: &str) {
+        self.note_refused(
+            client,
+            format!("mcp-tool/{server}"),
+            "mcp_server.refused",
+            server,
+            reason,
         );
     }
 

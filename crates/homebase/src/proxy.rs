@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::State;
 use homebase_api::RequestSummary;
-use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
+use http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, UPGRADE,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -25,6 +27,7 @@ use crate::rpc;
 use crate::scope::Access;
 use crate::secret::Secret;
 use crate::session::{self, Tapped};
+use crate::tools;
 use crate::unified;
 use crate::usage;
 
@@ -405,7 +408,38 @@ async fn handle_mcp(
             );
         }
     };
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    // A key granted the whole server is sent on unread. One granted some
+    // of its tools has each message it posts held and read first, and what
+    // goes on is the bytes that came.
+    let body = match client.mcp.access(name) {
+        Access::Matching(granted) if parts.method == Method::POST => {
+            let refuse = |refusal: tools::Refusal| {
+                if let Some(reason) = refusal.noted() {
+                    gateway.note_refused_mcp_tool(&client.name, name, reason);
+                }
+                refusal.answer()
+            };
+            let Ok(held) = axum::body::to_bytes(body, tools::BODY_LIMIT).await else {
+                return refuse(tools::Refusal::too_large());
+            };
+            if let Err(refusal) = tools::check(&parts.headers, &held, granted) {
+                return refuse(refusal);
+            }
+            // The message is whole now, whatever framing it arrived in.
+            parts.headers.remove(TRANSFER_ENCODING);
+            parts
+                .headers
+                .insert(CONTENT_LENGTH, HeaderValue::from(held.len()));
+            Body::from(held)
+        }
+        // Listening for what the server sends, and ending a session, make
+        // no call. Nothing else is a way MCP is spoken.
+        Access::Matching(_) if !matches!(parts.method, Method::GET | Method::DELETE) => {
+            return tools::Refusal::method_not_allowed().answer();
+        }
+        _ => body,
+    };
     // What the call is for goes in the log: from its headers when they say,
     // else from a copy of the message as it is sent on.
     let stated = rpc::stated(&parts.headers);

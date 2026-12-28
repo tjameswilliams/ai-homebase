@@ -225,7 +225,26 @@ fn grants_in_words(servers: &[String]) -> String {
     } else if servers.is_empty() {
         "none".to_owned()
     } else {
-        servers.join(", ")
+        // `notes` is the whole server; `notes/search*` is its tools whose
+        // names match. Grants are kept sorted, so a server's are together.
+        let mut said: Vec<(&str, Vec<&str>)> = Vec::new();
+        for grant in servers {
+            let (server, tools) = match grant.split_once('/') {
+                None => (grant.as_str(), None),
+                Some((server, tools)) => (server, Some(tools)),
+            };
+            match said.last_mut() {
+                Some((last, named)) if *last == server => named.extend(tools),
+                _ => said.push((server, tools.into_iter().collect())),
+            }
+        }
+        said.iter()
+            .map(|(server, tools)| match tools.as_slice() {
+                [] => format!("{server} (every tool)"),
+                tools => format!("{server} (tools named {})", tools.join(", ")),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -683,7 +702,7 @@ impl Gateway {
                 (
                     "client.grant",
                     name.clone(),
-                    format!("Let the client key {name:?} reach more MCP servers"),
+                    format!("Let the client key {name:?} reach more MCP servers or tools"),
                     vec![
                         detail("Reaches now", grants_in_words(&now)),
                         detail("Would reach", grants_in_words(mcp)),

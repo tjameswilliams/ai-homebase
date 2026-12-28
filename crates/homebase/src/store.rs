@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::limits::Counted;
 use crate::scope::{rule_columns, rule_of};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -222,6 +222,22 @@ CREATE TABLE limit_usage (
     unmetered INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (client, rule, metric, period, currency)
 ) STRICT;
+";
+
+/// Schema 8: a grant of an MCP server can be for some of its tools. The
+/// table gains the tool pattern, `*` for a grant of the whole server, which
+/// is what every grant was. Its primary key changes, so it is rebuilt.
+const SCHEMA_V8: &str = "
+CREATE TABLE client_mcp_grants_v8 (
+    client TEXT NOT NULL REFERENCES client_keys(name) ON DELETE CASCADE,
+    server TEXT NOT NULL,
+    tool   TEXT NOT NULL DEFAULT '*',
+    PRIMARY KEY (client, server, tool)
+) STRICT;
+INSERT INTO client_mcp_grants_v8 (client, server)
+    SELECT client, server FROM client_mcp_grants;
+DROP TABLE client_mcp_grants;
+ALTER TABLE client_mcp_grants_v8 RENAME TO client_mcp_grants;
 ";
 
 pub fn now() -> i64 {
@@ -508,7 +524,7 @@ impl Store {
         let mut upgraded_from = None;
         // What an older database lacks, oldest first.
         let steps = [
-            SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
+            SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
         ];
         match version {
             SCHEMA_VERSION => {}
@@ -1033,13 +1049,21 @@ impl Store {
             limits.entry(client).or_default().push(spec);
         }
         let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut granted =
-            conn.prepare("SELECT client, server FROM client_mcp_grants ORDER BY client, server")?;
-        for grant in
-            granted.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        {
-            let (client, server) = grant?;
-            grants.entry(client).or_default().push(server);
+        let mut granted = conn.prepare(
+            "SELECT client, server, tool FROM client_mcp_grants ORDER BY client, server, tool",
+        )?;
+        for grant in granted.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (client, server, tool) = grant?;
+            grants
+                .entry(client)
+                .or_default()
+                .push(crate::scope::rule_of(&server, &tool));
         }
         let mut out = Vec::new();
         for row in rows {
@@ -1313,10 +1337,11 @@ impl Store {
                 return Ok(false);
             }
             tx.execute("DELETE FROM client_mcp_grants WHERE client = ?1", [name])?;
-            for server in servers {
+            for grant in servers {
+                let (server, tool) = crate::scope::rule_columns(grant);
                 tx.execute(
-                    "INSERT OR IGNORE INTO client_mcp_grants (client, server) VALUES (?1, ?2)",
-                    params![name, server],
+                    "INSERT OR IGNORE INTO client_mcp_grants (client, server, tool) VALUES (?1, ?2, ?3)",
+                    params![name, server, tool],
                 )?;
             }
             Ok(true)
@@ -2658,6 +2683,52 @@ mod tests {
     }
 
     #[test]
+    fn a_version_7_database_keeps_its_grants_as_grants_of_whole_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6} {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO client_keys (name, hash, role, prefix, created_at)
+                 VALUES ('ci', ?1, 'inference', 'hb_1234', 9)",
+                [vec![7u8; 32]],
+            )
+            .unwrap();
+            old.execute_batch(
+                "INSERT INTO client_mcp_grants (client, server) VALUES ('ci', 'wiki'), ('ci', 'notes');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(7));
+        assert!(Store::backup_path(&path, 7).exists());
+        let read = || store.clients().unwrap().remove(0).mcp;
+        assert_eq!(read(), ["notes", "wiki"]);
+        // The rebuilt table takes several grants for one server, and still
+        // loses a key's grants with the key.
+        store
+            .set_client_grants(
+                audit("client.grant", "ci"),
+                "ci",
+                &["notes/a".to_owned(), "notes/b*".to_owned()],
+            )
+            .unwrap();
+        assert_eq!(read(), ["notes/a", "notes/b*"]);
+        store
+            .delete_client(audit("client.delete", "ci"), "ci")
+            .unwrap();
+        let left: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM client_mcp_grants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn mcp_servers_keys_and_grants() {
         let store = Store::in_memory().unwrap();
         let spec = McpServerSpec::new("https://a/mcp");
@@ -2755,6 +2826,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reaches(&store)[0].1, grants(&["notes"]));
+        // A grant of some of a server's tools is kept as it was written,
+        // beside others for the same server.
+        store
+            .set_client_grants(
+                audit("client.grant", "laptop"),
+                "laptop",
+                &grants(&["notes/search*", "wiki", "notes/read_note"]),
+            )
+            .unwrap();
+        assert_eq!(
+            reaches(&store)[0].1,
+            grants(&["notes/read_note", "notes/search*", "wiki"])
+        );
+        store
+            .set_client_grants(
+                audit("client.grant", "laptop"),
+                "laptop",
+                &grants(&["notes/search*", "notes/read_note"]),
+            )
+            .unwrap();
 
         // Removing a server takes its key and the grants that name it, and
         // leaves `all` alone.

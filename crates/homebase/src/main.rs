@@ -312,7 +312,9 @@ enum ClientCmd {
         /// inference, read, operate or admin
         #[arg(long, default_value = "inference")]
         role: Role,
-        /// Proxied MCP servers the key may reach, or `all`
+        /// Proxied MCP servers the key may reach, or `all`. <server>/<tool>
+        /// grants only the tools of a server whose names match, where * in
+        /// the tool stands for any run of characters.
         #[arg(long, value_name = "SERVER", value_delimiter = ',')]
         mcp: Vec<String>,
         /// What the key may send inference to: a provider, or
@@ -416,14 +418,27 @@ enum ClientCmd {
     ///
     /// Calls made with the key then use the server's stored key. `all`
     /// means every server, including ones added later.
+    ///
+    /// <server>/<tool> grants only the tools of a server whose names
+    /// match, where * in the tool stands for any run of characters:
+    /// `notes/search*`. The gateway then reads each message the key posts
+    /// to that server, and sends on a tool call only for a tool that was
+    /// granted. The key can still list the server's tools. Granting the
+    /// whole server afterwards replaces the grants of some of its tools.
     Grant {
         client: String,
+        /// A server, <server>/<tool>, or `all`
         #[arg(required = true, value_name = "SERVER")]
         servers: Vec<String>,
     },
     /// Stop a client key reaching proxied MCP servers
+    ///
+    /// A server's name takes away everything the key was granted there,
+    /// the whole server or some of its tools. <server>/<tool> takes away
+    /// that one grant, as it was written.
     Revoke {
         client: String,
+        /// A server, <server>/<tool>, or `all`
         #[arg(required = true, value_name = "SERVER")]
         servers: Vec<String>,
     },
@@ -1099,7 +1114,7 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                 }
             }
             if !mcp.is_empty() {
-                let granted = client.set_client_grants(&name, &grant_names(&mcp)).await;
+                let granted = client.set_client_grants(&name, &grant_names(&mcp)?).await;
                 match granted {
                     Ok(view) => created.client = view,
                     Err(e) => {
@@ -1129,7 +1144,7 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
             servers,
         } => {
             let mut mcp = granted_to(&client, &name).await?;
-            mcp.extend(grant_names(&servers));
+            mcp.extend(grant_names(&servers)?);
             show_grants(cli, &client.set_client_grants(&name, &mcp).await?)?;
         }
         ClientCmd::Revoke {
@@ -1137,8 +1152,20 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
             servers,
         } => {
             let mut mcp = granted_to(&client, &name).await?;
-            let taken = grant_names(&servers);
-            if let Some(missing) = taken.iter().find(|server| !mcp.contains(server)) {
+            let taken = grant_names(&servers)?;
+            // A server's name takes everything granted there; anything
+            // else takes the grant that is written the same.
+            let takes = |taken: &String, grant: &String| {
+                taken == grant
+                    || (!taken.contains('/')
+                        && taken != homebase_api::ALL_MCP_SERVERS
+                        && homebase_api::grant_reaches(grant, taken)
+                        && grant != homebase_api::ALL_MCP_SERVERS)
+            };
+            if let Some(missing) = taken
+                .iter()
+                .find(|taken| !mcp.iter().any(|grant| takes(taken, grant)))
+            {
                 bail!(
                     "{name} was not granted {}; it may reach: {}",
                     if missing == homebase_api::ALL_MCP_SERVERS {
@@ -1149,7 +1176,7 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                     grants_in_words(&mcp)
                 );
             }
-            mcp.retain(|server| !taken.contains(server));
+            mcp.retain(|grant| !taken.iter().any(|taken| takes(taken, grant)));
             show_grants(cli, &client.set_client_grants(&name, &mcp).await?)?;
         }
         ClientCmd::Scope {
@@ -1510,15 +1537,18 @@ fn show_client(view: &homebase_api::ClientView, now: i64) {
     }
 }
 
-/// Server names as typed, with `all` turned into the name that means it.
-fn grant_names(servers: &[String]) -> Vec<String> {
-    servers
-        .iter()
-        .map(|server| match server.as_str() {
-            "all" => homebase_api::ALL_MCP_SERVERS.to_owned(),
-            other => other.to_owned(),
-        })
-        .collect()
+/// Grants as typed, each in the form the gateway keeps it in: `all` turned
+/// into the name that means it, and `notes/*` into `notes`.
+fn grant_names(servers: &[String]) -> Result<Vec<String>> {
+    let mut grants = Vec::new();
+    for server in servers {
+        let typed = match server.as_str() {
+            "all" => homebase_api::ALL_MCP_SERVERS,
+            other => other,
+        };
+        grants.extend(homebase::scope::Scope::parse_grants(&[typed])?.rules());
+    }
+    Ok(grants)
 }
 
 fn grants_in_words(mcp: &[String]) -> String {

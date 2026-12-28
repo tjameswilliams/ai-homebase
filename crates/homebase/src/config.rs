@@ -611,17 +611,11 @@ pub fn validate_mcp_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check a list of MCP servers a client key may reach, and put it in order.
-/// The servers need not exist: a grant can be written before its server.
+/// Check a list of MCP servers a client key may reach, each whole or for
+/// some of its tools, and put it in order and in its shortest form. The
+/// servers need not exist: a grant can be written before its server.
 pub fn normalize_grants(servers: &[String]) -> Result<Vec<String>> {
-    let mut out = std::collections::BTreeSet::new();
-    for server in servers {
-        if server != ALL_MCP_SERVERS {
-            validate_mcp_server_name(server)?;
-        }
-        out.insert(server.clone());
-    }
-    Ok(out.into_iter().collect())
+    Ok(Scope::parse_grants(servers)?.rules())
 }
 
 /// Turn the description of an MCP server and an optional credential into
@@ -1110,6 +1104,11 @@ mod tests {
             key_env = "CLIENT"
             mcp = ["all"]
 
+            [[clients]]
+            name = "agent"
+            key_env = "CLIENT"
+            mcp = ["notes/search*", "wiki/*", "notes/read_note", "notes/search*"]
+
             [mcp_servers.notes]
             url = "https://notes.example/mcp"
             api_key_env = "NOTES"
@@ -1124,6 +1123,11 @@ mod tests {
         let config = Config::from_toml(text, Path::new("."), &env(&vars)).unwrap();
         assert_eq!(config.clients[0].mcp, ["notes", "wiki"]);
         assert_eq!(config.clients[1].mcp, [ALL_MCP_SERVERS]);
+        // Some tools of a server, kept in order and in their shortest form.
+        assert_eq!(
+            config.clients[2].mcp,
+            ["notes/read_note", "notes/search*", "wiki"]
+        );
 
         let notes = config.mcp_servers["notes"].resolve().unwrap();
         assert_eq!(notes.url.to_string(), "https://notes.example/mcp");
@@ -1148,6 +1152,14 @@ mod tests {
             (
                 "[[clients]]\nname = \"a\"\nkey_env = \"CLIENT\"\nmcp = [\"Bad Name\"]",
                 "client",
+            ),
+            (
+                "[[clients]]\nname = \"a\"\nkey_env = \"CLIENT\"\nmcp = [\"notes/\"]",
+                "no tool after it",
+            ),
+            (
+                "[[clients]]\nname = \"a\"\nkey_env = \"CLIENT\"\nmcp = [\"*/search\"]",
+                "names no MCP server",
             ),
         ] {
             let err = match Config::from_toml(bad, Path::new("."), &env(&vars)) {

@@ -34,6 +34,7 @@ mod session;
 mod store;
 pub mod tailnet;
 pub mod templates;
+mod tools;
 pub mod tui;
 mod unified;
 mod upstream;

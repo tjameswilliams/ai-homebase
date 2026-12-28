@@ -132,8 +132,9 @@ pub struct ClientCred {
     pub name: String,
     pub hash: [u8; 32],
     pub role: Role,
-    /// The MCP servers this key may reach.
-    pub mcp: BTreeSet<String>,
+    /// The MCP servers this key may reach, and which of their tools: a
+    /// scope whose providers are servers and whose models are tools.
+    pub mcp: Scope,
     /// The providers and models this key may send inference to.
     pub scope: Scope,
     /// Switched off by an administrator.
@@ -142,6 +143,16 @@ pub struct ClientCred {
     pub expires_at: Option<i64>,
     /// The limits on what the key may use.
     pub limits: Vec<Arc<Limit>>,
+}
+
+/// The grants of a client key, read. Grants are checked when they are
+/// written, so one that cannot be read is a damaged row: it is reported,
+/// and the key reaches no MCP server until it is put right.
+fn grants_of(client: &str, grants: &[String]) -> Scope {
+    Scope::parse_grants(grants).unwrap_or_else(|e| {
+        tracing::error!(client = %client, error = format!("{e:#}"), "the stored MCP grants of a client key cannot be read and are not honoured");
+        Scope::default()
+    })
 }
 
 /// Why a key that was recognised is refused all the same.
@@ -175,7 +186,7 @@ impl Unusable {
 impl ClientCred {
     /// Whether this key was granted the MCP server `name`.
     pub fn may_reach(&self, name: &str) -> bool {
-        self.mcp.contains(homebase_api::ALL_MCP_SERVERS) || self.mcp.contains(name)
+        self.mcp.access(name) != crate::scope::Access::Refused
     }
 
     /// Why this key is refused at `now` (Unix seconds), if it is. The proxy
@@ -426,7 +437,7 @@ impl Gateway {
                 name: c.name.clone(),
                 hash: crypto::hash_client_key(c.key.expose()),
                 role: c.role,
-                mcp: c.mcp.iter().cloned().collect(),
+                mcp: grants_of(&c.name, &c.mcp),
                 scope: c.allow.clone(),
                 disabled: false,
                 expires_at: None,
@@ -458,10 +469,10 @@ impl Gateway {
                 })
                 .collect();
             clients.push(ClientCred {
+                mcp: grants_of(&row.name, &row.mcp),
                 name: row.name,
                 hash: row.hash,
                 role: row.role,
-                mcp: row.mcp.into_iter().collect(),
                 scope,
                 disabled: row.disabled,
                 expires_at: row.expires_at,

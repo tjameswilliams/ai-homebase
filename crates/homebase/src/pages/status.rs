@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use homebase_api::{
-    ALL_MCP_SERVERS, AuthSpec, BalanceSource, BalanceView, ClientView, McpServerView, NamedAuth,
-    PendingChange, PendingState, ProviderView, Source, UsageBy, UsageRow,
+    AuthSpec, BalanceSource, BalanceView, ClientView, McpServerView, NamedAuth, PendingChange,
+    PendingState, ProviderView, Source, UsageBy, UsageRow,
 };
 use homebase_app_state::format;
 use http::header::{CACHE_CONTROL, COOKIE, HOST, SET_COOKIE};
@@ -472,7 +472,7 @@ fn mcp_card(server: &McpServerView, clients: &[ClientView], base: &str) -> Strin
             client
                 .mcp
                 .iter()
-                .any(|name| name == &server.name || name == ALL_MCP_SERVERS)
+                .any(|grant| homebase_api::grant_reaches(grant, &server.name))
         })
         .map(|client| escape(&client.name))
         .collect();

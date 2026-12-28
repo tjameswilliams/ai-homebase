@@ -1195,3 +1195,367 @@ async fn a_server_is_checked_as_a_client_would_find_it() {
     let text = serde_json::to_string(&audit).unwrap() + &serde_json::to_string(&result).unwrap();
     assert!(!text.contains(wrong) && !text.contains(&far_key));
 }
+
+// ---------------------------------------------------------------------------
+// A key granted only some tools of a server
+// ---------------------------------------------------------------------------
+
+/// A gateway in front of the mock's echo route, registered as `tools`, with
+/// two keys: `narrow`, granted its tools named `search*` and `read_note`,
+/// and `whole`, granted the server.
+async fn some_tools() -> (common::Running, Client, String, String) {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = socket_client(&running);
+    admin
+        .create_mcp_server(&server("tools", format!("http://{}/tools/mcp", mock.addr)))
+        .await
+        .unwrap();
+    admin.set_mcp_key("tools", UPSTREAM_KEY).await.unwrap();
+    let narrow = new_key(&admin, "narrow", Role::Inference).await;
+    let whole = new_key(&admin, "whole", Role::Inference).await;
+    let set = admin
+        .set_client_grants("narrow", &grant(&["tools/search*", "tools/read_note"]))
+        .await
+        .unwrap();
+    assert_eq!(set.mcp, ["tools/read_note", "tools/search*"]);
+    admin
+        .set_client_grants("whole", &grant(&["tools"]))
+        .await
+        .unwrap();
+    (running, admin, narrow, whole)
+}
+
+fn tool_call(id: u32, name: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{"query":"x"}}}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn a_key_granted_some_tools_of_a_server_calls_only_those() {
+    let (running, admin, narrow, whole) = some_tools().await;
+    let http = reqwest::Client::new();
+    let post = |key: &str, body: &str| {
+        http.post(format!("{}/mcp/tools", running.url()))
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(body.to_owned())
+    };
+
+    // A granted tool: the message reaches the server as it was sent, with
+    // the server's key, and is in the log as any call is.
+    let spaced = "{ \"jsonrpc\": \"2.0\",\n \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"search_notes\", \"arguments\": {\"name\": \"delete_note\"}} }";
+    let got = json(post(&narrow, spaced).send().await.unwrap()).await;
+    assert_eq!(
+        got["body"], spaced,
+        "the message must arrive byte-identical"
+    );
+    assert_eq!(
+        got["headers"]["authorization"],
+        format!("Bearer {UPSTREAM_KEY}")
+    );
+    assert_eq!(
+        got["headers"]["content-length"],
+        spaced.len().to_string(),
+        "{got}"
+    );
+    let got = json(
+        post(&narrow, &tool_call(2, "read_note"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(got["body"], tool_call(2, "read_note"));
+    let rows = logged(&admin, 2).await;
+    assert!(rows.iter().all(|row| row.client == "narrow"));
+    assert_eq!(rows[1].rpc_name.as_deref(), Some("search_notes"));
+
+    // Another tool: the server never hears of it. The caller is told as a
+    // server tells of a tool it does not have, in an answer to that call.
+    let refused = post(&narrow, &tool_call(3, "delete_note"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(&refused), (200, "mcp_tool_not_granted".to_owned()));
+    assert_eq!(refused.headers()["content-type"], "application/json");
+    let answer = json(refused).await;
+    assert_eq!(
+        (&answer["jsonrpc"], &answer["id"]),
+        (&"2.0".into(), &3.into())
+    );
+    assert_eq!(answer["error"]["code"], -32602);
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"was not granted the tool "delete_note""#),
+        "{answer}"
+    );
+    assert!(answer.get("body").is_none() && answer.get("result").is_none());
+
+    // What reads the server's own data without being a tool does not go
+    // on either; the handshake, the listings and the rest do.
+    let read = post(
+        &narrow,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"note://1"}}"#,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(refusal(&read), (200, "mcp_method_not_granted".to_owned()));
+    assert_eq!(json(read).await["error"]["code"], -32601);
+    for passes in [
+        r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#,
+    ] {
+        let got = json(post(&narrow, passes).send().await.unwrap()).await;
+        assert_eq!(got["body"], passes);
+    }
+    // Listening for what the server sends, and ending a session, are not
+    // calls. No other method is a way MCP is spoken.
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let got = http
+            .request(method.clone(), format!("{}/mcp/tools", running.url()))
+            .header("authorization", format!("Bearer {narrow}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json(got).await["method"], method.as_str());
+    }
+    let put = http
+        .put(format!("{}/mcp/tools", running.url()))
+        .header("authorization", format!("Bearer {narrow}"))
+        .header("content-type", "application/json")
+        .body(tool_call(8, "delete_note"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(&put), (403, "scope_not_enforceable".to_owned()));
+
+    // A message the gateway cannot be sure it reads as the server would is
+    // not sent: a member said twice, headers that say something else, a
+    // body that is not JSON, or one too large to hold.
+    let twice = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","method":"tools/call","params":{"name":"delete_note"}}"#;
+    let resp = post(&narrow, twice).send().await.unwrap();
+    assert_eq!(refusal(&resp), (400, "invalid_request".to_owned()));
+    let resp = post(&narrow, &tool_call(10, "search"))
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "delete_note")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(&resp), (400, "invalid_request".to_owned()));
+    let resp = post(&narrow, &tool_call(11, "search"))
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "search")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json(resp).await["headers"]["mcp-name"], "search");
+    let resp = http
+        .post(format!("{}/mcp/tools", running.url()))
+        .header("authorization", format!("Bearer {narrow}"))
+        .body(tool_call(12, "search"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal(&resp), (400, "invalid_request".to_owned()));
+    let large = format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"search","arguments":{{"blob":"{}"}}}}}}"#,
+        "a".repeat(1024 * 1024)
+    );
+    let resp = post(&narrow, &large).send().await.unwrap();
+    assert_eq!(refusal(&resp), (413, "body_too_large".to_owned()));
+
+    // None of that reached the server or the log: seven calls did.
+    let rows = logged(&admin, 9).await;
+    assert!(
+        rows.iter()
+            .all(|row| row.rpc_name.as_deref() != Some("delete_note")),
+        "{rows:?}"
+    );
+
+    // A key granted the whole server is not read at all: the same messages
+    // go on as they are, and so does the large one.
+    for body in [tool_call(14, "delete_note").as_str(), twice, "not json"] {
+        let got = json(post(&whole, body).send().await.unwrap()).await;
+        assert_eq!(got["body"], body);
+    }
+    assert_eq!(post(&whole, &large).send().await.unwrap().status(), 200);
+
+    // The refusals are in the audit log under the key's name, once in a
+    // while for each key and server, and not once a call.
+    let audit = admin.audit(50).await.unwrap();
+    let noted: Vec<_> = audit
+        .iter()
+        .filter(|entry| entry.action == "mcp_server.refused")
+        .collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(
+        (noted[0].actor.as_str(), noted[0].target.as_str()),
+        ("narrow", "tools")
+    );
+    assert_eq!(
+        noted[0].detail["reason"],
+        r#"the client key was not granted the tool "delete_note""#
+    );
+}
+
+#[tokio::test]
+async fn tool_grants_are_checked_changed_and_removed_with_their_server() {
+    let (running, admin, _narrow, whole) = some_tools().await;
+    let http = reqwest::Client::new();
+    let call = |key: &str, name: &str| {
+        http.post(format!("{}/mcp/tools", running.url()))
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(tool_call(1, name))
+            .send()
+    };
+
+    // A grant is kept in its shortest form: the whole server takes in a
+    // grant of some of its tools, and every server takes in every grant.
+    for (written, kept) in [
+        (&["tools/*"][..], &["tools"][..]),
+        (&["tools/search*", "tools"][..], &["tools"][..]),
+        (
+            &["tools/b", "tools/a", "tools/b"][..],
+            &["tools/a", "tools/b"][..],
+        ),
+        (&["tools/a", "*"][..], &["*"][..]),
+    ] {
+        let set = admin
+            .set_client_grants("whole", &grant(written))
+            .await
+            .unwrap();
+        assert_eq!(set.mcp, kept, "{written:?}");
+    }
+    // One that could not mean anything is refused, as is one for a server
+    // that does not exist.
+    for bad in [
+        "tools/",
+        "*/search",
+        "tools/two words",
+        "nothing/search*",
+        "Tools/x",
+    ] {
+        let err = api_error(admin.set_client_grants("whole", &grant(&[bad])).await);
+        assert!(
+            err.0 == StatusCode::BAD_REQUEST || err.0 == StatusCode::NOT_FOUND,
+            "{bad}: {err:?}"
+        );
+    }
+
+    // A change is in force for the next call.
+    admin
+        .set_client_grants("whole", &grant(&["tools"]))
+        .await
+        .unwrap();
+    assert!(
+        refusal(&call(&whole, "delete_note").await.unwrap())
+            .1
+            .is_empty()
+    );
+    admin
+        .set_client_grants("whole", &grant(&["tools/search*"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&call(&whole, "delete_note").await.unwrap()).1,
+        "mcp_tool_not_granted"
+    );
+    assert!(refusal(&call(&whole, "search").await.unwrap()).1.is_empty());
+
+    // A key granted some tools of a server counts as one that reaches it.
+    let clients = admin.clients().await.unwrap();
+    assert!(clients.iter().all(|client| {
+        client
+            .mcp
+            .iter()
+            .all(|granted| homebase_api::grant_reaches(granted, "tools"))
+    }));
+    assert!(!homebase_api::grant_reaches("toolshed/x", "tools"));
+    assert!(!homebase_api::grant_reaches("tool", "tools"));
+
+    // A server that is removed takes every grant that names it, whole or
+    // in part: one registered later under its name is another server.
+    admin.remove_mcp_server("tools").await.unwrap();
+    let clients = admin.clients().await.unwrap();
+    assert!(
+        clients.iter().all(|client| client.mcp.is_empty()),
+        "{clients:?}"
+    );
+    assert_eq!(
+        refusal(&call(&whole, "search").await.unwrap()),
+        (403, "mcp_server_not_granted".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn an_mcp_client_holds_to_the_tools_its_key_was_granted() {
+    use rmcp::model::CallToolRequestParams;
+
+    // The far gateway's own MCP server, reached through the near one with
+    // a key granted two of its tools.
+    let (near, _far, key, _far_key) = behind().await;
+    let admin = socket_client(&near);
+    admin
+        .set_client_grants("agent", &grant(&["far/list_*", "far/get_status"]))
+        .await
+        .unwrap();
+
+    for lifecycle in [
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+        ClientLifecycleMode::Initialize,
+    ] {
+        let config =
+            StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp/far", near.url()))
+                .auth_header(key.clone());
+        let agent = ClientConfig::default()
+            .serve_with_lifecycle(
+                StreamableHttpClientTransport::from_config(config),
+                lifecycle,
+            )
+            .await
+            .unwrap();
+        // The key sees every tool the server shows, and calls its own.
+        let tools = agent.list_all_tools().await.unwrap();
+        let other = tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .find(|name| !name.starts_with("list_") && name != "get_status")
+            .expect("the far server offers a tool the key was not granted");
+        let listed = agent
+            .call_tool(CallToolRequestParams::new("list_providers"))
+            .await
+            .unwrap();
+        assert_ne!(listed.is_error, Some(true));
+        agent
+            .call_tool(CallToolRequestParams::new("get_status"))
+            .await
+            .unwrap();
+        // A tool it was not granted fails as a call, with the reason, and
+        // the session goes on working afterwards.
+        let refused = agent
+            .call_tool(CallToolRequestParams::new(other.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("was not granted the tool") && refused.contains(&other),
+            "{refused}"
+        );
+        agent
+            .call_tool(CallToolRequestParams::new("get_status"))
+            .await
+            .unwrap();
+    }
+}

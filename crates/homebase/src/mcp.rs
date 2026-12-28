@@ -13,9 +13,9 @@ use std::sync::{Arc, LazyLock};
 
 use futures_util::future::join_all;
 use homebase_api::{
-    ALL_MCP_SERVERS, AuthSpec, ClientView, CreateMcpServer, CreateProvider, Decimal, McpServerSpec,
-    McpServerView, NamedAuth, Price, PricingSpec, ProviderSpec, ProviderView, Role, SetAnchor,
-    UpdateMcpServer, UpdateProvider, UsageBy,
+    AuthSpec, ClientView, CreateMcpServer, CreateProvider, Decimal, McpServerSpec, McpServerView,
+    NamedAuth, Price, PricingSpec, ProviderSpec, ProviderView, Role, SetAnchor, UpdateMcpServer,
+    UpdateProvider, UsageBy,
 };
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
@@ -748,7 +748,7 @@ fn mcp_summary(server: &McpServerView, clients: &[ClientView]) -> Value {
             client
                 .mcp
                 .iter()
-                .any(|granted| granted == &server.name || granted == ALL_MCP_SERVERS)
+                .any(|granted| homebase_api::grant_reaches(granted, &server.name))
         })
         .map(|client| client.name.clone())
         .collect();
