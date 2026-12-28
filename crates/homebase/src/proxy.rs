@@ -24,6 +24,8 @@ use crate::gate::{self, Gate};
 use crate::gateway::{Gateway, ProviderEntry, Snapshot};
 use crate::limits::{self, Charge, Limit};
 use crate::mcp;
+use crate::metrics::Open;
+use crate::remote::{OwnAnswer, Remote};
 use crate::route::{self, Route, RouteError, SurfaceKind};
 use crate::rpc;
 use crate::scope::Access;
@@ -90,6 +92,9 @@ pub(crate) fn gateway_error(
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp.headers_mut()
         .insert("x-homebase-error", HeaderValue::from_static(kind));
+    // Only this marks the answer as the gateway's own: the header can
+    // equally have come from a provider that is itself a homebase.
+    resp.extensions_mut().insert(OwnAnswer(kind));
     resp
 }
 
@@ -273,6 +278,8 @@ struct Sent {
     response: Response<Incoming>,
     summary: RequestSummary,
     started: Instant,
+    /// Counts the request as open until it is dropped.
+    open: Open,
 }
 
 /// Send `request` upstream and wait for the response headers, for at most
@@ -287,6 +294,7 @@ async fn send(
     far: Far<'_>,
 ) -> Result<Sent, Response<Body>> {
     let started = Instant::now();
+    let open = gateway.metrics.open();
     let (upstream, charge) = match far {
         Far::Provider(charge) => ("the provider", charge),
         Far::McpServer(_) => ("the MCP server", None),
@@ -330,6 +338,7 @@ async fn send(
         provider = %summary.provider,
         surface = %summary.surface,
         client = %summary.client,
+        remote = summary.remote.as_deref().unwrap_or("-"),
         method = %summary.method,
         path = %summary.path,
         status = summary.status,
@@ -340,6 +349,7 @@ async fn send(
         response,
         summary,
         started,
+        open,
     })
 }
 
@@ -352,6 +362,7 @@ async fn handle_mcp(
     req: Request<Body>,
     rest: &str,
 ) -> Response<Body> {
+    let remote = Remote::of(&req);
     // The keyless loopback allowance is for inference only.
     let Some(client) = snapshot.find_client(req.headers()) else {
         return if presented_key(req.headers()).is_some() {
@@ -494,6 +505,7 @@ async fn handle_mcp(
         usage: None,
         rpc_method: None,
         rpc_name: None,
+        remote,
     };
     // A stream opened with GET only listens for what the server may send,
     // and silence on it is normal; an answer to a call that stalls is not.
@@ -518,6 +530,7 @@ async fn handle_mcp(
         response,
         summary,
         started,
+        open,
     } = match send(
         &gateway,
         &entry.clients.main,
@@ -542,6 +555,7 @@ async fn handle_mcp(
         asked: None,
         called,
         charge: None,
+        _open: open,
     };
     Response::from_parts(
         parts,
@@ -562,6 +576,7 @@ fn with_query(uri: &http::Uri, query: Option<&str>) -> Result<http::Uri, http::E
 
 pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>) -> Response<Body> {
     let snapshot = gateway.snapshot();
+    let remote = Remote::of(&req);
 
     if let Some(rest) = mcp_tail(req.uri().path()) {
         let rest = rest.to_owned();
@@ -798,11 +813,13 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         usage: None,
         rpc_method: None,
         rpc_name: None,
+        remote,
     };
     let Sent {
         response: mut upstream_resp,
         mut summary,
         started,
+        open,
     } = match send(
         &gateway,
         client,
@@ -852,6 +869,8 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
             )
         });
         tokio::spawn(async move {
+            // Open for as long as the session is.
+            let _open = open;
             let (client_io, upstream_io) = match tokio::try_join!(client_upgrade, upstream_upgrade)
             {
                 Ok(pair) => pair,
@@ -917,7 +936,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
                     ..summary.clone()
                 };
                 let under = counted_under(&part);
-                relay_gateway.finished(part, under.as_deref());
+                relay_gateway.finished_part(part, under.as_deref());
             }
         });
 
@@ -943,6 +962,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         asked: asked.filter(|_| status.is_success()),
         called: None,
         charge,
+        _open: open,
     };
     Response::from_parts(
         parts,

@@ -118,6 +118,7 @@ fn request(seq: u64, provider: &str, path: &str, status: u16, completed: bool) -
             }),
             rpc_method: None,
             rpc_name: None,
+            remote: None,
         }),
     }
 }

@@ -20,6 +20,7 @@ use http::uri::{Authority, Scheme, Uri};
 use serde::Deserialize;
 
 use crate::balance::{self, BalanceProbe};
+use crate::remote::Net;
 use crate::scope::Scope;
 use crate::secret::Secret;
 
@@ -48,6 +49,12 @@ pub struct Config {
     pub public_url: Option<String>,
     /// How many days of finished requests the log keeps. 0 keeps them all.
     pub request_log_days: u32,
+    /// How the daemon writes its log, when neither its command line nor its
+    /// environment says.
+    pub log_format: Option<LogFormat>,
+    /// Reverse proxies whose `X-Forwarded-For` is believed, beside this
+    /// machine itself.
+    pub trusted_proxies: Vec<Net>,
     /// Client keys declared in the config file.
     pub clients: Vec<ClientKey>,
     /// Providers declared in the config file. They are read-only at runtime.
@@ -64,6 +71,8 @@ impl Default for Config {
             admin_socket: None,
             public_url: None,
             request_log_days: DEFAULT_REQUEST_LOG_DAYS,
+            log_format: None,
+            trusted_proxies: Vec::new(),
             clients: Vec::new(),
             providers: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
@@ -314,12 +323,50 @@ struct FileConfig {
     public_url: Option<String>,
     /// Days of finished requests to keep. Default 90; 0 keeps them all.
     request_log_days: Option<u32>,
+    /// `text` or `json`.
+    log_format: Option<LogFormat>,
+    /// Addresses and networks of reverse proxies in front of the gateway.
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
     #[serde(default)]
     clients: Vec<FileClient>,
     #[serde(default)]
     providers: BTreeMap<String, FileProvider>,
     #[serde(default)]
     mcp_servers: BTreeMap<String, FileMcpServer>,
+}
+
+/// How the daemon writes its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// A line of words for a person to read.
+    #[default]
+    Text,
+    /// One JSON object on each line, for a log collector.
+    Json,
+}
+
+impl std::str::FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("{text:?} is not a log format; use text or json")),
+        }
+    }
+}
+
+fn trusted_proxies(listed: &[String]) -> Result<Vec<Net>> {
+    listed
+        .iter()
+        .map(|text| {
+            text.parse::<Net>()
+                .map_err(|why| anyhow!("trusted_proxies: {why}"))
+        })
+        .collect()
 }
 
 fn default_listen() -> SocketAddr {
@@ -403,6 +450,8 @@ impl Config {
             admin_socket: file.admin_socket.map(|p| absolute(base_dir, p)),
             public_url: file.public_url,
             request_log_days: file.request_log_days.unwrap_or(DEFAULT_REQUEST_LOG_DAYS),
+            log_format: file.log_format,
+            trusted_proxies: trusted_proxies(&file.trusted_proxies)?,
             ..Config::default()
         })
     }
@@ -561,6 +610,8 @@ impl Config {
             admin_socket: file.admin_socket.map(|p| absolute(base_dir, p)),
             public_url: file.public_url.map(|u| u.trim_end_matches('/').to_owned()),
             request_log_days: file.request_log_days.unwrap_or(DEFAULT_REQUEST_LOG_DAYS),
+            log_format: file.log_format,
+            trusted_proxies: trusted_proxies(&file.trusted_proxies)?,
             clients,
             providers,
             mcp_servers,
@@ -1023,6 +1074,39 @@ mod tests {
                 .balance
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_log_format_and_the_proxies_to_believe_are_read_and_checked() {
+        let plain = load("").unwrap();
+        assert_eq!(plain.log_format, None);
+        assert!(plain.trusted_proxies.is_empty());
+
+        let set = load(
+            r#"
+            log_format = "json"
+            trusted_proxies = ["10.0.0.0/16", "fd7a:115c:a1e0::/48", "192.168.1.4"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(set.log_format, Some(LogFormat::Json));
+        assert_eq!(set.trusted_proxies.len(), 3);
+        assert!(set.trusted_proxies[0].contains("10.0.200.1".parse().unwrap()));
+        assert!(!set.trusted_proxies[2].contains("192.168.1.5".parse().unwrap()));
+        assert_eq!(
+            load(r#"log_format = "text""#).unwrap().log_format,
+            Some(LogFormat::Text)
+        );
+
+        assert!(load(r#"log_format = "xml""#).is_err());
+        let wrong = load(r#"trusted_proxies = ["10.0.0.0/40"]"#).unwrap_err();
+        assert!(
+            format!("{wrong:#}").contains("trusted_proxies")
+                && format!("{wrong:#}").contains("0 to 32"),
+            "{wrong:#}"
+        );
+        assert_eq!("JSON".parse::<LogFormat>(), Ok(LogFormat::Json));
+        assert!("yaml".parse::<LogFormat>().is_err());
     }
 
     #[test]

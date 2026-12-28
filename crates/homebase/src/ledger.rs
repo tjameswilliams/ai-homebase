@@ -76,6 +76,12 @@ pub(crate) struct Ledger {
     wake: tokio::sync::Notify,
 }
 
+impl Ledger {
+    pub(crate) fn left_out(&self) -> u64 {
+        self.not_logged.load(Ordering::Relaxed)
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -212,11 +218,49 @@ impl Gateway {
     /// it was let through under, announce it, and queue it for the log.
     /// Never blocks and never fails.
     pub(crate) fn finished(&self, summary: RequestSummary, charge: Option<&Charge>) {
+        self.report(summary, charge, false);
+    }
+
+    /// Report what one more model used in a session that has already been
+    /// reported: logged and counted as [`Gateway::finished`] does, but not
+    /// as one more request.
+    pub(crate) fn finished_part(&self, summary: RequestSummary, charge: Option<&Charge>) {
+        self.report(summary, charge, true);
+    }
+
+    fn report(&self, summary: RequestSummary, charge: Option<&Charge>, part: bool) {
         // Counted here, before the log: a request the log has no room for
         // is counted all the same.
+        let measured = self.measured(&summary);
         if let Some(charge) = charge {
-            self.limits.charge(charge, &self.measured(&summary), now());
+            self.limits.charge(charge, &measured, now());
         }
+        self.metrics.request(&summary, measured.cost.as_ref(), part);
+        // The one line that says everything known about a request.
+        let usage = summary.usage.as_ref();
+        tracing::info!(
+            provider = %summary.provider,
+            surface = %summary.surface,
+            client = %summary.client,
+            remote = summary.remote.as_deref().unwrap_or("-"),
+            method = %summary.method,
+            path = %summary.path,
+            status = summary.status,
+            bytes = summary.bytes,
+            ms = summary.ms,
+            completed = summary.completed,
+            model = usage.and_then(|usage| usage.model.as_deref()),
+            input_tokens = usage.and_then(|usage| usage.input_tokens),
+            output_tokens = usage.and_then(|usage| usage.output_tokens),
+            cache_read_tokens = usage.and_then(|usage| usage.cache_read_tokens),
+            cache_write_tokens = usage.and_then(|usage| usage.cache_write_tokens),
+            cost = measured.cost.as_ref().map(|(amount, _)| amount.to_string()),
+            currency = measured.cost.as_ref().map(|(_, currency)| currency.as_str()),
+            rpc_method = summary.rpc_method.as_deref(),
+            rpc_name = summary.rpc_name.as_deref(),
+            "{}",
+            if part { "session used another model" } else { "request finished" }
+        );
         // A call to an MCP server is logged under the server's name, which
         // is not a provider's and has no balance to read.
         if summary.surface != crate::route::SurfaceKind::Mcp.as_str() {

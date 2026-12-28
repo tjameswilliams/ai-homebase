@@ -428,6 +428,7 @@ mod tests {
             usage: None,
             rpc_method: None,
             rpc_name: None,
+            remote: None,
         };
         assert_eq!(request(&r), "POST /v1/chat/completions");
         r.surface = "mcp".into();

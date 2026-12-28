@@ -30,6 +30,7 @@ use crate::crypto::{self, Sealer};
 use crate::events::EventBus;
 use crate::ledger::Ledger;
 use crate::limits::{Counters, LIMITS_LIMIT, Limit};
+use crate::metrics::Metrics;
 use crate::proxy;
 use crate::route;
 use crate::scope::Scope;
@@ -227,6 +228,8 @@ pub struct Gateway {
     pub(crate) ledger: Ledger,
     /// What has been counted under each client key's limits.
     pub(crate) limits: Counters,
+    /// What has passed since the gateway started, for a monitoring system.
+    pub(crate) metrics: Arc<Metrics>,
     sealer: Sealer,
     key_source: String,
     persistent: bool,
@@ -290,6 +293,7 @@ impl Gateway {
         }
 
         let gateway = Self {
+            metrics: Arc::default(),
             templates: templates::built_in()?,
             upstreams: Upstreams::new()?,
             snapshot: ArcSwap::from_pointee(Snapshot {

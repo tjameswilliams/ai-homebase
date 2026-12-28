@@ -245,6 +245,7 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
         .route("/balances", get(balances))
         .route("/usage", get(usage))
         .route("/requests", get(requests))
+        .route("/metrics", get(metrics))
         .route("/clients", get(list_clients).post(create_client))
         .route(
             "/clients/{name}",
@@ -770,6 +771,16 @@ async fn requests(
         query.provider.as_deref(),
         query.client.as_deref(),
     )?))
+}
+
+/// What the gateway counts, for a monitoring system: text, not JSON, in the
+/// format such systems collect.
+async fn metrics(State(gw): State<Arc<Gateway>>) -> Response {
+    (
+        [(http::header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)],
+        gw.metrics_text(),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

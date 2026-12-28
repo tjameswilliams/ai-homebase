@@ -1202,6 +1202,12 @@ pub struct RequestSummary {
     /// The tool a `tools/call` was for. Never its arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_name: Option<String>,
+    /// The address the request came from: the other end of the connection,
+    /// or, when that is a proxy the gateway was told to believe, the address
+    /// the proxy says it forwards for. `None` for a request logged before
+    /// this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

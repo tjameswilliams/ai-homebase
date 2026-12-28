@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::limits::Counted;
 use crate::scope::{rule_columns, rule_of};
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -238,6 +238,11 @@ INSERT INTO client_mcp_grants_v8 (client, server)
     SELECT client, server FROM client_mcp_grants;
 DROP TABLE client_mcp_grants;
 ALTER TABLE client_mcp_grants_v8 RENAME TO client_mcp_grants;
+";
+
+/// Schema 9: the address each request came from.
+const SCHEMA_V9: &str = "
+ALTER TABLE requests ADD COLUMN remote TEXT;
 ";
 
 pub fn now() -> i64 {
@@ -525,6 +530,7 @@ impl Store {
         // What an older database lacks, oldest first.
         let steps = [
             SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+            SCHEMA_V9,
         ];
         match version {
             SCHEMA_VERSION => {}
@@ -1540,9 +1546,9 @@ impl Store {
                 "INSERT INTO requests (ts, provider, surface, client, method, path, status, bytes,
                     ms, completed, model, input_tokens, output_tokens, cache_read_tokens,
                     cache_write_tokens, reasoning_tokens, cost_nanos, characters, audio_ms,
-                    images, rpc_method, rpc_name)
+                    images, rpc_method, rpc_name, remote)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                         ?18, ?19, ?20, ?21, ?22)",
+                         ?18, ?19, ?20, ?21, ?22, ?23)",
             )?;
             // SQLite integers are signed; a count beyond that range is not real.
             let int = |value: Option<u64>| value.and_then(|v| i64::try_from(v).ok());
@@ -1571,6 +1577,7 @@ impl Store {
                     int(usage.and_then(|u| u.images)),
                     r.rpc_method,
                     r.rpc_name,
+                    r.remote,
                 ])?;
             }
             // When each key was last used: the latest of these requests,
@@ -1604,7 +1611,7 @@ impl Store {
             "SELECT id, ts, provider, surface, client, method, path, status, bytes, ms, completed,
                     model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     reasoning_tokens, cost_nanos, characters, audio_ms, images, rpc_method,
-                    rpc_name
+                    rpc_name, remote
              FROM requests
              WHERE (?2 IS NULL OR provider = ?2) AND (?3 IS NULL OR client = ?3)
              ORDER BY id DESC LIMIT ?1",
@@ -1642,6 +1649,7 @@ impl Store {
                     usage: known.then_some(usage),
                     rpc_method: r.get(21)?,
                     rpc_name: r.get(22)?,
+                    remote: r.get(23)?,
                 },
             })
         })?;
@@ -2268,6 +2276,7 @@ mod tests {
             usage: Some(usage),
             rpc_method: None,
             rpc_name: None,
+            remote: None,
         };
         let spoken = Usage {
             model: Some("tts".into()),
@@ -2683,6 +2692,72 @@ mod tests {
     }
 
     #[test]
+    fn a_database_from_before_addresses_were_logged_gains_the_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6} {SCHEMA_V7} {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO requests (ts, provider, surface, client, method, path, status,
+                    bytes, ms, completed)
+                 VALUES (100, 'p', 'openai', 'c', 'POST', '/v1/chat/completions', 200, 9, 5, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(8));
+        assert!(Store::backup_path(&path, 8).ends_with("homebase.db.before-v9"));
+        assert!(Store::backup_path(&path, 8).exists());
+        // What was logged before has no address, and nothing is invented.
+        let before = store.recent_requests(5, None, None).unwrap();
+        assert_eq!(before[0].summary.remote, None);
+
+        let from = |remote: Option<&str>| RequestSummary {
+            provider: "p".into(),
+            surface: "openai".into(),
+            client: "c".into(),
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            status: 200,
+            bytes: 1,
+            ms: 1,
+            completed: true,
+            usage: None,
+            rpc_method: None,
+            rpc_name: None,
+            remote: remote.map(str::to_owned),
+        };
+        store
+            .log_requests(&[
+                (200, from(Some("100.64.0.7"))),
+                (201, from(Some("2001:db8::7"))),
+                (202, from(None)),
+            ])
+            .unwrap();
+        let logged: Vec<_> = store
+            .recent_requests(3, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.summary.remote)
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                None,
+                Some("2001:db8::7".to_owned()),
+                Some("100.64.0.7".to_owned())
+            ]
+        );
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().upgraded_from(), None);
+    }
+
+    #[test]
     fn a_version_7_database_keeps_its_grants_as_grants_of_whole_servers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("homebase.db");
@@ -2898,6 +2973,7 @@ mod tests {
             usage: None,
             rpc_method: method.map(str::to_owned),
             rpc_name: name.map(str::to_owned),
+            remote: None,
         };
         store
             .log_requests(&[

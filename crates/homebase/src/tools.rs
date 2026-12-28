@@ -293,6 +293,10 @@ impl Refusal {
         answer
             .headers_mut()
             .insert("x-homebase-error", HeaderValue::from_static(self.kind));
+        // The gateway's own answer, though it is written as the server's.
+        answer
+            .extensions_mut()
+            .insert(crate::remote::OwnAnswer(self.kind));
         answer
     }
 }

@@ -61,7 +61,7 @@ thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "io-std", "sync", "fs"] }
 toml = "1.2.3"
 tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 flate2 = "1.1.11"
 zstd = "0.14.6"
 brotli-decompressor = "6.4.2"

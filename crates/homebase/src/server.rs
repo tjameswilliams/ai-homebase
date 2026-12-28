@@ -2,6 +2,7 @@
 //! unix socket for local administration.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use crate::gateway::Gateway;
 use crate::mcp;
 use crate::pages;
 use crate::proxy::{self, gateway_error};
+use crate::remote;
 
 /// How long in-flight streams may keep running after shutdown is requested.
 const DRAIN: Duration = Duration::from_secs(120);
@@ -62,6 +64,11 @@ pub fn tcp_router(gateway: Arc<Gateway>) -> Router {
         .merge(pages::router())
         .fallback(proxy::handle)
         .layer(axum::middleware::from_fn(refuse_funnel))
+        // Outermost, so that it sees every request and every answer.
+        .layer(axum::middleware::from_fn_with_state(
+            gateway.clone(),
+            remote::observe,
+        ))
         .with_state(gateway)
 }
 
@@ -126,9 +133,13 @@ pub async fn serve(
         let _ = tcp.set_nodelay(true);
     });
     let tcp = tokio::spawn(
-        axum::serve(listener, tcp_router(gateway.clone()))
-            .with_graceful_shutdown(stopped(stop_rx.clone()))
-            .into_future(),
+        axum::serve(
+            listener,
+            // With the address of the other end of each connection.
+            tcp_router(gateway.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(stopped(stop_rx.clone()))
+        .into_future(),
     );
     let socket = admin_socket.map(|socket| {
         tokio::spawn(

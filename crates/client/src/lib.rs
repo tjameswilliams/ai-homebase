@@ -625,6 +625,25 @@ impl Client {
         }
     }
 
+    /// What the gateway counts, as text in the format monitoring systems
+    /// collect.
+    pub async fn metrics(&self) -> Result<String> {
+        let response = self
+            .send(Method::GET, "/metrics", None, "text/plain", None)
+            .await?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(api_error(status, &bytes));
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|e| Error::Protocol(e.to_string()))
+    }
+
     pub async fn audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
         self.get(&format!("/audit?limit={limit}")).await
     }

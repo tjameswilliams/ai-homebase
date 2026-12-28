@@ -23,6 +23,7 @@ use tokio::time::Sleep;
 use crate::asked;
 use crate::gateway::Gateway;
 use crate::limits::Charge;
+use crate::metrics::Open;
 use crate::rpc;
 use crate::usage::{self, Observer, Plan};
 
@@ -47,6 +48,8 @@ pub struct StreamInfo {
     pub called: Option<rpc::Shared>,
     /// The limits the request is counted under once it has ended.
     pub charge: Option<Arc<Charge>>,
+    /// Counts the request as open for as long as its answer is.
+    pub _open: Open,
 }
 
 /// The stream's side of a usage reader.
@@ -142,7 +145,9 @@ pin_project! {
             summary.completed = *this.finished
                 || this.inner.is_end_stream()
                 || *this.expected == Some(*this.bytes);
-            tracing::info!(
+            // Said in full when the request is reported; here only for
+            // someone following a stream closely.
+            tracing::debug!(
                 provider = %summary.provider,
                 status = summary.status,
                 bytes = summary.bytes,
@@ -258,6 +263,7 @@ mod tests {
             usage: None,
             rpc_method: None,
             rpc_name: None,
+            remote: None,
         }
     }
 

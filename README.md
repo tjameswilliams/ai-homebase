@@ -54,6 +54,7 @@ Version 0.1. It runs on Linux and macOS.
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
 | Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
+| The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -239,10 +240,10 @@ homebase balance                       # every provider's balance and its source
 ### What is counted
 
 Every request is logged when its answer ends: time, provider, client key
-name, method, path, status, size, duration and, when the answer says so, the
-model and token counts. Prompts, answers and keys are never logged. The log
-is kept for 90 days (`request_log_days` in the config file; 0 keeps it for
-ever).
+name, [the address it came from](#where-a-request-came-from), method, path,
+status, size, duration and, when the answer says so, the model and token
+counts. Prompts, answers and keys are never logged. The log is kept for 90
+days (`request_log_days` in the config file; 0 keeps it for ever).
 
 Token counts come from the provider's own usage figures in the answer, for
 the OpenAI formats (Chat Completions and Responses) and the Anthropic format,
@@ -1267,6 +1268,105 @@ allowance to a request that carries reverse-proxy headers (`X-Forwarded-*`,
 `Forwarded`, `Tailscale-*`), refuses Funnel traffic outright, and removes
 those headers, including your Tailscale login, before forwarding to a provider.
 
+## Watching it
+
+For a gateway that someone other than its owner has to keep an eye on: a log
+a collector can read, figures a monitoring system can collect, and the
+address behind each request.
+
+### The log as JSON
+
+The gateway writes its log to stderr, as lines of words. With
+`log_format = "json"` in the config file, `HOMEBASE_LOG_FORMAT=json` in its
+environment or `homebase serve --log-format json` (the last wins, then the
+environment), each line is one JSON object, with what it says under names of
+its own:
+
+```json
+{"timestamp":"2026-12-28T04:23:42.268354Z","level":"INFO","message":"request finished","provider":"openai","surface":"openai","client":"ci","remote":"100.64.0.7","method":"POST","path":"/v1/chat/completions","status":200,"bytes":157,"ms":812,"completed":true,"model":"gpt-5","input_tokens":12,"output_tokens":5,"target":"homebase::ledger"}
+```
+
+`request finished` is the line to build on: one for each request sent on,
+written when its answer has ended, with everything the request log records
+and, where prices are set, `cost` and `currency`. A request the gateway
+answered itself (a key it did not know, a provider the key may not reach, a
+limit used up) is the line `answered without a provider`, with the `kind` of
+answer, its `status`, the first part of the address asked for and the
+address it came from. Neither line ever holds a prompt, an answer or a key.
+A gateway that cannot start says so in the same format, as one line with the
+level `ERROR`. `HOMEBASE_LOG` sets how much is written, as before (`info` by
+default; `debug`, or `homebase=debug` and the like).
+
+### Figures for a monitoring system
+
+`GET /api/v1/metrics` answers in the Prometheus text format. It is part of
+the admin API, so it is never open: a collector on the network sends a
+client key with the `read` role as a bearer token, and on the gateway's own
+machine `homebase metrics` prints the page through the admin socket.
+
+```bash
+homebase client add prometheus --role read
+```
+
+```yaml
+scrape_configs:
+  - job_name: homebase
+    metrics_path: /api/v1/metrics
+    authorization:
+      credentials_file: /etc/prometheus/homebase.key
+    static_configs:
+      - targets: ["gateway.example.ts.net:8787"]
+```
+
+| Figure | What it counts |
+|---|---|
+| `homebase_requests_total{provider,surface,client,status}` | requests sent on that have ended, by the status the client was given. A call to a proxied MCP server has the surface `mcp` and the server's name as `provider` |
+| `homebase_requests_cut_short_total{provider,surface,client}` | of those, the ones whose answer did not arrive whole |
+| `homebase_requests_open` | requests sent on that have not ended, sessions included |
+| `homebase_request_duration_seconds{provider,surface}` | a histogram of how long requests took, to the last byte; a session counts for as long as it was open |
+| `homebase_response_bytes_total{provider,surface,client}` | bytes of answers passed back |
+| `homebase_tokens_total{provider,client,model,kind}` | tokens the answers reported; `kind` is `input`, `output`, `cache_read` or `cache_write`, which never overlap |
+| `homebase_cost_total{provider,client,model,currency}` | what requests cost, by the provider's own figure or the [prices set for it](#what-it-cost) |
+| `homebase_own_answers_total{kind,status}` | answers the gateway gave itself on the network listener: `invalid_client_key`, `provider_not_granted`, `model_not_granted`, `rate_limited`, `upstream_unreachable` and the rest |
+| `homebase_limit_amount`, `homebase_limit_used`, `homebase_limit_uncounted` `{client,rule,metric,period,currency}` | each [limit](#limits-on-use) on a client key, what is counted under it in its current period, and the answers that could not be counted |
+| `homebase_request_log_left_out_total` | finished requests the request log had no room for |
+| `homebase_build_info{version}`, `homebase_start_time_seconds` | the version, and when the gateway started |
+
+The counters are kept in memory and start from nothing when the gateway
+does, as a collector expects. Totals that outlast a restart are in the
+request log, behind `homebase usage`. The limit figures are the exception:
+they are the counts the limits themselves are kept by, which are stored. A
+client key's name is a label, so the page says which keys exist and how much
+each uses; that is why it asks for a key itself. A provider names the model
+in its answer; beyond 2,000 models a counter puts the rest under `other`.
+
+### Where a request came from
+
+The request log, the log lines above and `homebase usage --requests` (the
+`FROM` column) give the address each request came from. That is the other
+end of the connection. Behind a reverse proxy the other end is the proxy,
+and the sender is whoever the proxy names in `X-Forwarded-For`, so the
+gateway has to be told which proxies to believe:
+
+```toml
+trusted_proxies = ["10.0.0.0/16"]   # the load balancer's subnets
+```
+
+- This machine is always believed, because that is where Tailscale Serve
+  and a local nginx connect from. A request through Serve is logged with
+  the sender's tailnet address without any setting.
+- `X-Forwarded-For` from anyone else is ignored, since anyone can write
+  anything in it.
+- The header is read from its end: each proxy adds the address it received
+  from, and the first one that is not a believed proxy is the sender. What
+  stands before it is not read.
+
+The address is written down and nothing more: no request is allowed or
+refused by it. A program on the gateway's own machine can claim any address
+in that header, as it can already use the gateway without one. Requests
+logged before this was recorded have no address, and the header is still
+never passed on to a provider.
+
 ## Configuration file
 
 Optional. See [`homebase.example.toml`](homebase.example.toml). It holds the
@@ -1300,6 +1400,7 @@ typed client in `homebase-client`.
 | `PUT`, `DELETE /providers/{name}/balance/anchor` | admin | enter or remove a starting balance |
 | `GET /usage?since=&until=&provider=&client=&by=` | read | totals; `by` is any of `provider,model,client,day` |
 | `GET /requests?limit=&provider=&client=` | read | the request log, newest first |
+| `GET /metrics` | read | [figures for a monitoring system](#figures-for-a-monitoring-system), as Prometheus text, not JSON |
 | `GET /clients` | read | client keys, without the keys |
 | `POST /clients`, `DELETE /clients/{name}` | admin | create or revoke a client key |
 | `PATCH /clients/{name}` | admin | change any of: `allow` (the rules for providers and models), `disabled`, `expires_at`, `note`, and `mcp` (the MCP servers the key may reach). What is left out stays as it is; `null` removes an expiry or a note |
@@ -1432,6 +1533,7 @@ across a restart.
 | `crates/homebase/src/limits.rs` | limits on what a client key may use, and the counts kept under them |
 | `crates/homebase/src/tools.rs` | the reading of a message to a proxied MCP server, for a client key granted only some of the server's tools |
 | `crates/homebase/src/gate.rs` | the reading of what a client sends over a WebSocket, for a client key whose model matters |
+| `crates/homebase/src/remote.rs`, `metrics.rs` | the address a request came from, and the figures a monitoring system collects |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |

@@ -27,10 +27,23 @@ listen = "127.0.0.1:8787"
 # public_url = "https://gateway.example.ts.net"
 
 # How long the request log behind `homebase usage` is kept. It holds one line
-# per request (time, provider, client, path, status, model, token counts; for
-# a call to a proxied MCP server, its method and tool name) and never a
-# prompt, an answer, a tool's arguments or a key. 0 keeps it for ever.
+# per request (time, provider, client, the address it came from, path,
+# status, model, token counts; for a call to a proxied MCP server, its method
+# and tool name) and never a prompt, an answer, a tool's arguments or a key.
+# 0 keeps it for ever.
 # request_log_days = 90
+
+# How the gateway writes its log: "text", lines of words, or "json", one JSON
+# object on each line for a log collector. HOMEBASE_LOG_FORMAT in the
+# environment and `homebase serve --log-format` come before this.
+# log_format = "json"
+
+# Reverse proxies in front of the gateway, such as a load balancer's subnets.
+# The address a request is logged with is the other end of the connection;
+# from one of these, it is the address the proxy names in X-Forwarded-For.
+# This machine is always believed, which covers Tailscale Serve. The address
+# is only written down: nothing is allowed or refused by it.
+# trusted_proxies = ["10.0.0.0/16"]
 
 # Keys the gateway accepts from callers, as "Authorization: Bearer <key>" or
 # "x-api-key: <key>". Keys can also be created with `homebase client add`.

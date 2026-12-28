@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
+use homebase::config::LogFormat;
 use homebase::gateway::{Gateway, StateLocation};
 use homebase::{Config, lifecycle, paths, server, service};
 use homebase_api::{
@@ -110,6 +111,9 @@ enum Cmd {
     },
     /// Follow the live event feed
     Events,
+    /// Print what the gateway counts, as a monitoring system collects it
+    /// from /api/v1/metrics
+    Metrics,
     /// Show the audit log, newest first
     Audit {
         #[arg(long, default_value_t = 30)]
@@ -161,6 +165,10 @@ struct ServeArgs {
     /// Address to listen on, overriding the config file
     #[arg(long, value_name = "ADDR")]
     listen: Option<std::net::SocketAddr>,
+    /// How to write the log: text, or json for a log collector. Overrides
+    /// HOMEBASE_LOG_FORMAT and `log_format` in the config file
+    #[arg(long, value_name = "FORMAT")]
+    log_format: Option<LogFormat>,
 }
 
 #[derive(Subcommand)]
@@ -574,24 +582,80 @@ async fn shutdown_signal() {
     lifecycle::stopping();
 }
 
-async fn serve(cli: &Cli, args: &ServeArgs) -> Result<()> {
+/// A failure that has already been written to the log, as the log is
+/// written, and is not to be said again in other words.
+#[derive(Debug)]
+struct Logged;
+
+impl std::fmt::Display for Logged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the gateway stopped with an error, which is in its log")
+    }
+}
+
+impl std::error::Error for Logged {}
+
+/// Start writing the log to stderr, as lines of words or as one JSON object
+/// on each line.
+fn start_log(format: LogFormat) {
     let filter = tracing_subscriber::EnvFilter::try_from_env("HOMEBASE_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
+    let log = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        // No colour codes in a log file or the journal.
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
+        .with_writer(std::io::stderr);
+    match format {
+        LogFormat::Text => log
+            // No colour codes in a log file or the journal.
+            .with_ansi(std::io::stderr().is_terminal())
+            .init(),
+        // What an event says beside its message, each under its own name
+        // at the top of the object, where a collector finds it.
+        LogFormat::Json => log
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .init(),
+    }
+}
+
+async fn serve(cli: &Cli, args: &ServeArgs) -> Result<()> {
+    // The config file is read before the log starts, because it may say how
+    // the log is written. Reading it writes nothing to the log.
+    let config = match config_path(cli) {
+        Some(path) => Config::load(&path),
+        None => Ok(Config::default()),
+    };
+    let from_env = match env("HOMEBASE_LOG_FORMAT") {
+        Some(text) if !text.trim().is_empty() => Some(
+            text.parse::<LogFormat>()
+                .map_err(|why| anyhow!("HOMEBASE_LOG_FORMAT: {why}"))?,
+        ),
+        _ => None,
+    };
+    let format = args
+        .log_format
+        .or(from_env)
+        .or(config.as_ref().ok().and_then(|config| config.log_format))
+        .unwrap_or_default();
+    start_log(format);
+    match serving(cli, args, config).await {
+        // A collector that reads JSON is told of the failure in JSON.
+        Err(e) if format == LogFormat::Json => {
+            tracing::error!(error = format!("{e:#}"), "homebase stopped with an error");
+            Err(Logged.into())
+        }
+        result => result,
+    }
+}
+
+async fn serving(cli: &Cli, args: &ServeArgs, config: Result<Config>) -> Result<()> {
     // Everything the daemon creates (database, socket, key file) is private
     // to its user, whatever umask it was started with.
     // SAFETY: umask only changes this process's file-creation mask.
     unsafe { libc::umask(0o077) };
 
-    let mut config = match config_path(cli) {
-        Some(path) => Config::load(&path)?,
-        None => Config::default(),
-    };
+    let mut config = config?;
     if let Some(listen) = args.listen {
         config.listen = listen;
     }
@@ -2010,6 +2074,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Metrics => {
+            print!("{}", connect(cli)?.metrics().await?);
+            Ok(())
+        }
         Cmd::Audit { limit } => {
             let entries = connect(cli)?.audit(limit).await?;
             if cli.json {
@@ -2165,6 +2233,9 @@ async fn main() -> ExitCode {
                     );
                 }
                 return ExitCode::from(APPROVAL_NEEDED);
+            }
+            if e.is::<Logged>() {
+                return ExitCode::FAILURE;
             }
             eprintln!("error: {e:#}");
             let text = format!("{e:#}");

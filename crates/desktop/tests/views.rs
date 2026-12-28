@@ -85,6 +85,7 @@ fn request(seq: u64, provider: &str, status: u16, completed: bool) -> Event {
             }),
             rpc_method: None,
             rpc_name: None,
+            remote: None,
         }),
     }
 }

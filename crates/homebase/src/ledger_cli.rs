@@ -179,6 +179,7 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
                     when(r.ts),
                     s.provider.clone(),
                     s.client.clone(),
+                    s.remote.clone().unwrap_or_else(|| "-".to_owned()),
                     format::request(s),
                     if s.completed {
                         s.status.to_string()
@@ -192,7 +193,7 @@ pub async fn usage(cli: &Cli, args: UsageArgs) -> Result<()> {
             .collect();
         table(
             &[
-                "WHEN", "PROVIDER", "CLIENT", "REQUEST", "HTTP", "MODEL", "USAGE",
+                "WHEN", "PROVIDER", "CLIENT", "FROM", "REQUEST", "HTTP", "MODEL", "USAGE",
             ],
             &rows,
         );

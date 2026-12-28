@@ -103,6 +103,8 @@ fn base_command(dir: &Path) -> Command {
         "HOMEBASE_URL",
         "HOMEBASE_TOKEN",
         "HOMEBASE_MASTER_KEY_FILE",
+        "HOMEBASE_LOG",
+        "HOMEBASE_LOG_FORMAT",
         "NOTIFY_SOCKET",
         "WATCHDOG_USEC",
         "CREDENTIALS_DIRECTORY",
@@ -164,6 +166,107 @@ fn free_port() -> u16 {
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_writes_its_log_as_json_when_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let port = free_port();
+    let daemon = Daemon::start(dir, port, &[("HOMEBASE_LOG_FORMAT", "json")]);
+
+    // Something for the log to say: a request the gateway answers itself.
+    let answer = reqwest::get(format!("{}/nowhere/v1/models", daemon.url()))
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 404);
+    // The same thing is counted, and the command prints the count.
+    let page = ok(cli(dir, &["metrics"]));
+    assert!(
+        page.contains("homebase_own_answers_total{kind=\"unknown_provider\",status=\"404\"} 1\n"),
+        "{page}"
+    );
+
+    // A second gateway on the same socket fails to start, and says so as
+    // the log is written, once.
+    let second = base_command(dir)
+        .args(["serve", "--log-format", "json", "--state-dir"])
+        .arg(dir.join("other"))
+        .args(["--listen", "127.0.0.1:0", "--socket"])
+        .arg(Daemon::socket(dir))
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    let said = String::from_utf8(second.stderr).unwrap();
+    let lines: Vec<serde_json::Value> = said
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    let failure = lines.last().unwrap();
+    assert_eq!(failure["level"], "ERROR");
+    assert_eq!(failure["message"], "homebase stopped with an error");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("already serving"),
+        "{failure}"
+    );
+
+    // The command line wins over the environment, and a failure is then
+    // said in words, as it always was.
+    let third = base_command(dir)
+        .env("HOMEBASE_LOG_FORMAT", "json")
+        .args(["serve", "--log-format", "text", "--state-dir"])
+        .arg(dir.join("other"))
+        .args(["--listen", "127.0.0.1:0", "--socket"])
+        .arg(Daemon::socket(dir))
+        .output()
+        .unwrap();
+    assert!(!third.status.success());
+    let said = String::from_utf8(third.stderr).unwrap();
+    assert!(
+        said.starts_with("error: ") && said.contains("already serving"),
+        "{said}"
+    );
+    // A format that is not one is refused before anything starts.
+    let wrong = base_command(dir)
+        .env("HOMEBASE_LOG_FORMAT", "xml")
+        .args(["serve", "--state-dir"])
+        .arg(dir.join("other"))
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("use text or json"),
+        "{}",
+        String::from_utf8_lossy(&wrong.stderr)
+    );
+
+    let log = daemon.log();
+    assert!(daemon.stop().success());
+    // Every line is one JSON object, with what it says at the top.
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect();
+    let line = |message: &str| {
+        lines
+            .iter()
+            .find(|line| line["message"] == message)
+            .unwrap_or_else(|| panic!("no line says {message:?} in:\n{log}"))
+    };
+    let serving = line("homebase is serving");
+    assert_eq!(serving["level"], "INFO");
+    assert_eq!(serving["target"], "homebase");
+    assert!(serving["timestamp"].is_string());
+    assert_eq!(serving["listen"], format!("127.0.0.1:{port}"));
+    assert_eq!(serving["providers"], 0);
+    let refused = line("answered without a provider");
+    assert_eq!(refused["kind"], "unknown_provider");
+    assert_eq!(refused["status"], 404);
+    assert_eq!(refused["asked"], "nowhere");
+    assert_eq!(refused["remote"], "127.0.0.1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
