@@ -256,9 +256,10 @@ async fn a_key_limited_to_some_models_has_its_requests_read_first() {
         .await
         .unwrap();
     assert_eq!(outcome(packed).await, refused(403, "scope_not_enforceable"));
-    // Nor is a session whose messages name the model as they go.
+    // Nor is a WebSocket session at an address where the gateway cannot
+    // read which model it is for. (`tests/sessions.rs` has the ones it can.)
     let socket = http
-        .get(format!("{url}/m/realtime?model=model-a"))
+        .get(format!("{url}/m/realtime/calls?model=model-a"))
         .bearer_auth(&limited)
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")

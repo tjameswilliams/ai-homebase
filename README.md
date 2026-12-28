@@ -53,7 +53,7 @@ Version 0.1. It runs on Linux and macOS.
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
-| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server. Not yet released | |
+| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -856,11 +856,40 @@ forwarding it. For those requests:
   JSON body or the `model` field of a multipart form, and that model must be
   allowed. A top-level `models` list, which some providers read as models to
   fall back on, is held to the same rules.
-- What the gateway cannot judge it refuses: a WebSocket connection, a
-  compressed request body, a body of any other kind, a provider's custom
-  (raw) API, and any request that names no model, such as a batch. Listing
-  the provider's models, and fetching or cancelling a stored response, are
-  let through.
+- What the gateway cannot judge it refuses: a compressed request body, a
+  body of any other kind, a provider's custom (raw) API, a WebSocket
+  session at an address other than the two below, and any request that
+  names no model, such as a batch. Listing the provider's models, and
+  fetching or cancelling a stored response, are let through.
+
+#### WebSocket sessions
+
+Over a WebSocket the model is named by the client as the session goes, so
+for such a key the gateway reads what the client sends in the session too.
+Each message is held until it is whole (up to 64 MiB), read, and sent on as
+the same bytes; what the provider sends back is relayed as ever. Two kinds
+of session can be read, on the OpenAI format:
+
+- **Realtime** (`/v1/realtime?model=...`). The address has to name the
+  session's model, once and plainly, and the key has to be allowed it. In
+  the session, every string under a member called `model`, anywhere in a
+  message, has to be an allowed model as well. That is where a client names
+  the model that transcribes what the session hears, so a key that is to
+  use transcription needs that model too.
+- **Responses** (`/v1/responses` as a WebSocket). Every message asks for a
+  response, and is held to the rule a request to that address is: exactly
+  one top-level `model`, which is allowed. A message that leaves the model
+  to an earlier response or a stored prompt is not sent.
+
+A message that breaks the rule ends the session, and nothing of it reaches
+the provider. The client is sent an `error` event in the API's own shape,
+with the name of the refusal as its `code`, and the session is closed with
+status 1008 and that name as the reason (1009 for a message that is too
+large). A message that is not text, or not a JSON object, ends it the same
+way. So that messages arrive as they were written, the gateway does not
+pass on the client's offer to compress them (`permessage-deflate`) for
+these sessions; a session of any other key is relayed unread, offer and
+all.
 
 | Refused with | Status | Meaning |
 |---|---|---|
@@ -868,7 +897,7 @@ forwarding it. For those requests:
 | `provider_not_granted` | 403 | no rule names this provider; a provider that does not exist reads the same to such a key |
 | `model_not_granted` | 403 | the provider is allowed, this model is not |
 | `model_not_named` | 403 | the request names no model, or more than one, where the gateway can read it |
-| `scope_not_enforceable` | 403 | the model cannot be known for a request of this kind |
+| `scope_not_enforceable` | 403 | the model cannot be known for a request, or a WebSocket session, of this kind |
 | `limit_not_enforceable` | 403 | what the request uses cannot be read, and a limit on tokens or cost covers it |
 | `usage_not_requested` | 400 | a streamed request that would not say what it used, under such a limit |
 | `rate_limited`, `limit_reached` | 429 | a limit is used up; `Retry-After` says for how long |
@@ -936,10 +965,16 @@ than lose count:
 - **A limit for some models** (`--for <provider>/<model>`) makes the gateway
   read every request the key sends to that provider, to find the model,
   as for a key that [may use only some models](#limiting-a-key): a request
-  there has to name its model, and a WebSocket session is refused.
-- **A WebSocket session** under a limit on tokens or cost is checked when
-  it opens and counted when it closes, so a long session can pass the
-  limit by all that it uses.
+  there has to name its model, and so does a
+  [WebSocket session](#websocket-sessions).
+- **A WebSocket session** is checked when it opens, and what it used is
+  counted when it closes, so a long session can pass a limit on tokens or
+  cost by all that it uses. It is one request. Where the gateway reads the
+  session, for a key whose model matters, it does better: what each model
+  used is counted under the limits on that model, and in a Responses
+  session each message is a request, checked and counted as it is read
+  (opening the session is not one more). A message that finds a limit
+  used up ends the session with `rate_limited` or `limit_reached`.
 - **An answer that could not be counted** (it carried no usage the gateway
   could read, or nothing prices it in the limit's currency) has already
   been given. `homebase client limits` shows how many there were in the
@@ -1387,6 +1422,7 @@ across a restart.
 | `crates/homebase/src/scope.rs`, `admit.rs` | what a client key may reach, and the reading of a request before it is forwarded for a key whose rules or limits need it |
 | `crates/homebase/src/limits.rs` | limits on what a client key may use, and the counts kept under them |
 | `crates/homebase/src/tools.rs` | the reading of a message to a proxied MCP server, for a client key granted only some of the server's tools |
+| `crates/homebase/src/gate.rs` | the reading of what a client sends over a WebSocket, for a client key whose model matters |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |

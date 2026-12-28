@@ -16,6 +16,7 @@ pub mod config;
 pub mod crypto;
 pub mod events;
 mod form;
+mod gate;
 pub mod gateway;
 mod ledger;
 pub mod lifecycle;

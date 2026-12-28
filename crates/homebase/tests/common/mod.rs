@@ -73,6 +73,7 @@ pub async fn spawn_mock() -> Mock {
         .route("/o/realtime", get(ws_echo))
         .route("/rt/realtime", get(realtime))
         .route("/rt/realtime/other", get(other_session))
+        .route("/rt/responses", get(responses_session))
         .route("/quiet", any(quiet_then_speaks))
         .route("/m/models", get(model_listing))
         .route("/m/balance", get(balance))
@@ -455,7 +456,9 @@ pub fn rt_audio() -> String {
 }
 
 /// A session in the shape of the Realtime API: it answers `respond` with
-/// audio and the response's usage, and `listen` with a transcription.
+/// audio and the response's usage, and `listen` with a transcription. The
+/// API's own words for the two, `response.create` and
+/// `input_audio_buffer.commit`, do the same.
 pub async fn realtime(ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(|mut socket| async move {
         let text = |text: &str| Message::Text(text.into());
@@ -466,19 +469,76 @@ pub async fn realtime(ws: WebSocketUpgrade) -> Response {
                     return;
                 }
             }
-            match socket.recv().await {
-                Some(Ok(Message::Text(asked))) if asked.as_str() == "respond" => {
+            let asked = match socket.recv().await {
+                Some(Ok(Message::Text(asked))) => asked,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => continue,
+            };
+            let event = serde_json::from_str::<serde_json::Value>(asked.as_str()).ok();
+            let event = event.as_ref().and_then(|event| event["type"].as_str());
+            match event.unwrap_or(asked.as_str()) {
+                "respond" | "response.create" => {
                     waiting = vec![
                         text(&rt_audio()),
                         Message::Binary(vec![0x7b; 3000].into()),
                         text(RT_DONE),
                     ];
                 }
-                Some(Ok(Message::Text(asked))) if asked.as_str() == "listen" => {
-                    waiting = vec![text(RT_HEARD)];
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                "listen" | "input_audio_buffer.commit" => waiting = vec![text(RT_HEARD)],
+                _ => {}
+            }
+        }
+    })
+}
+
+/// A session in the shape of the Responses API's WebSocket mode. It says
+/// first which extensions it was offered, and answers every message: one
+/// that names a model with a response by that model that used 15 tokens,
+/// any other with a word that it was heard. `heard` counts the messages
+/// that reached it.
+pub async fn responses_session(headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let offered = headers
+        .get("sec-websocket-extensions")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    ws.on_upgrade(move |mut socket| async move {
+        let opened = serde_json::json!({"type": "mock.opened", "extensions": offered});
+        if socket
+            .send(Message::Text(opened.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut heard = 0;
+        while let Some(Ok(message)) = socket.recv().await {
+            let asked = match message {
+                Message::Text(asked) => asked,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            heard += 1;
+            let asked = serde_json::from_str::<serde_json::Value>(asked.as_str()).ok();
+            let said = match asked.as_ref().and_then(|asked| asked["model"].as_str()) {
+                Some(model) => serde_json::json!({
+                    "type": "response.completed",
+                    "heard": heard,
+                    "response": {
+                        "id": format!("resp_{heard}"),
+                        "model": model,
+                        "status": "completed",
+                        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                    },
+                }),
+                None => serde_json::json!({"type": "mock.heard", "heard": heard}),
+            };
+            if socket
+                .send(Message::Text(said.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
             }
         }
     })

@@ -564,8 +564,9 @@ async fn a_limit_on_some_models_reads_which_model_a_request_is_for() {
         .await,
         refused(403, "model_not_named")
     );
+    // A WebSocket session where the gateway cannot read the model, too.
     let socket = http
-        .get(format!("{url}/m/realtime?model=model-b"))
+        .get(format!("{url}/m/realtime/calls?model=model-b"))
         .bearer_auth(&secret)
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")

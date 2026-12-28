@@ -18,11 +18,12 @@
 
 use axum::body::Body;
 use bytes::Bytes;
-use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use serde::Deserialize;
 
 use crate::form::{Kind, kind, model_field};
+use crate::gate::Mode;
 use crate::proxy::{gateway_error, is_upgrade};
 use crate::route::SurfaceKind;
 use crate::scope::{Pattern, allows};
@@ -88,6 +89,9 @@ pub(crate) struct Admitted {
     /// The models the request names, where that was read: the one it is
     /// for, then any it may fall back on.
     pub models: Vec<String>,
+    /// For a request that opens a WebSocket session whose messages have to
+    /// be read as the client sends them: which kind of session it is.
+    pub session: Option<Mode>,
 }
 
 /// Why a request was not let through.
@@ -123,7 +127,7 @@ impl Refusal {
         }
     }
 
-    fn status(&self) -> StatusCode {
+    pub(crate) fn status(&self) -> StatusCode {
         match self {
             Refusal::NotGranted(_)
             | Refusal::NotNamed(_)
@@ -134,7 +138,7 @@ impl Refusal {
         }
     }
 
-    fn message(&self, check: &Check<'_>) -> String {
+    pub(crate) fn message(&self, check: &Check<'_>) -> String {
         let how = check.how();
         match self {
             Refusal::NotGranted(model) => format!(
@@ -373,7 +377,13 @@ pub(crate) async fn admit(
     tail: &str,
     req: Request<Body>,
 ) -> Result<Admitted, Refusal> {
-    let unread = |req, models| Ok(Admitted { req, models });
+    let unread = |req, models| {
+        Ok(Admitted {
+            req,
+            models,
+            session: None,
+        })
+    };
     // A raw surface forwards an API the gateway knows nothing about.
     if !matches!(surface, SurfaceKind::OpenAi | SurfaceKind::Anthropic) {
         if check.reads_model() {
@@ -388,16 +398,20 @@ pub(crate) async fn admit(
         }
         return unread(req, Vec::new());
     }
-    // Over a WebSocket the model is named, or changed, in messages the
-    // gateway relays without reading what the client sends. What a session
-    // used is read from the provider's side, and counted when it ends.
+    // Over a WebSocket the model is named, or can be, in the messages the
+    // client sends. For a key whose model matters they are read as they
+    // pass, by `gate`; what a session used is read from the provider's
+    // side either way, and counted when it ends.
     if is_upgrade(req.headers()) {
-        if check.reads_model() {
-            return Err(Refusal::NotEnforceable(
-                "the gateway cannot tell which model each message of a WebSocket session is for",
-            ));
+        if !check.reads_model() {
+            return unread(req, Vec::new());
         }
-        return unread(req, Vec::new());
+        let (models, session) = session(check, surface, tail, &req)?;
+        return Ok(Admitted {
+            req,
+            models,
+            session: Some(session),
+        });
     }
     match needs(req.method(), tail) {
         Ok(Needs::Nothing) => return unread(req, Vec::new()),
@@ -450,7 +464,68 @@ pub(crate) async fn admit(
     Ok(Admitted {
         req: Request::from_parts(parts, Body::from(bytes)),
         models,
+        session: None,
     })
+}
+
+/// What kind of WebSocket session a request opens, and the model its
+/// address names, for a key whose model matters. The two kinds the gateway
+/// can read are told apart by their address; any other is refused.
+fn session(
+    check: &Check<'_>,
+    surface: SurfaceKind,
+    tail: &str,
+    req: &Request<Body>,
+) -> Result<(Vec<String>, Mode), Refusal> {
+    const UNKNOWN: Refusal = Refusal::NotEnforceable(
+        "the gateway cannot tell which model each message of a WebSocket session at this address is for",
+    );
+    let websocket = req
+        .headers()
+        .get(UPGRADE)
+        .is_some_and(|protocol| protocol.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    if surface != SurfaceKind::OpenAi || !websocket || req.method() != Method::GET {
+        return Err(UNKNOWN);
+    }
+    match below_version(tail) {
+        // Each message names its own model.
+        "responses" => Ok((Vec::new(), Mode::Responses)),
+        // The session's model is in the address.
+        "realtime" => {
+            let model = model_in_query(req.uri().query().unwrap_or(""))?;
+            if let Models::Allowed(patterns) = check.models
+                && !allows(patterns, model)
+            {
+                return Err(Refusal::NotGranted(model.to_owned()));
+            }
+            Ok((vec![model.to_owned()], Mode::Realtime))
+        }
+        _ => Err(UNKNOWN),
+    }
+}
+
+/// The one model a query names, as `?model=` does for a Realtime session.
+/// A query the gateway might read differently from the provider is not
+/// read at all: one with an escaped name, or more than one model.
+fn model_in_query(query: &str) -> Result<&str, Refusal> {
+    const UNREAD: Refusal =
+        Refusal::NotNamed("the address must name exactly one model, plainly, as ?model= does");
+    let mut found = None;
+    for pair in query.split(['&', ';']) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name.contains(['%', '+']) {
+            return Err(UNREAD);
+        }
+        if !name.eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._:@/-".contains(c);
+        if name != "model" || found.is_some() || value.is_empty() || !value.chars().all(plain) {
+            return Err(UNREAD);
+        }
+        found = Some(value);
+    }
+    found.ok_or(UNREAD)
 }
 
 #[cfg(test)]
@@ -845,6 +920,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, sent.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_websocket_session_is_opened_where_its_model_can_be_read() {
+        let scope = rules(&["openai/gpt-5*", "openai/gpt-realtime"]);
+        let check = Check::allowed(patterns(&scope));
+        let open = |surface, method: Method, protocol: &'static str, uri: &'static str| async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(http::header::CONNECTION, "Upgrade")
+                .header(UPGRADE, protocol)
+                .body(Body::empty())
+                .unwrap();
+            let tail = uri
+                .split('?')
+                .next()
+                .unwrap()
+                .trim_start_matches("/openai/");
+            admit(&check, surface, tail, req)
+                .await
+                .map(|admitted| (admitted.models, admitted.session))
+        };
+        let get = |uri| open(SurfaceKind::OpenAi, Method::GET, "websocket", uri);
+
+        assert_eq!(
+            get("/openai/v1/realtime?model=gpt-realtime").await,
+            Ok((vec!["gpt-realtime".to_owned()], Some(Mode::Realtime)))
+        );
+        assert_eq!(
+            get("/openai/v1/realtime?intent=x&model=gpt-realtime&a=b").await,
+            Ok((vec!["gpt-realtime".to_owned()], Some(Mode::Realtime)))
+        );
+        assert_eq!(
+            get("/openai/v1/responses").await,
+            Ok((Vec::new(), Some(Mode::Responses)))
+        );
+        assert_eq!(
+            get("/openai/v1/realtime?model=gpt-4o-realtime").await,
+            Err(Refusal::NotGranted("gpt-4o-realtime".to_owned()))
+        );
+        // A query the provider might read another way is not read.
+        for unread in [
+            "/openai/v1/realtime",
+            "/openai/v1/realtime?intent=transcription",
+            "/openai/v1/realtime?model=",
+            "/openai/v1/realtime?model=gpt-realtime&model=gpt-4o-realtime",
+            "/openai/v1/realtime?model=gpt-realtime;model=gpt-4o-realtime",
+            "/openai/v1/realtime?model=gpt-realtime&mod%65l=gpt-4o-realtime",
+            "/openai/v1/realtime?model=gpt-realtime&Model=gpt-4o-realtime",
+            "/openai/v1/realtime?model=gpt%2Drealtime",
+            "/openai/v1/realtime?model=gpt-realtime+x",
+        ] {
+            assert!(
+                matches!(get(unread).await, Err(Refusal::NotNamed(_))),
+                "{unread}"
+            );
+        }
+        // Nor a session at an address the gateway does not know, in another
+        // protocol, or on a format that has none.
+        assert!(matches!(
+            get("/openai/v1/realtime/calls?model=gpt-realtime").await,
+            Err(Refusal::NotEnforceable(_))
+        ));
+        assert!(matches!(
+            open(
+                SurfaceKind::OpenAi,
+                Method::GET,
+                "h2c",
+                "/openai/v1/responses"
+            )
+            .await,
+            Err(Refusal::NotEnforceable(_))
+        ));
+        assert!(matches!(
+            open(
+                SurfaceKind::OpenAi,
+                Method::POST,
+                "websocket",
+                "/openai/v1/responses"
+            )
+            .await,
+            Err(Refusal::NotEnforceable(_))
+        ));
+        assert!(matches!(
+            open(
+                SurfaceKind::Anthropic,
+                Method::GET,
+                "websocket",
+                "/openai/v1/responses"
+            )
+            .await,
+            Err(Refusal::NotEnforceable(_))
+        ));
+
+        // A key whose model does not matter opens any session, unread.
+        let nothing = Check {
+            models: Models::Any,
+            usage: true,
+        };
+        let req = Request::builder()
+            .uri("/openai/v1/realtime")
+            .header(http::header::CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        let admitted = admit(&nothing, SurfaceKind::OpenAi, "v1/realtime", req)
+            .await
+            .unwrap();
+        assert_eq!(admitted.session, None);
     }
 
     #[tokio::test]

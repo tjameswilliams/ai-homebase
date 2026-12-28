@@ -220,6 +220,48 @@ pub struct Charge {
     limits: Vec<Arc<Limit>>,
 }
 
+impl Charge {
+    /// The limits on tokens and money, of `limits`, that cover what
+    /// `model` used at `provider`: what one model's part of a WebSocket
+    /// session is counted under when the session ends.
+    pub fn of(limits: &[Arc<Limit>], provider: &str, model: Option<&str>) -> Option<Charge> {
+        let limits: Vec<Arc<Limit>> = limits
+            .iter()
+            .filter(|limit| limit.metric != LimitMetric::Requests)
+            .filter(|limit| limit.rule.covers(provider, model))
+            .cloned()
+            .collect();
+        (!limits.is_empty()).then_some(Charge { limits })
+    }
+}
+
+/// The limit of `covering` that is used up at `now` and starts again
+/// last, which says when to come back.
+fn used_up(
+    counted: &mut HashMap<Arc<str>, Counter>,
+    covering: &[&Arc<Limit>],
+    now: i64,
+) -> Option<Over> {
+    let mut over: Option<Over> = None;
+    for limit in covering {
+        let counter = counted
+            .entry(limit.id.clone())
+            .or_insert_with(|| Counter::new(limit, now));
+        counter.roll(now);
+        if counter.used >= limit.amount {
+            let resets_at = period_end(limit.period, counter.starts_at);
+            if over.as_ref().is_none_or(|o| resets_at > o.resets_at) {
+                over = Some(Over {
+                    limit: (*limit).clone(),
+                    resets_at,
+                    now,
+                });
+            }
+        }
+    }
+    over
+}
+
 /// What an ended request used, as far as it is known.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Measured {
@@ -258,13 +300,17 @@ impl Over {
         (self.resets_at - self.now).max(1)
     }
 
-    pub fn answer(&self) -> Response<Body> {
-        let message = format!(
+    /// The refusal in words.
+    pub fn message(&self) -> String {
+        format!(
             "this client key has reached its limit of {}; the count starts again in {} seconds",
             self.limit.in_words(),
             self.retry_after()
-        );
-        let mut answer = gateway_error(StatusCode::TOO_MANY_REQUESTS, self.kind(), &message);
+        )
+    }
+
+    pub fn answer(&self) -> Response<Body> {
+        let mut answer = gateway_error(StatusCode::TOO_MANY_REQUESTS, self.kind(), &self.message());
         answer
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(self.retry_after()));
@@ -362,25 +408,7 @@ impl Counters {
             return Ok(None);
         }
         let mut counted = self.lock();
-        let mut over: Option<Over> = None;
-        for limit in &covering {
-            let counter = counted
-                .entry(limit.id.clone())
-                .or_insert_with(|| Counter::new(limit, now));
-            counter.roll(now);
-            if counter.used >= limit.amount {
-                let resets_at = period_end(limit.period, counter.starts_at);
-                // The one that starts again last says when to come back.
-                if over.as_ref().is_none_or(|o| resets_at > o.resets_at) {
-                    over = Some(Over {
-                        limit: (*limit).clone(),
-                        resets_at,
-                        now,
-                    });
-                }
-            }
-        }
-        if let Some(over) = over {
+        if let Some(over) = used_up(&mut counted, &covering, now) {
             return Err(over);
         }
         for limit in &covering {
@@ -396,6 +424,26 @@ impl Counters {
             .cloned()
             .collect();
         Ok((!later.is_empty()).then(|| Arc::new(Charge { limits: later })))
+    }
+
+    /// Say whether a request to `provider` could be let through, without
+    /// counting one. A WebSocket session whose messages are each counted as
+    /// they are read is opened on this.
+    pub fn check(
+        &self,
+        limits: &[Arc<Limit>],
+        provider: &str,
+        models: &[String],
+        now: i64,
+    ) -> Result<(), Over> {
+        let covering: Vec<&Arc<Limit>> = limits
+            .iter()
+            .filter(|limit| limit.covers(provider, models))
+            .collect();
+        match used_up(&mut self.lock(), &covering, now) {
+            Some(over) => Err(over),
+            None => Ok(()),
+        }
     }
 
     /// Count what an ended request used under the limits it was let

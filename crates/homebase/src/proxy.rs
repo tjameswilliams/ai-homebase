@@ -9,7 +9,8 @@ use axum::body::Body;
 use axum::extract::State;
 use homebase_api::RequestSummary;
 use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SEC_WEBSOCKET_EXTENSIONS,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
@@ -19,8 +20,9 @@ use crate::admit;
 use crate::asked::{self, Endpoint, Watched};
 use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
+use crate::gate::{self, Gate};
 use crate::gateway::{Gateway, ProviderEntry, Snapshot};
-use crate::limits::{self, Charge};
+use crate::limits::{self, Charge, Limit};
 use crate::mcp;
 use crate::route::{self, Route, RouteError, SurfaceKind};
 use crate::rpc;
@@ -233,6 +235,15 @@ fn upstream_headers(mut headers: HeaderMap, upgrade: Option<HeaderValue>) -> Hea
         headers.insert(UPGRADE, protocol);
     }
     headers
+}
+
+/// The limits one model's part of a session is counted under.
+fn session_charge(
+    limits: &[Arc<Limit>],
+    provider: &str,
+    model: Option<&str>,
+) -> Option<Arc<Charge>> {
+    Charge::of(limits, provider, model).map(Arc::new)
 }
 
 /// The part of `path` after `/v1/`, if it is under the all-providers address.
@@ -659,11 +670,13 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         usage: asks.usage,
     };
     let mut named = Vec::new();
+    let mut session = None;
     if check.applies() {
         match admit::admit(&check, surface_kind, &log_path[1..], req).await {
             Ok(admitted) => {
                 req = admitted.req;
                 named = admitted.models;
+                session = admitted.session;
             }
             Err(refusal) => {
                 if let admit::Refusal::NotGranted(model) = &refusal {
@@ -679,16 +692,59 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     }
     // Then the limits themselves. A request that is let through is counted
     // under those on requests now, and under the others when it has ended.
-    let charge = match gateway
-        .limits
-        .admit(limits, &provider_name, &named, crate::store::now())
-    {
+    let now = crate::store::now();
+    let let_through = match session {
+        // A Responses session asks for a response in each message, and each
+        // is counted as it is read: opening the session is not one more.
+        Some(gate::Mode::Responses) => gateway
+            .limits
+            .check(limits, &provider_name, &named, now)
+            .map(|()| None),
+        _ => gateway.limits.admit(limits, &provider_name, &named, now),
+    };
+    let charge = match let_through {
         Ok(charge) => charge,
         Err(over) => {
             gateway.note_limit_reached(&client_name, &over);
             return over.answer();
         }
     };
+    // What the client sends in a session that was opened on those terms is
+    // read as it passes, and held to them.
+    let read = session.map(|mode| {
+        let models = match check.models {
+            admit::Models::Allowed(patterns) => gate::Held::Allowed(patterns.to_vec()),
+            admit::Models::Named | admit::Models::Any => gate::Held::Named,
+        };
+        let limits = limits.to_vec();
+        let count = {
+            let (gateway, limits) = (gateway.clone(), limits.clone());
+            let (provider, client) = (provider_name.clone(), client_name.clone());
+            move |model: &str| {
+                let model = [model.to_owned()];
+                gateway
+                    .limits
+                    .admit(&limits, &provider, &model, crate::store::now())
+                    .map(drop)
+                    .map_err(|over| {
+                        gateway.note_limit_reached(&client, &over);
+                        gate::Stop {
+                            kind: over.kind(),
+                            status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                            message: over.message(),
+                            model: None,
+                        }
+                    })
+            }
+        };
+        let rules = gate::Rules {
+            mode,
+            models,
+            usage: check.usage,
+            count: Box::new(count),
+        };
+        (rules, limits, named.first().cloned())
+    });
 
     let upgrade = is_upgrade(req.headers())
         .then(|| req.headers().get(UPGRADE).cloned())
@@ -700,6 +756,11 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         .and_then(|endpoint| asked::reader(endpoint, &parts.headers))
         .map(|reader| Arc::new(Mutex::new(reader)));
     let mut headers = upstream_headers(parts.headers, upgrade.clone());
+    // Messages that are read have to arrive as they were written, so the
+    // client's offer to compress them is not passed on.
+    if read.is_some() {
+        headers.remove(SEC_WEBSOCKET_EXTENSIONS);
+    }
     if let Err(e) = attach_credential(&mut headers, &entry, &route) {
         let kind = match e {
             CredentialError::OriginNotBound => "key_not_bound_to_origin",
@@ -759,8 +820,27 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
 
     // Protocol upgrade accepted: hand both sockets to a byte-for-byte relay.
     if let (Some(client_upgrade), StatusCode::SWITCHING_PROTOCOLS) = (client_upgrade, status) {
+        if read.is_some()
+            && upstream_resp
+                .headers()
+                .contains_key(SEC_WEBSOCKET_EXTENSIONS)
+        {
+            tracing::warn!(provider = %provider_name, "the provider turned on a WebSocket extension nobody offered");
+            summary.ms = started.elapsed().as_millis() as u64;
+            gateway.finished(summary, charge.as_deref());
+            return gateway_error(
+                StatusCode::BAD_GATEWAY,
+                "scope_not_enforceable",
+                "the provider turned on a WebSocket extension the gateway did not offer, so it cannot read which model each message of the session is for",
+            );
+        }
         let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
         let relay_gateway = gateway.clone();
+        let (rules, session_limits, session_model) = match read {
+            Some((rules, limits, model)) => (Some(rules), Some(limits), model),
+            None => (None, None, None),
+        };
+        let relay_client = client_name.clone();
         // Read what the session used from what the provider sends, when it
         // is of a kind that says.
         let reader = upgrade.as_ref().and_then(|protocol| {
@@ -780,10 +860,22 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
                     return;
                 }
             };
-            let mut client_io = TokioIo::new(client_io);
+            let mut client_io = Gate::new(TokioIo::new(client_io), rules);
             let mut upstream_io = Tapped::new(TokioIo::new(upstream_io), reader);
             let outcome = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
             summary.ms = started.elapsed().as_millis() as u64;
+            // A session the gateway ended: say why, where it can be said.
+            if let Some(stop) = client_io.stopped().cloned() {
+                tracing::info!(provider = %summary.provider, kind = stop.kind, "ended a WebSocket session");
+                if let Some(model) = &stop.model {
+                    relay_gateway.note_refused_request(
+                        &relay_client,
+                        &summary.provider,
+                        &format!("the client key may not use the model {model:?}"),
+                    );
+                }
+                client_io.tell().await;
+            }
             match outcome {
                 Ok((up, down)) => {
                     tracing::info!(provider = %summary.provider, bytes_up = up, bytes_down = down, ms = summary.ms, "upgraded connection closed");
@@ -799,16 +891,33 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
             // another model used in it.
             let mut used = upstream_io.finish().into_iter();
             summary.usage = used.next();
-            relay_gateway.finished(summary.clone(), charge.as_deref());
+            // A session whose messages were read is counted model by model,
+            // each part under the limits that cover its own model; any
+            // other under the limits it was opened under.
+            let counted_under = |summary: &RequestSummary| match &session_limits {
+                Some(limits) => {
+                    let model = summary
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.model.as_deref());
+                    session_charge(
+                        limits,
+                        &summary.provider,
+                        model.or(session_model.as_deref()),
+                    )
+                }
+                None => charge.clone(),
+            };
+            let under = counted_under(&summary);
+            relay_gateway.finished(summary.clone(), under.as_deref());
             for usage in used {
-                relay_gateway.finished(
-                    RequestSummary {
-                        bytes: 0,
-                        usage: Some(usage),
-                        ..summary.clone()
-                    },
-                    charge.as_deref(),
-                );
+                let part = RequestSummary {
+                    bytes: 0,
+                    usage: Some(usage),
+                    ..summary.clone()
+                };
+                let under = counted_under(&part);
+                relay_gateway.finished(part, under.as_deref());
             }
         });
 
