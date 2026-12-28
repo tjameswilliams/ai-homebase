@@ -54,8 +54,8 @@ Version 0.1. It runs on Linux and macOS.
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
 | Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
-| The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Not yet released | |
-| A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Not yet released | |
+| The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Since 0.8.0 | |
+| A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Since 0.8.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
