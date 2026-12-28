@@ -109,6 +109,15 @@ fn base_command(dir: &Path) -> Command {
         "AWS_PROFILE",
         "AWS_ENDPOINT_URL",
         "AWS_ENDPOINT_URL_KMS",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
         "NOTIFY_SOCKET",
         "WATCHDOG_USEC",
         "CREDENTIALS_DIRECTORY",
@@ -1795,4 +1804,674 @@ async fn mcp_servers_and_grants_from_the_command_line() {
     assert_eq!(call(key).await.unwrap().status(), 403);
     assert!(row(&ok(cli(dir, &["client", "list"])), "agent").ends_with('-'));
     drop(daemon);
+}
+
+/// A stand-in for Bedrock's runtime that checks the signature of every
+/// request for itself: it works the signature out again from the request
+/// as it arrived, with its own few lines and not with the crate the
+/// gateway signs with, and refuses what does not match, as AWS does.
+#[derive(Clone)]
+struct Bedrock {
+    access_key: &'static str,
+    secret: &'static str,
+    token: Option<&'static str>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Signed>>>,
+}
+
+/// One request as the stand-in received it.
+#[derive(Clone, Debug)]
+struct Signed {
+    method: String,
+    path: String,
+    /// The headers the signature covers, or why it was refused.
+    verdict: Result<String, String>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Signed {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+mod sigv4_by_hand {
+    use aws_lc_rs::{digest, hmac};
+
+    pub fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(digest::digest(&digest::SHA256, data))
+    }
+
+    fn mac(key: &[u8], data: &str) -> Vec<u8> {
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
+            .as_ref()
+            .to_vec()
+    }
+
+    /// Percent-encode everything but the unreserved characters.
+    fn encode(text: &[u8]) -> String {
+        let mut out = String::new();
+        for &byte in text {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%' && at + 2 < bytes.len() {
+                let pair = std::str::from_utf8(&bytes[at + 1..at + 3]).unwrap();
+                out.push(u8::from_str_radix(pair, 16).unwrap());
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// The signature a request should carry, by the published steps: a
+    /// path whose every segment is encoded once more than it was sent, a
+    /// query in order, the named headers, and the body's hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expected(
+        secret: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        header: &dyn Fn(&str) -> Option<String>,
+        signed_headers: &str,
+        scope: &str,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let canonical_path = path
+            .split('/')
+            .map(|segment| encode(segment.as_bytes()))
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut pairs: Vec<(String, String)> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (encode(&decode(name)), encode(&decode(value)))
+            })
+            .collect();
+        pairs.sort();
+        let canonical_query = pairs
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let mut canonical_headers = String::new();
+        for name in signed_headers.split(';') {
+            let value = header(name).ok_or(format!("the signed header {name} did not arrive"))?;
+            canonical_headers.push_str(&format!("{name}:{}\n", value.trim()));
+        }
+        let request = format!(
+            "{method}\n{canonical_path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{}",
+            sha256_hex(body)
+        );
+        let date = header("x-amz-date").ok_or("no x-amz-date")?;
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+            sha256_hex(request.as_bytes())
+        );
+        let mut key = format!("AWS4{secret}").into_bytes();
+        for part in scope.split('/') {
+            key = mac(&key, part);
+        }
+        Ok(hex::encode(mac(&key, &to_sign)))
+    }
+}
+
+impl Bedrock {
+    fn new(access_key: &'static str, secret: &'static str, token: Option<&'static str>) -> Self {
+        Self {
+            access_key,
+            secret,
+            token,
+            seen: Default::default(),
+        }
+    }
+
+    fn seen(&self) -> Vec<Signed> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// What arrived since the last look, which empties it.
+    fn take(&self) -> Vec<Signed> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+
+    fn judge(&self, method: &str, uri: &axum::http::Uri, got: &Signed) -> Result<String, String> {
+        let authorization = got.header("authorization").ok_or("no Authorization")?;
+        let rest = authorization
+            .strip_prefix("AWS4-HMAC-SHA256 ")
+            .ok_or("Authorization is not an AWS signature")?;
+        let mut credential = None;
+        let mut signed_headers = None;
+        let mut signature = None;
+        for part in rest.split(", ") {
+            match part.split_once('=') {
+                Some(("Credential", value)) => credential = Some(value),
+                Some(("SignedHeaders", value)) => signed_headers = Some(value),
+                Some(("Signature", value)) => signature = Some(value),
+                _ => return Err(format!("unknown part of the signature: {part}")),
+            }
+        }
+        let (credential, signed_headers, signature) = (
+            credential.ok_or("no Credential")?,
+            signed_headers.ok_or("no SignedHeaders")?,
+            signature.ok_or("no Signature")?,
+        );
+        let (access_key, scope) = credential.split_once('/').ok_or("no scope")?;
+        if access_key != self.access_key {
+            return Err(format!("unknown access key {access_key}"));
+        }
+        let date = got.header("x-amz-date").ok_or("no x-amz-date")?;
+        if scope != format!("{}/us-east-1/bedrock/aws4_request", &date[..8]) {
+            return Err(format!("signed for {scope}"));
+        }
+        let covered: Vec<&str> = signed_headers.split(';').collect();
+        for needed in ["host", "x-amz-date"] {
+            if !covered.contains(&needed) {
+                return Err(format!("{needed} is not covered by the signature"));
+            }
+        }
+        match (self.token, got.header("x-amz-security-token")) {
+            (Some(token), Some(sent)) if token == sent => {
+                if !covered.contains(&"x-amz-security-token") {
+                    return Err("the session token is not covered by the signature".into());
+                }
+            }
+            (None, None) => {}
+            _ => return Err("the session token is not the one of these credentials".into()),
+        }
+        // Every x-amz- header has to be covered.
+        for (name, _) in &got.headers {
+            if name.starts_with("x-amz-") && !covered.contains(&name.as_str()) {
+                return Err(format!("{name} is not covered by the signature"));
+            }
+        }
+        let expected = sigv4_by_hand::expected(
+            self.secret,
+            method,
+            uri.path(),
+            uri.query().unwrap_or(""),
+            &|name| {
+                let values: Vec<&str> = got
+                    .headers
+                    .iter()
+                    .filter(|(known, _)| known == name)
+                    .map(|(_, value)| value.as_str())
+                    .collect();
+                (!values.is_empty()).then(|| values.join(","))
+            },
+            signed_headers,
+            scope,
+            &got.body,
+        )?;
+        if expected != signature {
+            return Err("the signature does not match the request that arrived".into());
+        }
+        Ok(signed_headers.to_owned())
+    }
+
+    async fn start(&self) -> std::net::SocketAddr {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        use axum::response::IntoResponse;
+
+        async fn answer(
+            State(bedrock): State<Bedrock>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::response::Response {
+            let mut got = Signed {
+                method: method.to_string(),
+                path: uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_owned())
+                    .unwrap_or_default(),
+                verdict: Err(String::new()),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect(),
+                body: body.to_vec(),
+            };
+            got.verdict = bedrock.judge(method.as_str(), &uri, &got);
+            bedrock.seen.lock().unwrap().push(got.clone());
+            if got.verdict.is_err() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [
+                        ("content-type", "application/json"),
+                        ("x-amzn-errortype", "InvalidSignatureException"),
+                    ],
+                    r#"{"message":"The request signature we calculated does not match the signature you provided. Check your AWS Secret Access Key and signing method."}"#,
+                )
+                    .into_response();
+            }
+            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let json =
+                |text: String| ([("content-type", "application/json")], text).into_response();
+            let path = uri.path();
+            if method == Method::GET && path.ends_with("/models") {
+                // Bedrock's runtime has no model listing.
+                return (
+                    StatusCode::NOT_FOUND,
+                    [("content-type", "application/json")],
+                    r#"{"message":"UnknownOperationException"}"#,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/chat/completions") {
+                let model = asked["model"].as_str().unwrap_or("?").to_owned();
+                let usage = serde_json::json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10});
+                if asked["stream"] == true {
+                    let said = serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": {"content": "hi"}}]});
+                    let used = serde_json::json!({"id": "c", "object": "chat.completion.chunk", "model": model, "choices": [], "usage": usage});
+                    return (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {said}\n\ndata: {used}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response();
+                }
+                return json(
+                    serde_json::json!({"id": "c", "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}], "usage": usage})
+                        .to_string(),
+                );
+            }
+            if path.ends_with("/anthropic/v1/messages") {
+                return json(
+                    serde_json::json!({"id": "m", "type": "message", "role": "assistant", "model": asked["model"], "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2}})
+                        .to_string(),
+                );
+            }
+            json(r#"{"ok":true}"#.to_owned())
+        }
+
+        let app = axum::Router::new()
+            .fallback(answer)
+            // Larger than anything the gateway will hold to sign.
+            .layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_that_signs_sends_no_key_and_a_signature_aws_would_accept() {
+    const ACCESS_KEY: &str = "ASIAEXAMPLEROLE";
+    const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+    const TOKEN: &str = "IQoJb3JpZ2luX2VjEXAMPLE//////////wEaCXVzLWVhc3QtMSJHMEUCIQD";
+    let bedrock = Bedrock::new(ACCESS_KEY, SECRET, Some(TOKEN));
+    let at = bedrock.start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let nowhere = dir.join("no-such-file");
+    let nowhere = nowhere.to_str().unwrap();
+    // As on an instance with a role, except that the role's credentials
+    // are handed over in the environment. Nothing of this machine's own.
+    let nothing_of_ours = [
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_CONFIG_FILE", nowhere),
+        ("AWS_SHARED_CREDENTIALS_FILE", nowhere),
+    ];
+    let role = |secret: &'static str| {
+        let mut env = nothing_of_ours.to_vec();
+        env.extend([
+            ("AWS_ACCESS_KEY_ID", ACCESS_KEY),
+            ("AWS_SECRET_ACCESS_KEY", secret),
+            ("AWS_SESSION_TOKEN", TOKEN),
+        ]);
+        env
+    };
+    let add = |dir: &Path| {
+        ok(cli(
+            dir,
+            &[
+                "provider",
+                "add",
+                "b",
+                "--openai-url",
+                &format!("http://{at}/openai/v1"),
+                "--anthropic-url",
+                &format!("http://{at}/anthropic"),
+                "--sign",
+                "aws-sigv4",
+                "--aws-region",
+                "us-east-1",
+            ],
+        ))
+    };
+    let daemon = Daemon::start(dir, free_port(), &role(SECRET));
+    add(dir);
+    // Bedrock's own paths, through a surface that forwards any path.
+    ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "r",
+            "--raw-url",
+            &format!("http://{at}"),
+            "--sign",
+            "aws-sigv4",
+            "--aws-region",
+            "us-east-1",
+        ],
+    ));
+
+    // It is shown as a provider that signs, and takes no key.
+    let listed = ok(cli(dir, &["provider", "list"]));
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with("b ") && line.contains("signs")),
+        "{listed}"
+    );
+    let shown = ok(cli(dir, &["provider", "show", "b"]));
+    assert!(
+        shown.contains("none; requests are signed with AWS credentials, for bedrock in us-east-1"),
+        "{shown}"
+    );
+    let refused = cli_with_stdin(dir, &["provider", "set-key", "b"], "sk-not-wanted\n");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("signs its requests with AWS credentials and takes no key"),
+        "{refused:?}"
+    );
+    // From the template it is at us-east-1, or at the Region asked for.
+    ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "eu",
+            "--template",
+            "bedrock",
+            "--aws-region",
+            "eu-west-1",
+        ],
+    ));
+    let shown = ok(cli(dir, &["provider", "show", "eu"]));
+    assert!(
+        shown.contains("https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1")
+            && shown.contains("https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic")
+            && shown.contains("for bedrock in eu-west-1"),
+        "{shown}"
+    );
+    ok(cli(dir, &["provider", "remove", "eu"]));
+    // Nor may it point anywhere but AWS or this machine.
+    let moved = cli(
+        dir,
+        &[
+            "provider",
+            "update",
+            "b",
+            "--openai-url",
+            "https://api.example.com/v1",
+        ],
+    );
+    assert!(!moved.status.success());
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("can only point at AWS"),
+        "{moved:?}"
+    );
+
+    let key = ok(cli(dir, &["client", "add", "laptop"])).trim().to_owned();
+    let http = reqwest::Client::new();
+    let base = daemon.url();
+
+    // A request goes on with the same bytes, signed, and with nothing of
+    // the client's sign-in on it.
+    let body = r#"{"model": "gpt-ok",  "messages": [{"role": "user", "content": "héllo"}]}"#;
+    let answer = http
+        .post(format!("{base}/b/v1/chat/completions"))
+        .bearer_auth(&key)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200, "{:?}", bedrock.seen());
+    let said: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(said["usage"]["total_tokens"], 10);
+    let got = bedrock.take();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, "/openai/v1/chat/completions");
+    assert_eq!(
+        got[0].verdict.as_deref(),
+        Ok("host;x-amz-date;x-amz-security-token")
+    );
+    assert_eq!(got[0].body, body.as_bytes());
+    assert!(got[0].header("x-api-key").is_none());
+    assert!(!format!("{:?}", got[0].headers).contains(&key));
+    assert_eq!(got[0].header("content-type"), Some("application/json"));
+
+    // A streamed answer comes back as it was sent, and what it used is
+    // counted, as for any provider.
+    let answer = http
+        .post(format!("{base}/b/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"model": "gpt-ok", "stream": true, "stream_options": {"include_usage": true}, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.headers()["content-type"], "text/event-stream");
+    let text = answer.text().await.unwrap();
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+
+    // The Anthropic format, with the client key where its clients put it.
+    let answer = http
+        .post(format!("{base}/b/v1/messages"))
+        .header("x-api-key", &key)
+        .header("anthropic-version", "2023-06-01")
+        .json(
+            &serde_json::json!({"model": "us.anthropic.claude-x", "max_tokens": 5, "messages": []}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200, "{:?}", bedrock.seen());
+    let got = bedrock.take();
+    assert_eq!(got.last().unwrap().path, "/anthropic/v1/messages");
+    assert!(got.iter().all(|request| request.verdict.is_ok()), "{got:?}");
+    assert!(got.last().unwrap().header("x-api-key").is_none());
+    assert_eq!(
+        got.last().unwrap().header("anthropic-version"),
+        Some("2023-06-01")
+    );
+
+    // What a client's own AWS SDK signed with is replaced, and any other
+    // x-amz- header it sent is covered by the gateway's signature.
+    let answer = http
+        .post(format!("{base}/b/v1/chat/completions"))
+        .header("x-api-key", &key)
+        .header("authorization", "AWS4-HMAC-SHA256 Credential=AKIATHEIRS/20200101/us-east-1/bedrock/aws4_request, SignedHeaders=host, Signature=00")
+        .header("x-amz-date", "20200101T000000Z")
+        .header("x-amz-security-token", "theirs")
+        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .header("x-amz-user-agent", "aws-sdk-js/3.0")
+        .json(&serde_json::json!({"model": "gpt-ok", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200, "{:?}", bedrock.seen());
+    let got = bedrock.take();
+    assert_eq!(
+        got[0].verdict.as_deref(),
+        Ok("host;x-amz-date;x-amz-security-token;x-amz-user-agent")
+    );
+    assert_eq!(got[0].header("x-amz-security-token"), Some(TOKEN));
+    assert!(got[0].header("x-amz-content-sha256").is_none());
+
+    // A query, and a path whose model id is percent-encoded, are signed
+    // as they are sent.
+    let answer = http
+        .get(format!("{base}/b/v1/models?limit=5&after=a%20b&after=A"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 404);
+    let answer = http
+        .post(format!(
+            "{base}/r/model/us.anthropic.claude-x-v1%3A0/invoke?trace=on"
+        ))
+        .bearer_auth(&key)
+        .body(r#"{"anthropic_version":"bedrock-2023-05-31"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200, "{:?}", bedrock.seen());
+    let got = bedrock.take();
+    assert_eq!(got[0].path, "/openai/v1/models?limit=5&after=a%20b&after=A");
+    assert_eq!(
+        got[1].path,
+        "/model/us.anthropic.claude-x-v1%3A0/invoke?trace=on"
+    );
+    assert!(got.iter().all(|request| request.verdict.is_ok()), "{got:?}");
+
+    // A key that may use one model: its request is read for the model and
+    // signed from the same copy. What it may not use is never sent.
+    let narrow = ok(cli(
+        dir,
+        &["client", "add", "narrow", "--allow", "b/gpt-ok"],
+    ))
+    .trim()
+    .to_owned();
+    let ask = |model: &'static str| {
+        http.post(format!("{base}/b/v1/chat/completions"))
+            .bearer_auth(&narrow)
+            .json(&serde_json::json!({"model": model, "messages": []}))
+            .send()
+    };
+    assert_eq!(ask("gpt-ok").await.unwrap().status(), 200);
+    assert_eq!(ask("gpt-other").await.unwrap().status(), 403);
+    let got = bedrock.take();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].verdict.is_ok(), "{got:?}");
+
+    // A body larger than the gateway holds is refused by the gateway.
+    let answer = http
+        .post(format!("{base}/b/v1/chat/completions"))
+        .bearer_auth(&key)
+        .body(vec![b' '; 64 * 1024 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 413);
+    let said: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(said["error"]["type"], "body_too_large");
+    assert!(bedrock.take().is_empty());
+
+    // The gateway's own requests are signed too. The runtime has no model
+    // listing, and the test of the provider says it answers all the same.
+    let tested = ok(cli(dir, &["provider", "test", "b"]));
+    assert!(tested.contains("ok"), "{tested}");
+    let got = bedrock.take();
+    assert_eq!(got[0].method, "GET");
+    assert!(got[0].verdict.is_ok(), "{got:?}");
+    let report = String::from_utf8_lossy(&cli(dir, &["doctor"]).stdout).into_owned();
+    assert!(
+        report.contains("provider b: stores no key; its requests are signed with AWS credentials, for bedrock in us-east-1. Every client key that may reach it uses what those credentials allow"),
+        "{report}"
+    );
+    bedrock.take();
+
+    // The request log has them all, with what the answers used.
+    let log = ok(cli(dir, &["usage", "--requests"]));
+    assert!(log.contains("gpt-ok") && log.contains("413"), "{log}");
+    assert!(daemon.stop().success());
+
+    // With a secret that is not the role's, AWS refuses, and its answer
+    // reaches the client as it was given.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &role("not-the-secret"));
+    add(dir);
+    let answer = reqwest::Client::new()
+        .post(format!("{}/b/v1/chat/completions", daemon.url()))
+        .json(&serde_json::json!({"model": "gpt-ok", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 403);
+    assert_eq!(
+        answer.headers()["x-amzn-errortype"],
+        "InvalidSignatureException"
+    );
+    assert!(
+        answer
+            .text()
+            .await
+            .unwrap()
+            .contains("does not match the signature you provided")
+    );
+    let tested = cli(dir, &["provider", "test", "b"]);
+    let tested = format!(
+        "{}{}",
+        String::from_utf8_lossy(&tested.stdout),
+        String::from_utf8_lossy(&tested.stderr)
+    );
+    assert!(
+        tested.contains("AWS refused the signed request"),
+        "{tested}"
+    );
+    assert!(daemon.stop().success());
+    bedrock.take();
+
+    // With no credentials to be found, the gateway says so itself, and
+    // says why only in its log.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let daemon = Daemon::start(dir, free_port(), &nothing_of_ours);
+    add(dir);
+    let answer = reqwest::Client::new()
+        .post(format!("{}/b/v1/chat/completions", daemon.url()))
+        .json(&serde_json::json!({"model": "gpt-ok", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 502);
+    let said: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(said["error"]["type"], "provider_credentials_unavailable");
+    assert!(
+        daemon
+            .log()
+            .contains("no AWS credentials to sign a request with"),
+        "{}",
+        daemon.log()
+    );
+    assert!(bedrock.take().is_empty());
+    let log = ok(cli(dir, &["usage", "--requests"]));
+    assert!(log.contains("502"), "{log}");
+    assert!(daemon.stop().success());
 }

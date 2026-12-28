@@ -9,6 +9,7 @@ use crate::config::resolve_provider;
 
 const BUILT_IN: &[(&str, &str)] = &[
     ("anthropic", include_str!("../templates/anthropic.toml")),
+    ("bedrock", include_str!("../templates/bedrock.toml")),
     ("deepseek", include_str!("../templates/deepseek.toml")),
     ("moonshot", include_str!("../templates/moonshot.toml")),
     ("openai", include_str!("../templates/openai.toml")),

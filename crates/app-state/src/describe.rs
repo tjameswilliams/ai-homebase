@@ -403,7 +403,13 @@ pub fn provider(model: &Model, p: &ProviderView) -> Lines {
             }
         }
         None if p.has_key => sheet.row("API key", "set in the gateway's config file"),
-        None => sheet.hinted("API key", "none stored", Tone::Dim, Hint::EnterKey),
+        None => match &p.signing {
+            Some(signing) => sheet.row(
+                "API key",
+                format!("none: requests are {}", signing.in_words()),
+            ),
+            None => sheet.hinted("API key", "none stored", Tone::Dim, Hint::EnterKey),
+        },
     }
     balance_detail(&mut sheet, model, &p.name);
     usage_detail(&mut sheet, model, &p.name);

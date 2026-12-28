@@ -353,7 +353,13 @@ fn key_words(provider: &ProviderView) -> (String, bool) {
             )
         }
         (None, true) => ("set in the config file".to_owned(), false),
-        (None, false) => ("none".to_owned(), false),
+        (None, false) => match &provider.signing {
+            Some(signing) => (
+                format!("none: requests are {}", escape(&signing.in_words())),
+                false,
+            ),
+            None => ("none".to_owned(), false),
+        },
     }
 }
 

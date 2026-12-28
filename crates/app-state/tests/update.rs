@@ -25,6 +25,7 @@ fn provider(name: &str) -> ProviderView {
         },
         has_key: false,
         key: None,
+        signing: None,
         created_at: NOW - 100,
         updated_at: NOW - 100,
     }

@@ -56,6 +56,7 @@ Version 0.1. It runs on Linux and macOS.
 | Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
 | The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Since 0.8.0 | |
 | A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Since 0.8.0 | |
+| Amazon Bedrock as a provider with no stored key: each request is signed with the AWS credentials of the place the gateway runs in. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -164,7 +165,8 @@ registry under the per-user state directory. In a second terminal:
 
 ```bash
 homebase templates                                  # built-in provider descriptions:
-                                                    # anthropic, deepseek, moonshot, openai, openrouter, zai
+                                                    # anthropic, bedrock, deepseek, moonshot, openai,
+                                                    # openrouter, zai
 homebase provider add deepseek --template deepseek
 homebase provider set-key deepseek                  # prompts; the key is not echoed
 homebase provider test deepseek
@@ -1258,6 +1260,92 @@ same way.
 
 Client keys are stored as SHA-256 hashes and shown once, when created.
 
+### No key at all: Amazon Bedrock
+
+A provider can sign each request in place of sending a stored key. The one
+way of signing there is, `aws-sigv4`, is AWS Signature Version 4 with the
+credentials the AWS SDK finds where the gateway runs: the role of an
+instance, of an ECS task or of an EKS pod, the environment, or a profile.
+The gateway stores none of them, and `provider set-key` is refused for such
+a provider.
+
+```bash
+homebase provider add bedrock --template bedrock --aws-region eu-west-1
+homebase provider test bedrock
+```
+
+The template registers the two formats Bedrock's runtime serves that the
+gateway already routes, at `us-east-1` unless a Region is given:
+
+| Format | Clients point at | Model named as |
+|---|---|---|
+| OpenAI Chat Completions and Responses | `http://127.0.0.1:8787/bedrock/v1` | `openai.gpt-oss-120b-1:0` and the like |
+| Anthropic Messages | `http://127.0.0.1:8787/bedrock` | `us.anthropic.claude-sonnet-5` and the like |
+
+Clients sign in to the gateway with their client key as for any provider,
+and scope, limits and metering apply as for any provider. What differs:
+
+- **Every request to it is held in memory before it is sent.** The
+  signature covers a hash of the body, so the first byte cannot go until
+  the last has come. The limit is 64 MiB a request, and a larger one is
+  answered 413 by the gateway. The bytes sent are the bytes received.
+- **A request is signed only for an address at AWS** (`*.amazonaws.com`,
+  `*.api.aws`, `*.amazonaws.com.cn`) or on the machine itself, and over
+  `https` unless it is the machine itself. The role's session token travels
+  in a header of every signed request, so it goes nowhere else.
+- **One provider is one Region**, read from its address. For two Regions,
+  register two providers. `aws_region` and `aws_service` say them outright
+  where the address does not, as with an endpoint of your own.
+- **It lends what the role may do** to every client key that may reach the
+  provider. With a passkey enrolled, adding such a provider or turning
+  signing on waits for approval, and `homebase doctor` names each one.
+- **AWS's refusals reach the client as AWS wrote them.** One that says
+  access is denied names the role, and with it the account number.
+- **There is no model listing.** Bedrock's runtime has none, so `provider
+  models bedrock` and the list at `/v1/models` show nothing for it.
+
+The role needs `bedrock:InvokeModel`, and
+`bedrock:InvokeModelWithResponseStream` for streamed answers:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+  "Resource": [
+    "arn:aws:bedrock:*::foundation-model/*",
+    "arn:aws:bedrock:*:111122223333:inference-profile/*"
+  ]
+}
+```
+
+Narrowing `Resource` to particular models limits every client key at once,
+whatever the gateway's own rules allow. In a config file:
+
+```toml
+[providers.bedrock]
+sign = "aws-sigv4"
+
+[providers.bedrock.openai]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+
+[providers.bedrock.anthropic]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
+```
+
+Bedrock's own format (`/model/<id>/invoke` and `converse`, which Claude
+Code's Bedrock mode and the AWS SDKs speak) can be reached through a `raw`
+surface on the same address, signed the same way. Nothing is counted there
+and a key limited to some models is refused it, as on any `raw` surface.
+
+**None of this has been run against AWS.** The signing is that of AWS's
+own SDK, and matches the example AWS publishes. The tests drive the real
+program against a stand-in that works every signature out again by hand,
+from the request as it arrived, and refuses what does not match. What only
+a request to Bedrock can show is still open: that Bedrock takes a signature
+on the Anthropic Messages route, that its answers report usage in the shapes
+the gateway reads, how AWS reads a path with `:` or `/` in a model id, and
+what `provider test` gets back from an endpoint with no model listing.
+
 ## Running as a service
 
 ```bash
@@ -1366,7 +1454,8 @@ Application Load Balancer or Tailscale provides TLS:
 - Use `/healthz` as the health check, and list the load balancer's subnets
   in [`trusted_proxies`](#where-a-request-came-from) so that the request
   log names the sender and not the load balancer.
-- Give the instance or task a role that may use the KMS key. Under Docker on
+- Give the instance or task a role that may use the KMS key, and
+  [Bedrock](#no-key-at-all-amazon-bedrock) if it is a provider. Under Docker on
   a plain EC2 instance the container reaches the instance's role only if the
   instance metadata hop limit is 2; an ECS task gets its own role without
   that.
@@ -1641,6 +1730,7 @@ across a restart.
 | `crates/homebase/src/gate.rs` | the reading of what a client sends over a WebSocket, for a client key whose model matters |
 | `crates/homebase/src/remote.rs`, `metrics.rs` | the address a request came from, and the figures a monitoring system collects |
 | `crates/homebase/src/kms.rs` | the master key kept wrapped by a key in AWS KMS |
+| `crates/homebase/src/sigv4.rs` | signing a provider's requests with AWS credentials in place of a key |
 | `Dockerfile` | the gateway's container image |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |

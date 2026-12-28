@@ -463,6 +463,18 @@ impl Gateway {
     fn describe(&self, op: &Operation) -> Op<(&'static str, String, String, Vec<Detail>)> {
         let origins_of =
             |spec| -> Op<String> { Ok(unique(&spec_origins(spec).map_err(invalid)?).join(", ")) };
+        // A provider that signs lends the gateway's own AWS credentials to
+        // every client key that may reach it: say so to whoever approves.
+        let signs = |spec: &homebase_api::ProviderSpec| -> Option<Detail> {
+            let sign = crate::config::resolve_provider(spec, None).ok()?.sign?;
+            Some(detail(
+                "Signs requests with",
+                format!(
+                    "the gateway's own AWS credentials, for {} in {}",
+                    sign.service, sign.region
+                ),
+            ))
+        };
         let mcp_key_of = |name: &str| -> Op<Option<String>> {
             Ok(self
                 .store
@@ -482,6 +494,14 @@ impl Gateway {
                 let mut details = Vec::new();
                 if let Some(spec) = &req.spec {
                     details.push(detail("Sends requests to", origins_of(spec)?));
+                    details.extend(signs(spec));
+                } else if let Some(template) = self
+                    .templates
+                    .iter()
+                    .find(|template| Some(&template.id) == req.template.as_ref())
+                {
+                    details.push(detail("Sends requests to", origins_of(&template.spec)?));
+                    details.extend(signs(&template.spec));
                 }
                 if let Some(template) = &req.template {
                     details.push(detail("Starting from the template", template.clone()));
@@ -489,7 +509,14 @@ impl Gateway {
                 (
                     "provider.create",
                     req.name.clone(),
-                    format!("Add the provider {:?} with addresses of its own", req.name),
+                    if req.spec.is_some() {
+                        format!("Add the provider {:?} with addresses of its own", req.name)
+                    } else {
+                        format!(
+                            "Add the provider {:?}, which signs with the gateway's AWS credentials",
+                            req.name
+                        )
+                    },
                     details,
                 )
             }
@@ -498,6 +525,7 @@ impl Gateway {
                 let mut details = vec![detail("Sends requests to now", origins_of(&row.spec)?)];
                 if let Some(spec) = &req.spec {
                     details.push(detail("Would send requests to", origins_of(spec)?));
+                    details.extend(signs(spec));
                 }
                 if key_of(name)?.is_some() {
                     details.push(detail(
@@ -1139,10 +1167,18 @@ impl Gateway {
 
 /// Whether a change to a provider's description sends its key, or the
 /// requests themselves, anywhere they did not go before.
-pub(super) fn moves(old: &homebase_api::ProviderSpec, new: &homebase_api::ProviderSpec) -> bool {
-    let (Ok(old), Ok(new)) = (spec_origins(old), spec_origins(new)) else {
+pub(super) fn moves(
+    old_spec: &homebase_api::ProviderSpec,
+    new_spec: &homebase_api::ProviderSpec,
+) -> bool {
+    let (Ok(old), Ok(new)) = (spec_origins(old_spec), spec_origins(new_spec)) else {
         return true;
     };
+    // Signing lends the gateway's AWS credentials to whoever may reach the
+    // provider, so turning it on, or changing what is signed for, counts.
+    if crate::sigv4::lends(old_spec, new_spec) {
+        return true;
+    }
     let old = unique(&old);
     unique(&new).iter().any(|origin| !old.contains(origin))
 }

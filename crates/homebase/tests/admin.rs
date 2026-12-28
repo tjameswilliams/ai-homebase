@@ -269,7 +269,7 @@ async fn invalid_requests_are_refused_with_a_reason() {
         api_error(admin.remove_client("nope").await).0,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(admin.templates().await.unwrap().len(), 6);
+    assert_eq!(admin.templates().await.unwrap().len(), 7);
     assert_eq!(admin.providers().await.unwrap().len(), 1);
 }
 

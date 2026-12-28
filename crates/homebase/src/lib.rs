@@ -35,6 +35,7 @@ pub mod secret;
 pub mod server;
 pub mod service;
 mod session;
+pub mod sigv4;
 mod store;
 pub mod tailnet;
 pub mod templates;

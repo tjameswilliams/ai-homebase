@@ -1,0 +1,17 @@
+display_name = "Amazon Bedrock"
+docs_url = "https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html"
+needs_key = false
+notes = [
+    "No key is stored. Each request is signed with the AWS credentials found where the gateway runs, such as the role of its instance.",
+    "The addresses are those of us-east-1. For another Region, add it with --aws-region <region>.",
+    "Bedrock's runtime has no model listing, so `provider models` shows nothing for it.",
+]
+
+[spec]
+sign = "aws-sigv4"
+
+[spec.openai]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+
+[spec.anthropic]
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"

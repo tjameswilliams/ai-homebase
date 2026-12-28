@@ -161,10 +161,24 @@ kind = "none"                            # nothing to run out of
 # base_url = "https://api.example.com"
 # auth = { header = "xi-api-key" }
 
+# --- A provider that signs in place of a key: Amazon Bedrock ------------------
+# Each request is signed with the AWS credentials found where the gateway runs
+# (the role of an instance, a task or a pod; the environment; a profile). No key
+# is stored, and none may be given. The Region is read from the address.
+# [providers.bedrock]
+# sign = "aws-sigv4"
+# [providers.bedrock.openai]
+# base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+# [providers.bedrock.anthropic]
+# base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
+
 # Per-provider settings (all optional):
 #   connect_timeout_secs     = 10    TCP + TLS connection
 #   first_byte_timeout_secs  = 300   request sent -> response headers
 #   idle_timeout_secs        = 300   longest silence mid-stream; 0 disables
+#   aws_region, aws_service          with sign: what to sign for, when the
+#                                    address does not show it (default service
+#                                    bedrock)
 # Balance (optional): [providers.<name>.balance]
 #   kind = "deepseek" | "moonshot" | "openrouter"   with  url = "https://..."
 #   kind = "none"                                    no balance to run out of

@@ -36,6 +36,7 @@ fn provider(name: &str, url: &str) -> ProviderView {
         },
         has_key: false,
         key: None,
+        signing: None,
         created_at: NOW - 86_400 * 9,
         updated_at: NOW - 3600,
     }

@@ -121,6 +121,7 @@ mod tests {
             },
             has_key: true,
             key: None,
+            signing: None,
             created_at: 0,
             updated_at: 0,
         }

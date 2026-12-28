@@ -178,6 +178,7 @@ mod tests {
     /// Shaped like Z.ai: three different base paths.
     fn three_bases() -> Provider {
         Provider {
+            sign: None,
             api_key: None,
             openai: Some(OpenAiSurface {
                 surface: surface("https://api.z.ai/api/paas/v4", Auth::bearer()),
@@ -322,6 +323,7 @@ mod tests {
     #[test]
     fn raw_forwards_the_tail_untouched() {
         let p = Provider {
+            sign: None,
             api_key: None,
             openai: None,
             anthropic: None,

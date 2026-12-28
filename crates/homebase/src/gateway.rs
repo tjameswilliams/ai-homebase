@@ -230,6 +230,9 @@ pub struct Gateway {
     pub(crate) limits: Counters,
     /// What has passed since the gateway started, for a monitoring system.
     pub(crate) metrics: Arc<Metrics>,
+    /// The AWS credentials that providers which sign their requests sign
+    /// with. Held in memory only.
+    pub(crate) aws: Arc<crate::sigv4::Keyring>,
     sealer: Sealer,
     key_source: String,
     persistent: bool,
@@ -294,6 +297,7 @@ impl Gateway {
 
         let gateway = Self {
             metrics: Arc::default(),
+            aws: Arc::default(),
             templates: templates::built_in()?,
             upstreams: Upstreams::new()?,
             snapshot: ArcSwap::from_pointee(Snapshot {
@@ -576,6 +580,7 @@ impl Gateway {
                 source: Source::Config,
                 template: None,
                 enabled: true,
+                signing: signing_of(&declared.spec),
                 spec: declared.spec.clone(),
                 has_key: declared.api_key.is_some(),
                 key: None,
@@ -613,8 +618,11 @@ impl Gateway {
     /// address the gateway already knows; one with addresses of its own is a
     /// sensitive change.
     pub fn create_provider(&self, actor: &str, req: CreateProvider) -> Op<ProviderView> {
-        if req.spec.is_some() {
-            self.new_provider(&req)?;
+        // A template's addresses are known ones, and it comes without a
+        // key. One that signs comes with the gateway's own AWS credentials,
+        // which is no routine thing to hand out.
+        let (spec, _) = self.new_provider(&req)?;
+        if req.spec.is_some() || spec.sign.is_some() {
             self.gate(actor, Operation::CreateProvider { req: req.clone() })?;
         }
         self.create_provider_now(actor, req)
@@ -687,6 +695,11 @@ impl Gateway {
         let row = self.stored(name)?;
         if let Some(spec) = &req.spec {
             resolve_provider(spec, None).map_err(invalid)?;
+            if spec.sign.is_some() && row.key.is_some() {
+                return Err(OpError::Invalid(format!(
+                    "the provider {name:?} has a stored key, and a provider that signs its requests sends none: remove it first with `homebase provider clear-key {name}`"
+                )));
+            }
             if approval::moves(&row.spec, spec) {
                 self.gate(
                     actor,
@@ -795,6 +808,9 @@ impl Gateway {
     /// it decides whose account every later request is charged to.
     pub fn set_key(&self, actor: &str, name: &str, key: &str) -> Op<ProviderView> {
         let row = self.stored(name)?;
+        if row.spec.sign.is_some() {
+            return Err(takes_no_key(name));
+        }
         let checked = check_secret(key).map_err(invalid)?;
         if row.key.is_some() {
             self.gate(
@@ -810,6 +826,9 @@ impl Gateway {
 
     fn set_key_now(&self, actor: &str, name: &str, key: &str) -> Op<ProviderView> {
         let row = self.stored(name)?;
+        if row.spec.sign.is_some() {
+            return Err(takes_no_key(name));
+        }
         let key = check_secret(key).map_err(invalid)?;
         let origins = unique(&spec_origins(&row.spec).map_err(invalid)?);
         let secret = key.expose();
@@ -916,7 +935,7 @@ impl Gateway {
                 cached: true,
             });
         }
-        let (status, body) = probe(&entry, "v1/models")
+        let (status, body) = probe(&self.aws, &entry, "v1/models")
             .await
             .map_err(OpError::Upstream)?;
         if !status.is_success() {
@@ -959,7 +978,12 @@ impl Gateway {
             .ok_or_else(|| no_provider(name))?;
         let has_listing = entry.provider.openai.is_some() || entry.provider.anthropic.is_some();
         let started = Instant::now();
-        let outcome = probe(&entry, if has_listing { "v1/models" } else { "" }).await;
+        let outcome = probe(
+            &self.aws,
+            &entry,
+            if has_listing { "v1/models" } else { "" },
+        )
+        .await;
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let mut result = TestResult {
@@ -978,6 +1002,21 @@ impl Gateway {
                     // A service with its own API shape: any answer that is not
                     // a server error shows it is reachable.
                     result.ok = !status.is_server_error();
+                } else if entry.provider.sign.is_some() && !status.is_success() {
+                    // Credentials were found and the request was signed, or
+                    // there would be no answer to look at. Bedrock's runtime
+                    // has no model listing, so an answer that is not a
+                    // refusal of the signature is as much as can be asked.
+                    match status.as_u16() {
+                        401 | 403 => {
+                            result.error =
+                                Some("AWS refused the signed request: check the role's policy, the Region, and this machine's clock".into());
+                        }
+                        code if code >= 500 => {
+                            result.error = Some(format!("the provider answered HTTP {code}"));
+                        }
+                        _ => result.ok = true,
+                    }
                 } else if !status.is_success() {
                     result.error = Some(match status.as_u16() {
                         401 | 403 => "the provider rejected the key".into(),
@@ -1535,6 +1574,21 @@ fn key_context(name: &str, origins: &[String]) -> Vec<u8> {
     format!("provider-key\n{name}\n{}", origins.join("\n")).into_bytes()
 }
 
+/// What a provider signs for, if it signs.
+fn signing_of(spec: &ProviderSpec) -> Option<homebase_api::SigningView> {
+    resolve_provider(spec, None)
+        .ok()?
+        .sign
+        .map(|sign| sign.view())
+}
+
+/// A provider that signs its requests has no key, and is told so.
+fn takes_no_key(name: &str) -> OpError {
+    OpError::Invalid(format!(
+        "the provider {name:?} signs its requests with AWS credentials and takes no key"
+    ))
+}
+
 fn view_of(row: ProviderRow) -> ProviderView {
     let key = row.key.map(|key| {
         let unbound_surfaces = spec_origins(&row.spec)
@@ -1556,6 +1610,7 @@ fn view_of(row: ProviderRow) -> ProviderView {
         source: Source::Stored,
         template: row.template,
         enabled: row.enabled,
+        signing: signing_of(&row.spec),
         spec: row.spec,
         has_key: key.is_some(),
         key,
@@ -1600,7 +1655,11 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 /// `GET <tail>` on the provider with its stored credential. Errors are short
 /// descriptions that are safe to show; the body is capped.
-async fn probe(entry: &ProviderEntry, tail: &str) -> Result<(StatusCode, bytes::Bytes), String> {
+async fn probe(
+    aws: &crate::sigv4::Keyring,
+    entry: &ProviderEntry,
+    tail: &str,
+) -> Result<(StatusCode, bytes::Bytes), String> {
     let mut route = route::resolve(&entry.provider, tail, None).map_err(|e| e.to_string())?;
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1620,6 +1679,23 @@ async fn probe(entry: &ProviderEntry, tail: &str) -> Result<(StatusCode, bytes::
         }
     }
     proxy::attach_credential(&mut headers, entry, &route).map_err(|e| e.to_string())?;
+    // The gateway's own request to a provider that signs is signed too.
+    if let Some(sign) = &entry.provider.sign {
+        let credentials = aws
+            .credentials(&sign.region)
+            .await
+            .map_err(|why| format!("no AWS credentials to sign with: {why}"))?;
+        crate::sigv4::sign(
+            &http::Method::GET,
+            &route.uri,
+            &mut headers,
+            b"",
+            &credentials,
+            sign,
+            std::time::SystemTime::now(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     let mut request = Request::new(Body::empty());
     *request.uri_mut() = route.uri;

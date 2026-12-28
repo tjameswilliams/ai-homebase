@@ -145,6 +145,9 @@ pub struct Provider {
     pub balance: Option<BalanceProbe>,
     /// Prices for costing metered tokens.
     pub pricing: Option<PricingSpec>,
+    /// Set for a provider whose requests are signed with AWS credentials
+    /// in place of a key.
+    pub sign: Option<crate::sigv4::AwsSign>,
 }
 
 /// One API surface of a provider.
@@ -418,6 +421,9 @@ struct FileProvider {
     idle_timeout_secs: Option<f64>,
     balance: Option<BalanceSpec>,
     pricing: Option<PricingSpec>,
+    sign: Option<homebase_api::SignKind>,
+    aws_region: Option<String>,
+    aws_service: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -550,6 +556,9 @@ impl Config {
                     idle_timeout_secs: p.idle_timeout_secs,
                     balance: p.balance,
                     pricing: p.pricing,
+                    sign: p.sign,
+                    aws_region: p.aws_region,
+                    aws_service: p.aws_service,
                 };
                 // In a config file the key is declared right beside the
                 // surface, so an auth setting without one is a mistake.
@@ -767,7 +776,17 @@ pub fn resolve_provider(spec: &ProviderSpec, api_key: Option<Secret>) -> Result<
         balance::check_pricing(pricing).context("pricing")?;
     }
 
+    // Everywhere a request of this provider's can go.
+    let mut bases: Vec<&BaseUrl> = Vec::new();
+    if let Some(openai) = &openai {
+        bases.push(&openai.surface.base);
+        bases.extend(&openai.responses_base);
+    }
+    bases.extend(anthropic.iter().chain(&raw).map(|surface| &surface.base));
+    let sign = crate::sigv4::resolve(spec, &bases, api_key.is_some())?;
+
     Ok(Provider {
+        sign,
         api_key,
         openai,
         anthropic,
@@ -1074,6 +1093,50 @@ mod tests {
                 .balance
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_provider_in_the_file_may_sign_in_place_of_a_key() {
+        let bedrock = |more: &str| {
+            load(&format!(
+                r#"
+                [providers.bedrock]
+                sign = "aws-sigv4"
+                {more}
+                [providers.bedrock.openai]
+                base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1"
+                [providers.bedrock.anthropic]
+                base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic"
+                "#
+            ))
+        };
+        let set = bedrock("").unwrap();
+        let provider = set.providers["bedrock"].resolve().unwrap();
+        assert!(provider.api_key.is_none());
+        assert_eq!(
+            provider.sign,
+            Some(crate::sigv4::AwsSign {
+                region: "eu-west-1".into(),
+                service: "bedrock".into()
+            })
+        );
+        assert_eq!(
+            set.providers["bedrock"].spec.sign.unwrap().as_str(),
+            "aws-sigv4"
+        );
+
+        // Not together with a key, nor in a way that does not exist.
+        let both = bedrock(r#"api_key_env = "DEEPSEEK""#).unwrap_err();
+        assert!(format!("{both:#}").contains("sends no key"), "{both:#}");
+        let unknown = load(
+            r#"
+            [providers.x]
+            sign = "hmac"
+            [providers.x.openai]
+            base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1"
+            "#,
+        );
+        assert!(unknown.is_err());
     }
 
     #[test]

@@ -46,6 +46,66 @@ pub struct ProviderSpec {
     /// Prices for estimating cost from the tokens the gateway counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<PricingSpec>,
+    /// Sign each request in place of sending a stored key. A provider that
+    /// signs has no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<SignKind>,
+    /// The AWS Region to sign for, when the address does not show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_region: Option<String>,
+    /// The AWS service name to sign for. Default `bedrock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_service: Option<String>,
+}
+
+/// A way of signing requests to a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignKind {
+    /// AWS Signature Version 4, with the credentials the AWS SDK finds where
+    /// the gateway runs: the role of an instance, a task or a pod, the
+    /// environment, or a profile.
+    #[serde(rename = "aws-sigv4")]
+    AwsSigV4,
+}
+
+impl SignKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignKind::AwsSigV4 => "aws-sigv4",
+        }
+    }
+}
+
+impl std::str::FromStr for SignKind {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "aws-sigv4" => Ok(SignKind::AwsSigV4),
+            other => Err(format!(
+                "{other:?} is not a way of signing; the one there is: aws-sigv4"
+            )),
+        }
+    }
+}
+
+/// What a provider that signs its requests signs for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningView {
+    pub kind: SignKind,
+    /// The AWS Region, as set or as read from the provider's address.
+    pub region: String,
+    pub service: String,
+}
+
+impl SigningView {
+    /// What is signed with, and for what, in a few words.
+    pub fn in_words(&self) -> String {
+        format!(
+            "signed with AWS credentials, for {} in {}",
+            self.service, self.region
+        )
+    }
 }
 
 impl ProviderSpec {
@@ -360,6 +420,9 @@ pub struct ProviderView {
     pub has_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<KeyView>,
+    /// Set for a provider that signs its requests and so has no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningView>,
     /// Unix seconds; 0 for providers from the config file.
     pub created_at: i64,
     pub updated_at: i64,

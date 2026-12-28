@@ -648,7 +648,7 @@ fn value<T: serde::Serialize>(of: &T) -> ToolResult {
 fn key_step(provider: &ProviderView) -> Option<String> {
     let name = &provider.name;
     match &provider.key {
-        None if !provider.has_key => Some(format!(
+        None if !provider.has_key && provider.signing.is_none() => Some(format!(
             "No key is stored. If this provider needs one, a person must enter it: homebase provider set-key {name}"
         )),
         Some(key) if !key.unbound_surfaces.is_empty() => Some(format!(

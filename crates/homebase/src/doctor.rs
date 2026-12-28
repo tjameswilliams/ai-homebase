@@ -187,6 +187,12 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         continue;
                     }
                     enabled.push(provider.clone());
+                    if let Some(signing) = &provider.signing {
+                        report.info(format!(
+                            "provider {name}: stores no key; its requests are {}. Every client key that may reach it uses what those credentials allow",
+                            signing.in_words()
+                        ));
+                    }
                     if let Some(key) = &provider.key
                         && !key.unbound_surfaces.is_empty()
                     {
@@ -207,7 +213,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         Ok(result) => report.fail(format!(
                             "provider {name}: {}{}",
                             result.error.unwrap_or_else(|| "test failed".into()),
-                            if provider.has_key {
+                            if provider.has_key || provider.signing.is_some() {
                                 ""
                             } else {
                                 " (no key is stored)"

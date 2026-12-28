@@ -257,8 +257,27 @@ struct SpecArgs {
     /// Longest silence mid-stream; 0 disables it
     #[arg(long, value_name = "SECONDS")]
     idle_timeout: Option<f64>,
+    /// Sign each request in place of a stored key. The one way there is:
+    /// aws-sigv4, with the AWS credentials found where the gateway runs
+    #[arg(long, value_name = "HOW")]
+    sign: Option<homebase_api::SignKind>,
+    /// The AWS Region to sign for. An address that names a Region is moved
+    /// to this one
+    #[arg(long, value_name = "REGION")]
+    aws_region: Option<String>,
+    /// The AWS service name to sign for, when it is not bedrock
+    #[arg(long, value_name = "NAME")]
+    aws_service: Option<String>,
     #[command(flatten)]
     balance: ledger_cli::BalanceArgs,
+}
+
+/// `url` with the AWS Region in its host changed to `region`, when its host
+/// names one.
+fn in_region(url: &str, region: &str) -> Option<String> {
+    let base = homebase::config::BaseUrl::parse(url).ok()?;
+    let old = homebase::sigv4::region_of_host(base.host())?;
+    Some(url.replacen(&format!(".{old}."), &format!(".{region}."), 1))
 }
 
 impl SpecArgs {
@@ -271,6 +290,9 @@ impl SpecArgs {
             && self.connect_timeout.is_none()
             && self.first_byte_timeout.is_none()
             && self.idle_timeout.is_none()
+            && self.sign.is_none()
+            && self.aws_region.is_none()
+            && self.aws_service.is_none()
             && self.balance.is_empty()
     }
 
@@ -305,6 +327,28 @@ impl SpecArgs {
         spec.connect_timeout_secs = self.connect_timeout.or(spec.connect_timeout_secs);
         spec.first_byte_timeout_secs = self.first_byte_timeout.or(spec.first_byte_timeout_secs);
         spec.idle_timeout_secs = self.idle_timeout.or(spec.idle_timeout_secs);
+        spec.sign = self.sign.or(spec.sign);
+        spec.aws_service = self.aws_service.or(spec.aws_service);
+        if let Some(region) = self.aws_region {
+            // An address that names its Region is moved there. Only one
+            // that names none needs the Region said beside it.
+            let mut unnamed = false;
+            let mut urls: Vec<&mut String> = Vec::new();
+            for surface in [&mut spec.openai, &mut spec.anthropic, &mut spec.raw]
+                .into_iter()
+                .flatten()
+            {
+                urls.push(&mut surface.base_url);
+                urls.extend(surface.responses_base_url.as_mut());
+            }
+            for url in urls {
+                match in_region(url, &region) {
+                    Some(moved) => *url = moved,
+                    None => unnamed = true,
+                }
+            }
+            spec.aws_region = unnamed.then_some(region);
+        }
         self.balance.apply(&mut spec)?;
         Ok(spec)
     }
@@ -758,6 +802,7 @@ fn key_summary(p: &ProviderView) -> String {
         (Some(key), _) if key.hint.is_empty() => "set".to_owned(),
         (Some(key), _) => format!("...{}", key.hint),
         (None, true) => "from config".to_owned(),
+        (None, false) if p.signing.is_some() => "signs".to_owned(),
         (None, false) => "none".to_owned(),
     }
 }
@@ -823,7 +868,10 @@ fn show_provider(p: &ProviderView) {
             }
         }
         None if p.has_key => println!("  key:      from the config file"),
-        None => println!("  key:      none"),
+        None => match &p.signing {
+            Some(signing) => println!("  key:      none; requests are {}", signing.in_words()),
+            None => println!("  key:      none"),
+        },
     }
     match &p.spec.balance {
         Some(balance) => match &balance.url {

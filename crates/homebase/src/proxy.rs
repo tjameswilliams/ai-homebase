@@ -785,20 +785,6 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         return gateway_error(StatusCode::BAD_GATEWAY, kind, &e.to_string());
     }
 
-    // An upgrade request carries no body, and must go over HTTP/1.1.
-    let (client, body) = match (&upgrade, &asked) {
-        (Some(_), _) => (&entry.clients.h1, Body::empty()),
-        (None, Some(reader)) => (
-            &entry.clients.main,
-            Body::new(Watched::new(body, reader.clone())),
-        ),
-        (None, None) => (&entry.clients.main, body),
-    };
-    let mut upstream_req = Request::new(body);
-    *upstream_req.method_mut() = parts.method;
-    *upstream_req.uri_mut() = route.uri;
-    *upstream_req.headers_mut() = headers;
-
     let timeouts = entry.provider.timeouts;
     let summary = RequestSummary {
         provider: provider_name.clone(),
@@ -815,6 +801,86 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         rpc_name: None,
         remote,
     };
+    // A provider that signs its requests in place of a key: the signature
+    // covers a hash of the body, so the body is held to its end, and what
+    // is about to be sent is signed. The same bytes then go on.
+    let body = match &entry.provider.sign {
+        None => body,
+        Some(sign) => {
+            // The gateway's own answer, recorded as a request that got
+            // no further.
+            let refuse = |status: StatusCode, kind: &'static str, message: &str| {
+                let mut summary = summary.clone();
+                summary.status = status.as_u16();
+                gateway.finished(summary, charge.as_deref());
+                gateway_error(status, kind, message)
+            };
+            let held = if upgrade.is_some() {
+                bytes::Bytes::new()
+            } else {
+                match axum::body::to_bytes(body, unified::BODY_LIMIT).await {
+                    Ok(held) => held,
+                    Err(_) => {
+                        return refuse(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "body_too_large",
+                            "the request body could not be read, or is larger than the gateway holds to sign a request for this provider",
+                        );
+                    }
+                }
+            };
+            let credentials = match gateway.aws.credentials(&sign.region).await {
+                Ok(credentials) => credentials,
+                Err(why) => {
+                    // Why is for the administrator, not for the sender.
+                    tracing::warn!(provider = %provider_name, region = %sign.region, error = %why, "no AWS credentials to sign a request with");
+                    return refuse(
+                        StatusCode::BAD_GATEWAY,
+                        "provider_credentials_unavailable",
+                        "the gateway has no AWS credentials to sign a request to this provider with; its log says why",
+                    );
+                }
+            };
+            if let Err(e) = crate::sigv4::sign(
+                &parts.method,
+                &route.uri,
+                &mut headers,
+                &held,
+                &credentials,
+                sign,
+                std::time::SystemTime::now(),
+            ) {
+                tracing::warn!(provider = %provider_name, surface, error = %e, "could not sign a request");
+                return match e {
+                    crate::sigv4::SignError::NotText(_) => refuse(
+                        StatusCode::BAD_REQUEST,
+                        "header_not_signable",
+                        &e.to_string(),
+                    ),
+                    _ => refuse(
+                        StatusCode::BAD_GATEWAY,
+                        "request_not_signable",
+                        &e.to_string(),
+                    ),
+                };
+            }
+            Body::from(held)
+        }
+    };
+    // An upgrade request carries no body, and must go over HTTP/1.1.
+    let (client, body) = match (&upgrade, &asked) {
+        (Some(_), _) => (&entry.clients.h1, Body::empty()),
+        (None, Some(reader)) => (
+            &entry.clients.main,
+            Body::new(Watched::new(body, reader.clone())),
+        ),
+        (None, None) => (&entry.clients.main, body),
+    };
+    let mut upstream_req = Request::new(body);
+    *upstream_req.method_mut() = parts.method;
+    *upstream_req.uri_mut() = route.uri;
+    *upstream_req.headers_mut() = headers;
+
     let Sent {
         response: mut upstream_resp,
         mut summary,

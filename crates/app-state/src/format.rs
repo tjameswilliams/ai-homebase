@@ -103,6 +103,7 @@ pub fn key_summary(provider: &ProviderView) -> String {
         (Some(key), _) if key.hint.is_empty() => "set".to_owned(),
         (Some(key), _) => format!("...{}", key.hint),
         (None, true) => "config".to_owned(),
+        (None, false) if provider.signing.is_some() => "signs".to_owned(),
         (None, false) => "none".to_owned(),
     }
 }

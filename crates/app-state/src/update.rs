@@ -489,7 +489,7 @@ fn on_done(model: &mut Model, outcome: Outcome) -> Vec<Command> {
     match outcome {
         Outcome::ProviderSaved { provider, what } => {
             let name = provider.name.clone();
-            let needs_key = what == "added" && !provider.has_key;
+            let needs_key = what == "added" && !provider.has_key && provider.signing.is_none();
             match model.providers.iter().position(|p| p.name == name) {
                 Some(index) => model.providers[index] = provider,
                 None => {

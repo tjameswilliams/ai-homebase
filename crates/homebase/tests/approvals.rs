@@ -1390,3 +1390,59 @@ async fn an_mcp_server_and_each_grant_of_it_wait_for_a_passkey() {
     let text = serde_json::to_string(&log).unwrap();
     assert!(!text.contains(first) && !text.contains(second));
 }
+
+#[tokio::test]
+async fn lending_the_gateways_aws_credentials_waits_for_a_passkey() {
+    let Setup {
+        running: _running,
+        local,
+        mock,
+        ..
+    } = enrolled().await;
+
+    // A template is routine, except the one that signs: it comes with what
+    // the gateway's own AWS credentials allow.
+    let change = held(
+        local
+            .create_provider(&CreateProvider {
+                name: "bedrock".into(),
+                template: Some("bedrock".into()),
+                ..CreateProvider::default()
+            })
+            .await,
+    );
+    assert_eq!(change.action, "provider.create");
+    let details: Vec<(&str, &str)> = change
+        .details
+        .iter()
+        .map(|d| (d.label.as_str(), d.value.as_str()))
+        .collect();
+    assert!(
+        details.contains(&(
+            "Signs requests with",
+            "the gateway's own AWS credentials, for bedrock in us-east-1"
+        )) && details.contains(&(
+            "Sends requests to",
+            "https://bedrock-runtime.us-east-1.amazonaws.com:443"
+        )),
+        "{details:?}"
+    );
+    assert!(local.provider("bedrock").await.is_err());
+
+    // A provider with a stored key cannot be turned into one that signs.
+    let signing = ProviderSpec {
+        sign: Some(homebase_api::SignKind::AwsSigV4),
+        aws_region: Some("us-east-1".into()),
+        ..openai(format!("{mock}/o"))
+    };
+    let refused = local
+        .update_provider("acme", &respec(signing))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("has a stored key"),
+        "{refused}"
+    );
+    // And one that signs is given no key.
+    assert!(local.provider("acme").await.unwrap().signing.is_none());
+}
