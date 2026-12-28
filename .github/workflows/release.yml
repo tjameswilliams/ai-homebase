@@ -2,11 +2,16 @@ name: Release
 
 # Pushing a tag v<version> builds every target, publishes a GitHub release
 # with the tarballs and the Debian packages (the gateway's and the desktop
-# window's), and updates the Homebrew tap.
+# window's), updates the Homebrew tap, and pushes the gateway's container
+# image to ghcr.io/<owner>/homebase for amd64 and arm64.
 # The apt repository is rebuilt by apt-repo.yml when this workflow finishes.
 #
-# Started by hand (Actions -> Release -> Run workflow) it only builds, and
-# publishes nothing: a rehearsal of the build before tagging.
+# Started by hand (Actions -> Release -> Run workflow) it only builds, the
+# image included, and publishes nothing: a rehearsal before tagging.
+#
+# The image is a package of the repository's owner. The first one pushed is
+# private: make it public once, under the owner's Packages on GitHub, for
+# `docker pull` to work without signing in.
 #
 # One-time setup: a secret HOMEBREW_TAP_DEPLOY_KEY, the private half of an
 # SSH deploy key with write access to tjameswilliams/homebrew-tap.
@@ -89,6 +94,73 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --generate-notes --verify-tag
+
+  # The container image, built on a runner of each architecture so that
+  # nothing is compiled under emulation. On a tag each is pushed under a tag
+  # of its own, and `image` below joins the two under the version.
+  image-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/homebase/Cargo.toml | head -1)
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/homebase"
+          echo "tag=$image:$version-${{ matrix.arch }}" >> "$GITHUB_ENV"
+          # Without the attestation BuildKit would add, each of these is a
+          # plain image, which is what the two are joined from.
+          docker buildx build --provenance=false --load \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$image:$version-${{ matrix.arch }}" .
+      - name: Check that it runs
+        run: |
+          docker run --rm "$tag" --version
+          docker run -d --name gateway -p 127.0.0.1:8787:8787 "$tag"
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8787/healthz && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8787/healthz
+          docker exec gateway homebase status
+          docker stop -t 10 gateway
+      - name: Push
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$tag"
+
+  image:
+    needs: [image-build, release]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Join the two under the version and `latest`
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version=${GITHUB_REF_NAME#v}
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/homebase"
+          docker buildx imagetools create \
+            -t "$image:$version" -t "$image:latest" \
+            "$image:$version-amd64" "$image:$version-arm64"
+          docker buildx imagetools inspect "$image:$version"
 
   homebrew:
     needs: release

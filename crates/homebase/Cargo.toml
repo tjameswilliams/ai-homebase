@@ -66,9 +66,13 @@ flate2 = "1.1.11"
 zstd = "0.14.6"
 brotli-decompressor = "6.4.2"
 webauthn-rs = "0.6.3"
+aws-config = { version = "1.8.13", default-features = false, features = ["rt-tokio", "default-https-client", "credentials-process", "sso", "behavior-version-latest"] }
+aws-sdk-kms = { version = "1.99.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 
 [dev-dependencies]
 axum = { version = "0.8.9", features = ["ws", "http1", "tokio"] }
+# The stand-in for AWS KMS in tests/cli.rs speaks base64, as KMS does.
+base64 = "0.22.1"
 brotli = "9.1.6"
 # The desktop window is driven against a running gateway in tests/desktop.rs.
 egui = { version = "0.38", default-features = false }

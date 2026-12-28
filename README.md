@@ -55,6 +55,7 @@ Version 0.1. It runs on Linux and macOS.
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
 | Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
 | The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Not yet released | |
+| A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -1182,14 +1183,70 @@ What to know before relying on these pages:
 Provider keys are sealed with AES-256-GCM under a master key and stored in the
 registry database. The master key comes from, in order:
 
-1. a systemd credential (`homebase service install` sets this up, encrypted
+1. [a key in AWS KMS](#a-key-in-aws-kms), when `HOMEBASE_MASTER_KEY_KMS_KEY`
+   names one;
+2. a systemd credential (`homebase service install` sets this up, encrypted
    with the TPM or the host key where systemd 250 or later is present);
-2. the file named by `HOMEBASE_MASTER_KEY_FILE`;
-3. `master.key` in the state directory, created on first start with mode 0600.
+3. the file named by `HOMEBASE_MASTER_KEY_FILE`;
+4. `master.key` in the state directory, created on first start with mode 0600.
 
-The third option keeps the master key beside the database it protects. That
+The last option keeps the master key beside the database it protects. That
 stops a key from being read through the API or out of a database copy alone,
 but not from a backup that holds both files.
+
+### A key in AWS KMS
+
+```bash
+HOMEBASE_MASTER_KEY_KMS_KEY=alias/homebase   # a key id, an alias or an ARN
+```
+
+With this set, the master key is nowhere on disk. The state directory holds
+`master.key.kms`, the master key as KMS wrapped it, which only KMS can turn
+back and only for a caller the KMS key's policy allows. Each start is one
+call to KMS, which CloudTrail records, and a start that KMS refuses is no
+start: the gateway says who refused and why, and exits.
+
+- **A new gateway** asks KMS to make the key (`GenerateDataKey`), uses it,
+  and keeps only the wrapped form.
+- **A gateway that has a master key** keeps it, since what is stored was
+  sealed under it: KMS wraps the one it has (`Encrypt`). The plain copy is
+  left where it was, and the log and `homebase doctor` say so until it is
+  removed. Remove it once the gateway has started without complaint.
+- **Every later start** asks KMS to unwrap it (`Decrypt`), naming the KMS
+  key, so a file wrapped under another key is refused.
+
+Credentials and the region come from where the AWS SDK finds them: the role
+of the instance, of an ECS task or of an EKS pod, the environment, or a
+profile. The gateway stores none. A key named by its ARN is asked for in the
+ARN's region; otherwise set `AWS_REGION`. Every call carries the encryption
+context `homebase=master-key`, so the role needs no more than this:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["kms:Decrypt", "kms:GenerateDataKey", "kms:Encrypt"],
+  "Resource": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+  "Condition": {
+    "StringEquals": { "kms:EncryptionContext:homebase": "master-key" }
+  }
+}
+```
+
+`GenerateDataKey` is used by the first start of a new gateway and `Encrypt`
+by the first start of one that had a key; after that `Decrypt` is enough.
+To recover the provider keys elsewhere you need the database, the wrapped
+file and the use of the KMS key: back up the first two together, and keep
+the KMS key from being deleted.
+
+In a container the setting is an environment variable. For a gateway
+installed as a service it goes in the unit's environment (`sudo systemctl
+edit homebase`, then `Environment=HOMEBASE_MASTER_KEY_KMS_KEY=...` under
+`[Service]`).
+
+This has been run end to end against a stand-in that speaks KMS's protocol
+and checks how each call is signed, with the real AWS SDK in the gateway. It
+has not yet been run against AWS itself, nor under the systemd unit. The SDK
+adds about 8 MB to the binary.
 
 A stored key is bound to the addresses it was entered for. If a provider's
 base URL is later changed to a different host, port or scheme, the gateway
@@ -1267,6 +1324,55 @@ Independently of that, the gateway never applies its keyless loopback
 allowance to a request that carries reverse-proxy headers (`X-Forwarded-*`,
 `Forwarded`, `Tailscale-*`), refuses Funnel traffic outright, and removes
 those headers, including your Tailscale login, before forwarding to a provider.
+
+## In a container
+
+[`Dockerfile`](Dockerfile) builds an image with the `homebase` binary and
+nothing else: no shell, no package manager, and a user that is not root.
+Releases push it for amd64 and arm64 as `ghcr.io/tjameswilliams/homebase`.
+
+```bash
+docker build -t homebase .
+docker run -d --name homebase -p 8787:8787 \
+  -v homebase:/var/lib/homebase --stop-timeout 130 homebase
+docker exec homebase homebase client add laptop    # then use it as anywhere
+docker exec homebase homebase doctor
+```
+
+- **Administration** is `docker exec <container> homebase ...`, which
+  reaches the admin socket inside the container, or `homebase --url` from
+  elsewhere with a client key of the `admin` role.
+- **Listening.** The container serves `0.0.0.0:8787`. A gateway that
+  listens beyond loopback refuses every inference request until a client
+  key exists, so a new container is closed, not open.
+- **State** is `/var/lib/homebase`: the database and, unless
+  [a KMS key is named](#a-key-in-aws-kms), the master key. It must be a
+  volume on a local disk. The database is SQLite in write-ahead mode, which
+  does not work on a network filesystem, and it is one database for one
+  process: run one container on it.
+- **Stopping.** The gateway lets streams under way finish for up to two
+  minutes, so give it that long to stop.
+- **The log** is [JSON](#the-log-as-json) on stderr. Other settings come
+  from the environment (`HOMEBASE_MASTER_KEY_KMS_KEY`, `HOMEBASE_LOG`) or
+  from a config file mounted in and named by `HOMEBASE_CONFIG`.
+
+On AWS that means an EC2 instance, or ECS on EC2, with the state on an EBS
+volume and snapshots for backup; not Fargate with EFS. In front of it, an
+Application Load Balancer or Tailscale provides TLS:
+
+- Raise the load balancer's idle timeout from its 60 seconds: the gateway
+  allows a provider 300 seconds to start answering and 300 seconds of
+  silence in a stream.
+- Use `/healthz` as the health check, and list the load balancer's subnets
+  in [`trusted_proxies`](#where-a-request-came-from) so that the request
+  log names the sender and not the load balancer.
+- Give the instance or task a role that may use the KMS key. Under Docker on
+  a plain EC2 instance the container reaches the instance's role only if the
+  instance metadata hop limit is 2; an ECS task gets its own role without
+  that.
+
+The image has been built and run in a Linux virtual machine. It has not
+been run on AWS, and nothing here has been tested behind a load balancer.
 
 ## Watching it
 
@@ -1534,6 +1640,8 @@ across a restart.
 | `crates/homebase/src/tools.rs` | the reading of a message to a proxied MCP server, for a client key granted only some of the server's tools |
 | `crates/homebase/src/gate.rs` | the reading of what a client sends over a WebSocket, for a client key whose model matters |
 | `crates/homebase/src/remote.rs`, `metrics.rs` | the address a request came from, and the figures a monitoring system collects |
+| `crates/homebase/src/kms.rs` | the master key kept wrapped by a key in AWS KMS |
+| `Dockerfile` | the gateway's container image |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |
@@ -1569,8 +1677,12 @@ targets with [`packaging/build-release.sh`](packaging/build-release.sh):
 for each, a tarball with the gateway and the desktop window (on macOS as
 `Homebase.app`, made by [`packaging/macos/bundle.sh`](packaging/macos/bundle.sh)),
 and on Linux the `homebase` and `homebase-desktop` Debian packages. It
-publishes a GitHub release, and writes the formula to
-[the tap](https://github.com/tjameswilliams/homebrew-tap). The
+publishes a GitHub release, writes the formula to
+[the tap](https://github.com/tjameswilliams/homebrew-tap), and builds the
+[container image](#in-a-container) on a runner of each architecture, runs
+it, and pushes it to `ghcr.io/tjameswilliams/homebase` under the version
+and `latest`. The first image pushed is a private package: make it public
+once, under Packages on GitHub. The
 [apt workflow](.github/workflows/apt-repo.yml) then rebuilds the apt
 repository from the latest releases and publishes it with GitHub Pages.
 

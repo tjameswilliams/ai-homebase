@@ -139,7 +139,19 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 _ => report.ok(format!("state directory {} is private", state_dir.display())),
             }
             let key = state_dir.join("master.key");
-            if let Some(mode) = mode_of(&key) {
+            let wrapped = state_dir.join(homebase::kms::WRAPPED_NAME);
+            if wrapped.exists() {
+                report.ok(format!(
+                    "the master key is kept wrapped by AWS KMS in {}; a copy of the state directory cannot read the provider keys without that KMS key",
+                    wrapped.display()
+                ));
+                if key.exists() {
+                    report.warn(format!(
+                        "the master key is also still in {}, where it was before it was wrapped; remove that file once the gateway has started without it",
+                        key.display()
+                    ));
+                }
+            } else if let Some(mode) = mode_of(&key) {
                 if mode & 0o077 != 0 {
                     report.fail(format!(
                         "master key file {} is readable by other users (mode {mode:o}); run: chmod 600 {}",

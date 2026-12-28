@@ -35,6 +35,17 @@ impl MasterKey {
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)
     }
+
+    /// The key as the 32 bytes it is.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let bytes = <[u8; 32]>::try_from(bytes)
+            .map_err(|_| anyhow!("a master key is 32 bytes, and this is {}", bytes.len()))?;
+        Ok(Self(bytes))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl Drop for MasterKey {
@@ -124,28 +135,58 @@ impl MasterKeyProvider for Ephemeral {
     }
 }
 
-/// Pick the key provider for this environment: a systemd credential when one
-/// was delivered, then an explicitly named key file, then a key file beside
-/// the database.
+/// The master key this environment already holds, if it holds one: a
+/// systemd credential when one was delivered, then an explicitly named key
+/// file, then a key file beside the database.
+fn held(
+    state_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<Box<dyn MasterKeyProvider>> {
+    if let Some(dir) = env("CREDENTIALS_DIRECTORY") {
+        let path = Path::new(&dir).join(CREDENTIAL_NAME);
+        if path.exists() {
+            return Some(Box::new(SystemdCredential { path }));
+        }
+    }
+    if let Some(path) = env("HOMEBASE_MASTER_KEY_FILE") {
+        return Some(Box::new(KeyFile {
+            path: path.into(),
+            create: false,
+        }));
+    }
+    let path = state_dir.join("master.key");
+    path.exists().then(|| {
+        Box::new(KeyFile {
+            path,
+            create: false,
+        }) as Box<dyn MasterKeyProvider>
+    })
+}
+
+/// Pick the key provider for this environment: a key in AWS KMS when one is
+/// named, then whichever of a systemd credential, an explicitly named key
+/// file and a key file beside the database is there, and failing all of
+/// them a new key file beside the database.
 pub fn default_provider(
     state_dir: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Box<dyn MasterKeyProvider> {
-    if let Some(dir) = env("CREDENTIALS_DIRECTORY") {
-        let path = Path::new(&dir).join(CREDENTIAL_NAME);
-        if path.exists() {
-            return Box::new(SystemdCredential { path });
-        }
-    }
-    if let Some(path) = env("HOMEBASE_MASTER_KEY_FILE") {
-        return Box::new(KeyFile {
-            path: path.into(),
-            create: false,
+    let held = held(state_dir, env);
+    if let Some(key_id) = env(crate::kms::KEY_ENV)
+        .map(|key_id| key_id.trim().to_owned())
+        .filter(|key_id| !key_id.is_empty())
+    {
+        return Box::new(crate::kms::KmsWrapped {
+            key_id,
+            path: state_dir.join(crate::kms::WRAPPED_NAME),
+            existing: held,
         });
     }
-    Box::new(KeyFile {
-        path: state_dir.join("master.key"),
-        create: true,
+    held.unwrap_or_else(|| {
+        Box::new(KeyFile {
+            path: state_dir.join("master.key"),
+            create: true,
+        })
     })
 }
 
@@ -303,6 +344,57 @@ pub fn hash_client_key(key: &str) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_master_key_comes_from_kms_when_a_key_there_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            default_provider(dir.path(), &move |name| {
+                pairs
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, value)| value.clone())
+            })
+            .describe()
+        };
+        let beside = format!("key file {}", dir.path().join("master.key").display());
+        assert_eq!(chosen(&[]), beside);
+        assert_eq!(
+            chosen(&[("HOMEBASE_MASTER_KEY_FILE", "/etc/homebase/key")]),
+            "key file /etc/homebase/key"
+        );
+        // A KMS key comes first, whatever else is set.
+        let wrapped = format!(
+            "AWS KMS key alias/homebase, wrapped in {}",
+            dir.path().join("master.key.kms").display()
+        );
+        assert_eq!(
+            chosen(&[(crate::kms::KEY_ENV, " alias/homebase ")]),
+            wrapped
+        );
+        assert_eq!(
+            chosen(&[
+                (crate::kms::KEY_ENV, "alias/homebase"),
+                ("HOMEBASE_MASTER_KEY_FILE", "/etc/homebase/key"),
+            ]),
+            wrapped
+        );
+        // One that names nothing is not one.
+        assert_eq!(chosen(&[(crate::kms::KEY_ENV, "  ")]), beside);
+    }
+
+    #[test]
+    fn a_master_key_is_32_bytes() {
+        let key = MasterKey::generate().unwrap();
+        let same = MasterKey::from_bytes(key.bytes()).unwrap();
+        assert_eq!(same.to_hex(), key.to_hex());
+        assert!(MasterKey::from_bytes(&[0; 31]).is_err());
+        assert!(MasterKey::from_bytes(&[0; 64]).is_err());
+    }
 
     #[test]
     fn seals_and_opens_only_with_the_same_key_and_context() {

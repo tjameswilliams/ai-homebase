@@ -18,6 +18,7 @@ pub mod events;
 mod form;
 mod gate;
 pub mod gateway;
+pub mod kms;
 mod ledger;
 pub mod lifecycle;
 pub mod limits;

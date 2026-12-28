@@ -1,0 +1,17 @@
+# Everything the image is not built from.
+/target
+/dist
+/.git
+/.github
+/.claude
+/reports
+/research_notes
+/state
+/homebase.toml
+*.env
+*.db
+*.db-wal
+*.db-shm
+master.key
+master.key.kms
+.DS_Store

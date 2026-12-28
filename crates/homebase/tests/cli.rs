@@ -105,6 +105,10 @@ fn base_command(dir: &Path) -> Command {
         "HOMEBASE_MASTER_KEY_FILE",
         "HOMEBASE_LOG",
         "HOMEBASE_LOG_FORMAT",
+        "HOMEBASE_MASTER_KEY_KMS_KEY",
+        "AWS_PROFILE",
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_KMS",
         "NOTIFY_SOCKET",
         "WATCHDOG_USEC",
         "CREDENTIALS_DIRECTORY",
@@ -267,6 +271,316 @@ async fn the_daemon_writes_its_log_as_json_when_asked() {
     assert_eq!(refused["status"], 404);
     assert_eq!(refused["asked"], "nowhere");
     assert_eq!(refused["remote"], "127.0.0.1");
+}
+
+/// A stand-in for AWS KMS: it wraps a key by writing the name of the KMS
+/// key in front of it and turning every bit over, unwraps what it wrapped
+/// under the same name and context, and remembers what it was asked.
+#[derive(Clone, Default)]
+struct Kms {
+    /// The operation, the request and the `Authorization` it came with.
+    asked: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value, String)>>>,
+    /// Refuse everything, as KMS does for a role its key policy leaves out.
+    deny: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Kms {
+    fn operations(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|(operation, ..)| operation.clone())
+            .collect()
+    }
+
+    async fn start(&self) -> std::net::SocketAddr {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        fn wrap(key_id: &str, plain: &[u8]) -> Vec<u8> {
+            let mut wrapped = format!("{key_id}|").into_bytes();
+            wrapped.extend(plain.iter().map(|byte| !byte));
+            wrapped
+        }
+        fn error(kind: &str, message: &str) -> axum::response::Response {
+            (
+                StatusCode::BAD_REQUEST,
+                [("content-type", "application/x-amz-json-1.1")],
+                serde_json::json!({"__type": kind, "message": message}).to_string(),
+            )
+                .into_response()
+        }
+        async fn answer(
+            State(kms): State<Kms>,
+            headers: HeaderMap,
+            body: String,
+        ) -> axum::response::Response {
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let operation = header("x-amz-target")
+                .trim_start_matches("TrentService.")
+                .to_owned();
+            let asked: serde_json::Value = serde_json::from_str(&body).unwrap();
+            kms.asked.lock().unwrap().push((
+                operation.clone(),
+                asked.clone(),
+                header("authorization"),
+            ));
+            if kms.deny.load(std::sync::atomic::Ordering::Relaxed) {
+                return error(
+                    "AccessDeniedException",
+                    "User: arn:aws:sts::111122223333:assumed-role/gateway/i-0abc is not authorized to perform this operation",
+                );
+            }
+            let key_id = asked["KeyId"].as_str().unwrap_or_default();
+            if asked["EncryptionContext"] != serde_json::json!({"homebase": "master-key"}) {
+                return error("InvalidCiphertextException", "");
+            }
+            let bytes = |name: &str| STANDARD.decode(asked[name].as_str().unwrap()).unwrap();
+            let answer = match operation.as_str() {
+                "GenerateDataKey" => {
+                    assert_eq!(asked["KeySpec"], "AES_256");
+                    let plain = [0x5a_u8; 32];
+                    serde_json::json!({
+                        "KeyId": key_id,
+                        "Plaintext": STANDARD.encode(plain),
+                        "CiphertextBlob": STANDARD.encode(wrap(key_id, &plain)),
+                    })
+                }
+                "Encrypt" => serde_json::json!({
+                    "KeyId": key_id,
+                    "CiphertextBlob": STANDARD.encode(wrap(key_id, &bytes("Plaintext"))),
+                }),
+                "Decrypt" => {
+                    let wrapped = bytes("CiphertextBlob");
+                    let prefix = format!("{key_id}|").into_bytes();
+                    let Some(turned) = wrapped.strip_prefix(&prefix[..]) else {
+                        return error(
+                            "IncorrectKeyException",
+                            "The key ID in the request does not identify a CMK that can perform this operation.",
+                        );
+                    };
+                    let plain: Vec<u8> = turned.iter().map(|byte| !byte).collect();
+                    serde_json::json!({"KeyId": key_id, "Plaintext": STANDARD.encode(plain)})
+                }
+                other => return error("UnknownOperationException", other),
+            };
+            (
+                [("content-type", "application/x-amz-json-1.1")],
+                answer.to_string(),
+            )
+                .into_response()
+        }
+
+        let app = axum::Router::new()
+            .fallback(axum::routing::post(answer))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+}
+
+/// What the gateway's provider sends upstream as its key: proof that the
+/// stored key was opened with the right master key.
+async fn key_sent_upstream(daemon: &Daemon) -> String {
+    let echoed: serde_json::Value = reqwest::Client::new()
+        .post(format!("{}/m/v1/chat/completions", daemon.url()))
+        .json(&serde_json::json!({"model": "x"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    echoed["headers"]["authorization"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Register the provider `m` at the mock, with a key.
+fn register(dir: &Path, mock: std::net::SocketAddr) {
+    ok(cli(
+        dir,
+        &[
+            "provider",
+            "add",
+            "m",
+            "--openai-url",
+            &format!("http://{mock}/m"),
+        ],
+    ));
+    ok(cli_with_stdin(
+        dir,
+        &["provider", "set-key", "m"],
+        &format!("{UPSTREAM_KEY}\n"),
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_master_key_is_kept_wrapped_by_a_key_in_aws_kms() {
+    let mock = spawn_mock().await;
+    let kms = Kms::default();
+    let endpoint = format!("http://{}", kms.start().await);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let nowhere = dir.join("no-such-file");
+    let nowhere = nowhere.to_str().unwrap();
+    // As on an instance with a role, except that the credentials are given
+    // and KMS is the stand-in. Nothing of this machine's own AWS setup.
+    let aws = |key: &'static str| {
+        vec![
+            ("HOMEBASE_MASTER_KEY_KMS_KEY", key),
+            ("AWS_ENDPOINT_URL", endpoint.as_str()),
+            ("AWS_REGION", "eu-west-1"),
+            ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            ),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+            ("AWS_CONFIG_FILE", nowhere),
+            ("AWS_SHARED_CREDENTIALS_FILE", nowhere),
+        ]
+    };
+    let state = dir.join("state");
+    let wrapped = state.join("master.key.kms");
+
+    // A new gateway: KMS makes the key, and only its wrapped form is kept.
+    let daemon = Daemon::start(dir, free_port(), &aws("alias/homebase"));
+    assert!(!state.join("master.key").exists());
+    assert_eq!(mode(&wrapped), 0o600);
+    let kept = std::fs::read_to_string(&wrapped).unwrap();
+    assert!(
+        !kept.contains(&"5a".repeat(32)),
+        "the key itself was written down"
+    );
+    let status: serde_json::Value =
+        serde_json::from_str(&ok(cli(dir, &["status", "--json"]))).unwrap();
+    assert!(
+        status["master_key_source"]
+            .as_str()
+            .unwrap()
+            .starts_with("AWS KMS key alias/homebase, wrapped in "),
+        "{status}"
+    );
+    assert_eq!(kms.operations(), ["GenerateDataKey"]);
+    {
+        let asked = kms.asked.lock().unwrap();
+        let (_, request, signed) = &asked[0];
+        assert_eq!(request["KeyId"], "alias/homebase");
+        // Signed as the SDK signs, for KMS in the region that was set.
+        assert!(
+            signed.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")
+                && signed.contains("/eu-west-1/kms/aws4_request"),
+            "{signed}"
+        );
+    }
+    register(dir, mock.addr);
+    let sent = format!("Bearer {UPSTREAM_KEY}");
+    assert_eq!(key_sent_upstream(&daemon).await, sent);
+    assert!(daemon.stop().success());
+
+    // The next start asks KMS to unwrap it, and what was stored opens.
+    let daemon = Daemon::start(dir, free_port(), &aws("alias/homebase"));
+    assert_eq!(kms.operations(), ["GenerateDataKey", "Decrypt"]);
+    assert_eq!(key_sent_upstream(&daemon).await, sent);
+    assert!(!daemon.log().contains("still readable"), "{}", daemon.log());
+    assert!(daemon.stop().success());
+
+    // A start that KMS refuses is no start, and says who refused and why.
+    let refused = |key: &'static str| {
+        let mut command = base_command(dir);
+        command
+            .args(["serve", "--state-dir"])
+            .arg(&state)
+            .args(["--listen", "127.0.0.1:0", "--socket"])
+            .arg(Daemon::socket(dir));
+        for (name, value) in aws(key) {
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    kms.deny.store(true, std::sync::atomic::Ordering::Relaxed);
+    let said = refused("alias/homebase");
+    assert!(
+        said.contains("AWS KMS did not unwrap the master key with alias/homebase")
+            && said.contains("AccessDeniedException")
+            && said.contains("is not authorized"),
+        "{said}"
+    );
+    kms.deny.store(false, std::sync::atomic::Ordering::Relaxed);
+    // So is one that names another KMS key than the one that wrapped it.
+    let said = refused("alias/another");
+    assert!(said.contains("IncorrectKeyException"), "{said}");
+    // And one whose file is not what the gateway wrote.
+    std::fs::write(&wrapped, "not a wrapped key\n").unwrap();
+    let said = refused("alias/homebase");
+    assert!(
+        said.contains("does not hold a wrapped master key"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&wrapped).unwrap(),
+        "not a wrapped key\n"
+    );
+
+    // A gateway that already has a master key keeps it: KMS wraps the one
+    // it has, and what was stored under it still opens.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state");
+    let daemon = Daemon::start(dir, free_port(), &[]);
+    register(dir, mock.addr);
+    assert!(daemon.stop().success());
+    let plain = std::fs::read_to_string(state.join("master.key")).unwrap();
+    let before = kms.operations().len();
+
+    let daemon = Daemon::start(dir, free_port(), &aws("alias/homebase"));
+    assert_eq!(kms.operations()[before..], ["Encrypt"]);
+    assert_eq!(key_sent_upstream(&daemon).await, sent);
+    assert_eq!(mode(&state.join("master.key.kms")), 0o600);
+    // The plain file is left for its owner to remove, and said to be there.
+    assert_eq!(
+        std::fs::read_to_string(state.join("master.key")).unwrap(),
+        plain
+    );
+    assert!(
+        daemon.log().contains("wrapped the master key with AWS KMS"),
+        "{}",
+        daemon.log()
+    );
+    assert!(daemon.stop().success());
+    let daemon = Daemon::start(dir, free_port(), &aws("alias/homebase"));
+    assert!(
+        daemon.log().contains("also still readable"),
+        "{}",
+        daemon.log()
+    );
+    assert!(daemon.stop().success());
+
+    // Without the plain file the gateway starts from KMS alone.
+    std::fs::remove_file(state.join("master.key")).unwrap();
+    let daemon = Daemon::start(dir, free_port(), &aws("alias/homebase"));
+    assert_eq!(
+        kms.operations()[before..],
+        ["Encrypt", "Decrypt", "Decrypt"]
+    );
+    assert_eq!(key_sent_upstream(&daemon).await, sent);
+    assert!(!state.join("master.key").exists());
+    assert!(daemon.stop().success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

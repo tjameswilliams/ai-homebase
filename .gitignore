@@ -18,3 +18,4 @@
 *.db-shm
 master.key
 *.snap.new
+master.key.kms
