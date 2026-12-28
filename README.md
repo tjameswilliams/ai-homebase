@@ -53,7 +53,7 @@ Version 0.1. It runs on Linux and macOS.
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
-| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message. Not yet released | |
+| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
