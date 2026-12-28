@@ -635,7 +635,7 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 |---|---|---|
 | 1 Providers | each provider, its key state, balance, last check and request count; details, usage and models of the selected one | `a` add, `e` edit, `s` set key, `x` delete key, `space` on/off, `t` test, `T` test all, `m` models, `b` read the balance now, `B` enter a starting balance, `c` client settings, `d` remove |
 | 2 Usage | requests, tokens, characters, audio, images and estimated cost by provider and model | `p` today, 24 hours, 7 days or 30 days |
-| 3 Client keys | names, roles, the first characters of each key and the MCP servers it may reach | `a` create (the key is shown once), `e` choose the MCP servers it reaches, `d` remove |
+| 3 Client keys | each key, its role, whether it works, and what it may use and reach; for the selected one its expiry and note, its rules for providers and models, and each of its [limits](#limits-on-use) with what is used, what is left and when the count starts again | `a` create (the key is shown once), `e` choose the MCP servers it reaches, `d` remove |
 | 4 Activity | requests as they finish (with token counts in a wide window), and changes, since the interface was opened | |
 | 5 Audit log | who changed what, with the selected entry in full | |
 | 6 Status | version, uptime, addresses, open access, key storage, whether approvals are on | |
@@ -644,6 +644,14 @@ gateway's address and a client key with the role `read` (to look) or `admin`
 
 In the Providers list an estimated balance is marked `~`, an old reading
 `old`, and the detail pane spells out where the figure comes from.
+
+In the Client keys view, what a key has used under its limits is read for
+the key that is selected, and again within a few seconds of requests
+finishing, so the figures move while it is watched. A limit that is used up
+says so, and so does one that answers went by without being counted. The
+view shows a key's rules, expiry and limits; they are changed with
+`homebase client scope`, `enable`, `disable`, `expire`, `limit` and
+`unlimit`.
 
 `tab` or `1`-`8` switches view, `?` lists the keys of the view it is
 pressed on, `q` quits. In a window too narrow for them the view titles lose

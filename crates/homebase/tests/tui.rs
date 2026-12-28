@@ -14,14 +14,15 @@ use homebase::tui::{keys, view};
 use homebase_api::{
     AddPasskey, Anchor, Approvals, AuditEntry, BalanceKind, BalancePart, BalanceSource,
     BalanceSpec, BalanceView, Change, ClientConfig, ClientView, CreateClient, CreateProvider,
-    Detail, EstimateView, Event, EventKind, KeyView, McpServerSpec, McpServerView, McpTestResult,
-    Money, NamedAuth, PendingChange, PendingState, ProviderSpec, ProviderView, RequestSummary,
-    Role, Settings, Snippet, Source, Status, SurfaceSpec, TemplateView, TestResult, UpdateProvider,
-    Usage, UsageBy, UsageReport, UsageRow,
+    Decimal, Detail, EstimateView, Event, EventKind, KeyView, LimitMetric, LimitPeriod, LimitSpec,
+    LimitView, McpServerSpec, McpServerView, McpTestResult, Money, NamedAuth, PendingChange,
+    PendingState, ProviderSpec, ProviderView, RequestSummary, Role, Settings, Snippet, Source,
+    Status, SurfaceSpec, TemplateView, TestResult, UpdateProvider, Usage, UsageBy, UsageReport,
+    UsageRow,
 };
 use homebase_app_state::{
-    Action, Link, Loadable, Loaded, McpTestState, Modal, Model, ModelsState, Msg, Outcome, Period,
-    ProviderStats, Session, Tab, TestState, UsageSheet, update,
+    Action, Command, Link, Loadable, Loaded, McpTestState, Modal, Model, ModelsState, Msg, Outcome,
+    Period, ProviderStats, Session, Tab, TestState, UsageSheet, update,
 };
 use homebase_client::{Client, Endpoint};
 use ratatui::Terminal;
@@ -930,6 +931,139 @@ fn the_mcp_servers_view_looks_like_this() {
     insta::assert_snapshot!("client_grants_with_error", render(&model, 100, 18));
 }
 
+fn limit(rule: &str, metric: LimitMetric, amount: &str, period: LimitPeriod) -> LimitSpec {
+    LimitSpec {
+        rule: rule.into(),
+        metric,
+        amount: amount.parse().unwrap(),
+        currency: (metric == LimitMetric::Cost).then(|| "USD".to_owned()),
+        period,
+    }
+}
+
+fn standing(limit: &LimitSpec, used: &str, resets_in: i64, unmetered: u64) -> LimitView {
+    let used: Decimal = used.parse().unwrap();
+    LimitView {
+        limit: limit.clone(),
+        used,
+        left: limit
+            .amount
+            .checked_sub(used)
+            .filter(|left| *left > Decimal::ZERO)
+            .unwrap_or(Decimal::ZERO),
+        period_start: NOW - 3600,
+        resets_at: NOW + resets_in,
+        unmetered,
+    }
+}
+
+#[test]
+fn the_client_keys_view_looks_like_this() {
+    let mut model = sample();
+    // A key held to some models and servers, with limits, a note and an
+    // expiry; and one that was switched off.
+    let limits = vec![
+        limit("*", LimitMetric::Requests, "600", LimitPeriod::Hour),
+        limit(
+            "openai/gpt-5*",
+            LimitMetric::Tokens,
+            "2000000",
+            LimitPeriod::Day,
+        ),
+        limit("openai", LimitMetric::Cost, "25", LimitPeriod::Month),
+    ];
+    let Loadable::Ready(clients) = &mut model.clients else {
+        unreachable!()
+    };
+    clients.push(ClientView {
+        name: "team-ci".into(),
+        role: Role::Inference,
+        source: Source::Stored,
+        prefix: "hb_7a1e".into(),
+        created_at: NOW - 86_400 * 12,
+        mcp: vec!["notes/search*".into(), "wiki".into()],
+        allow: vec!["anthropic".into(), "openai/gpt-5*".into()],
+        disabled: false,
+        expires_at: Some(NOW + 86_400 * 30),
+        note: Some("the build machines".into()),
+        last_used_at: Some(NOW - 140),
+        limits: limits.clone(),
+    });
+    clients.push(ClientView {
+        name: "old-laptop".into(),
+        role: Role::Inference,
+        source: Source::Stored,
+        prefix: "hb_0b5e".into(),
+        created_at: NOW - 86_400 * 200,
+        mcp: Vec::new(),
+        allow: Vec::new(),
+        disabled: true,
+        expires_at: Some(NOW - 86_400 * 3),
+        note: None,
+        last_used_at: None,
+        limits: Vec::new(),
+    });
+
+    // A key with no limits asks nothing of the gateway when it comes into
+    // view; one with limits has what it used read.
+    let reads = |commands: &[Command]| -> Vec<String> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::LoadClientLimits(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let to = |model: &mut Model, action| reads(&update(model, Msg::Action(action)));
+    assert!(to(&mut model, Action::GoTab(Tab::Clients)).is_empty());
+    assert!(to(&mut model, Action::Down).is_empty());
+    assert_eq!(to(&mut model, Action::Down), ["team-ci"]);
+    // Until that arrives, the limits are shown as they were set.
+    let waiting = render(&model, 124, 24);
+    assert!(waiting.contains("600 requests per hour"), "{waiting}");
+    assert!(waiting.contains("reading what is used"), "{waiting}");
+
+    update(
+        &mut model,
+        Msg::Loaded(Loaded::ClientLimits {
+            client: "team-ci".into(),
+            limits: vec![
+                standing(&limits[0], "42", 1_500, 0),
+                standing(&limits[1], "2000000", 9 * 3600, 3),
+                standing(&limits[2], "7.2531", 86_400 * 4, 0),
+            ],
+        }),
+    );
+    insta::assert_snapshot!("clients_wide", render(&model, 124, 24));
+    insta::assert_snapshot!("clients_narrow", render(&model, 84, 30));
+
+    // It is read again while the key stays in view: when requests have
+    // finished, and when the keys are listed anew after a change.
+    model.unsettled = true;
+    assert_eq!(reads(&update(&mut model, Msg::Tick(NOW + 2))), ["team-ci"]);
+    let listed = model.client_list().to_vec();
+    assert_eq!(
+        reads(&update(&mut model, Msg::Loaded(Loaded::Clients(listed)))),
+        ["team-ci"]
+    );
+    // Not from another view.
+    assert!(to(&mut model, Action::GoTab(Tab::Usage)).is_empty());
+    model.unsettled = true;
+    assert!(reads(&update(&mut model, Msg::Tick(NOW + 7))).is_empty());
+    assert_eq!(to(&mut model, Action::GoTab(Tab::Clients)), ["team-ci"]);
+
+    // A key that was switched off, and has expired too.
+    act(&mut model, Action::Down);
+    insta::assert_snapshot!("clients_switched_off", render(&model, 124, 24));
+
+    // What was read is not kept for a key whose limits were taken away.
+    let mut listed = model.client_list().to_vec();
+    listed[2].limits.clear();
+    update(&mut model, Msg::Loaded(Loaded::Clients(listed)));
+    assert!(model.client_limits.is_empty());
+}
+
 #[test]
 fn a_key_being_entered_is_never_drawn() {
     const KEY: &str = "sk-live-looking-7Q2xXvB81kPz";
@@ -1081,6 +1215,118 @@ impl Driver {
 
 fn socket_client(running: &common::Running) -> Client {
     Client::new(Endpoint::Unix(running.socket.clone().unwrap())).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_key_has_used_is_shown_as_it_is_used() {
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = socket_client(&running);
+    admin
+        .create_provider(&CreateProvider {
+            name: "m".into(),
+            spec: Some(ProviderSpec {
+                openai: surface(&format!("http://{}/m", mock.addr)),
+                ..ProviderSpec::default()
+            }),
+            ..CreateProvider::default()
+        })
+        .await
+        .unwrap();
+    admin.set_key("m", UPSTREAM_KEY).await.unwrap();
+    let secret = admin
+        .create_client(&CreateClient {
+            name: "caller".into(),
+            role: Role::Inference,
+            allow: Some(vec!["m/gpt-*".into()]),
+            ..CreateClient::default()
+        })
+        .await
+        .unwrap()
+        .key;
+    let requests = limit("m", LimitMetric::Requests, "3", LimitPeriod::Hour);
+    admin
+        .set_client_limits("caller", std::slice::from_ref(&requests))
+        .await
+        .unwrap();
+    let ask = async || {
+        reqwest::Client::new()
+            .post(format!("http://{}/m/chat/completions", running.addr))
+            .bearer_auth(&secret)
+            .json(&json!({"model": "gpt-x", "messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(ask().await, 200);
+
+    let mut ui = Driver {
+        session: Session::start(socket_client(&running)),
+        screens: VecDeque::new(),
+    };
+    ui.until("the keys are listed", |m| m.client_list().len() == 1)
+        .await;
+    // Nothing is read of a key that is not being looked at.
+    assert!(ui.session.model.client_limits.is_empty());
+    let used = |m: &Model, count: i64| {
+        m.client_limits
+            .get("caller")
+            .is_some_and(|limits| limits.len() == 1 && limits[0].used == Decimal::from_int(count))
+    };
+
+    ui.press(KeyCode::Char('3'));
+    ui.until("what the key used is read", |m| used(m, 1)).await;
+    let screen = ui.draw().to_owned();
+    for said in [
+        "switched on · role inference",
+        "m, the models named gpt-*",
+        "3 requests per hour at m",
+        "1 used · 2 left · starts again in",
+    ] {
+        assert!(
+            screen.contains(said),
+            "{said:?} is not on the screen:\n{screen}"
+        );
+    }
+
+    // More use is picked up while the key stays on screen, and so is the
+    // limit being reached.
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 200);
+    assert_eq!(ask().await, 429);
+    ui.until("the rest is read", |m| used(m, 3)).await;
+    assert!(ui.draw().contains("3 used · none left, so refused"));
+
+    // A change made elsewhere shows too: a limit raised, a key switched off.
+    admin
+        .set_client_limits(
+            "caller",
+            &[limit("m", LimitMetric::Requests, "10", LimitPeriod::Hour)],
+        )
+        .await
+        .unwrap();
+    ui.until("the new limit is read", |m| {
+        m.client_limits
+            .get("caller")
+            .is_some_and(|limits| limits[0].limit.amount == Decimal::from_int(10))
+    })
+    .await;
+    assert!(ui.draw().contains("10 requests per hour at m"));
+    admin
+        .update_client(
+            "caller",
+            &homebase_api::UpdateClient {
+                disabled: Some(true),
+                ..homebase_api::UpdateClient::default()
+            },
+        )
+        .await
+        .unwrap();
+    ui.until("the key is seen to be off", |m| m.client_list()[0].disabled)
+        .await;
+    assert!(ui.draw().contains("switched off: refused everywhere"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

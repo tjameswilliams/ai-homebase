@@ -213,6 +213,20 @@ async fn execute(client: &Client, tx: &UnboundedSender<Msg>, command: Command) {
         Command::LoadStatus => loaded(status().await),
         Command::LoadProviders => loaded(providers().await),
         Command::LoadClients => loaded(clients().await),
+        Command::LoadClientLimits(name) => loaded(match client.client_limits(&name).await {
+            Ok(limits) => Loaded::ClientLimits {
+                client: name,
+                limits,
+            },
+            // The key was removed a moment ago; the list will say so.
+            Err(Error::Api { status, .. }) if status == StatusCode::NOT_FOUND => {
+                Loaded::ClientLimits {
+                    client: name,
+                    limits: Vec::new(),
+                }
+            }
+            Err(e) => failed("the limits of a client key", e),
+        }),
         Command::LoadAudit => loaded(audit().await),
         Command::LoadPending => loaded(pending().await),
         Command::LoadBalances => loaded(balances().await),

@@ -4,9 +4,9 @@
 use homebase_api::{
     ALL_MCP_SERVERS, AuditEntry, AuthSpec, BalanceSource, BalanceView, Change, ClientConfig,
     ClientView, CreateClient, CreateMcpServer, CreateProvider, CreatedClient, Decimal, Event,
-    EventKind, McpServerSpec, McpServerView, McpTestResult, ModelsView, NamedAuth, PendingChange,
-    PendingState, ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source, Status,
-    SurfaceSpec, TemplateView, TestResult, UpdateMcpServer, UpdateProvider, UsageReport,
+    EventKind, LimitView, McpServerSpec, McpServerView, McpTestResult, ModelsView, NamedAuth,
+    PendingChange, PendingState, ProviderSpec, ProviderView, Role, SetAnchor, Settings, Source,
+    Status, SurfaceSpec, TemplateView, TestResult, UpdateMcpServer, UpdateProvider, UsageReport,
 };
 
 use crate::model::{
@@ -77,6 +77,11 @@ pub enum Loaded {
     McpServers(Vec<McpServerView>),
     Templates(Vec<TemplateView>),
     Clients(Vec<ClientView>),
+    /// Where one client key stands against its limits.
+    ClientLimits {
+        client: String,
+        limits: Vec<LimitView>,
+    },
     /// The key this client presents may not list client keys.
     ClientsForbidden(String),
     Audit(Vec<AuditEntry>),
@@ -167,6 +172,8 @@ pub enum Command {
     LoadProviders,
     LoadMcpServers,
     LoadClients,
+    /// What has been used under the limits of one client key.
+    LoadClientLimits(String),
     LoadStatus,
     LoadAudit,
     LoadPending,
@@ -243,7 +250,35 @@ pub fn load_usage(model: &Model) -> Command {
     }
 }
 
+/// The command that reads where the client key being looked at stands
+/// against its limits, if it has any.
+fn load_limits(model: &Model) -> Option<Command> {
+    let client = model
+        .selected_client()
+        .filter(|_| model.tab == Tab::Clients)?;
+    (!client.limits.is_empty()).then(|| Command::LoadClientLimits(client.name.clone()))
+}
+
 fn step(model: &mut Model, msg: Msg) -> Vec<Command> {
+    // The client key on screen, if one is.
+    let looked_at = |model: &Model| {
+        let client = model
+            .selected_client()
+            .filter(|_| model.tab == Tab::Clients)?;
+        Some(client.name.clone())
+    };
+    let before = looked_at(model);
+    let listed = matches!(msg, Msg::Loaded(Loaded::Clients(_)));
+    let mut commands = stepped(model, msg);
+    // What a key has used is read when the key comes into view, and again
+    // when the keys were listed anew, which a change to its limits causes.
+    if listed || looked_at(model) != before {
+        commands.extend(load_limits(model));
+    }
+    commands
+}
+
+fn stepped(model: &mut Model, msg: Msg) -> Vec<Command> {
     match msg {
         // Leaving always works, whatever is open.
         Msg::Action(Action::Quit) => {
@@ -281,6 +316,7 @@ fn step(model: &mut Model, msg: Msg) -> Vec<Command> {
                 model.unsettled = false;
                 commands.push(Command::LoadBalances);
                 commands.push(load_usage(model));
+                commands.extend(load_limits(model));
             }
             // A waiting change may have been approved elsewhere while the
             // feed was quiet, and it stops waiting after a day.
@@ -347,12 +383,22 @@ fn on_loaded(model: &mut Model, loaded: Loaded) {
         }
         Loaded::Clients(clients) => {
             let selected = model.selected_client().map(|c| c.name.clone());
+            // What was read for a key that is gone, or has no limits now,
+            // is not kept for a key of the same name later.
+            model.client_limits.retain(|name, _| {
+                clients
+                    .iter()
+                    .any(|c| c.name == *name && !c.limits.is_empty())
+            });
             model.clients = Loadable::Ready(clients);
             if let Some(index) =
                 selected.and_then(|name| model.client_list().iter().position(|c| c.name == name))
             {
                 model.selected.client = index;
             }
+        }
+        Loaded::ClientLimits { client, limits } => {
+            model.client_limits.insert(client, limits);
         }
         Loaded::ClientsForbidden(why) => model.clients = Loadable::Forbidden(why),
         Loaded::Audit(audit) => model.audit = audit,

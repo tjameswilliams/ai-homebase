@@ -732,43 +732,74 @@ fn clients(frame: &mut Frame, area: Rect, model: &Model) {
             },
         );
     }
+    // The keys, and beside or below them what the chosen one may do.
+    let beside = area.width >= 120;
+    let [keys, detail] = if beside {
+        Layout::horizontal([Constraint::Length(52), Constraint::Fill(1)]).areas(area)
+    } else {
+        let wanted = list.len() as u16 + 3;
+        Layout::vertical([
+            Constraint::Length(wanted.min(area.height / 2)),
+            Constraint::Fill(1),
+        ])
+        .areas(area)
+    };
+    // Beside the list, the pane says what a key may use and reach, so the
+    // list keeps its room for the names.
     let rows = list.iter().map(|c| {
-        Row::new([
+        let state = format::key_state(c, model.now);
+        let mut cells = vec![
             Cell::from(c.name.clone()),
             Cell::from(c.role.to_string()),
-            Cell::from(format!("{}…", c.prefix)),
-            Cell::from(format::source(c.source)),
-            Cell::from(format::ago(model.now, c.created_at)),
-            if c.mcp.is_empty() {
+            Cell::from(state).style(match state {
+                "on" => good(),
+                "off" => dim(),
+                _ => warn(),
+            }),
+            if c.limits.is_empty() {
+                Cell::from("-").style(dim())
+            } else {
+                Cell::from(c.limits.len().to_string())
+            },
+        ];
+        if !beside {
+            cells.push(if c.allow.is_empty() {
+                Cell::from("nothing").style(warn())
+            } else {
+                Cell::from(format::scope(&c.allow))
+            });
+            cells.push(if c.mcp.is_empty() {
                 Cell::from("-").style(dim())
             } else {
                 Cell::from(format::grants(&c.mcp))
-            },
-        ])
+            });
+        }
+        Row::new(cells)
     });
+    let header = ["Name", "Role", "State", "Limits", "May use", "MCP servers"];
+    let widths = [
+        Constraint::Fill(2),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(6),
+        Constraint::Fill(3),
+        Constraint::Fill(2),
+    ];
+    let shown = if beside { 4 } else { header.len() };
     table(
         frame,
-        area,
+        keys,
         format!("Client keys ({})", list.len()),
-        &[
-            "Name",
-            "Role",
-            "Key starts",
-            "Kept in",
-            "Created",
-            "MCP servers",
-        ],
-        &[
-            Constraint::Fill(1),
-            Constraint::Length(10),
-            Constraint::Length(14),
-            Constraint::Length(9),
-            Constraint::Length(10),
-            Constraint::Fill(1),
-        ],
+        &header[..shown],
+        &widths[..shown],
         rows,
         model.selected.client,
     );
+    if let Some(client) = model.selected_client() {
+        let mut sheet = Sheet::new(detail);
+        sheet.lines(&describe::client(model, client));
+        sheet.draw(frame, detail, &client.name);
+    }
 }
 
 fn activity(frame: &mut Frame, area: Rect, model: &Model) {

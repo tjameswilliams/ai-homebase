@@ -7,8 +7,8 @@
 //! how to act on a line in its own terms ([`Hint`]).
 
 use homebase_api::{
-    AuditEntry, BalanceSource, McpServerView, Money, PendingChange, PendingState, ProviderView,
-    RequestSummary, UsageReport, UsageRow, grant_reaches,
+    ALL_PROVIDERS, AuditEntry, BalanceSource, ClientView, McpServerView, Money, PendingChange,
+    PendingState, ProviderView, RequestSummary, Source, UsageReport, UsageRow, grant_reaches,
 };
 
 use crate::format;
@@ -642,6 +642,142 @@ pub fn mcp_server(model: &Model, s: &McpServerView) -> Lines {
             ),
         );
     }
+    sheet
+}
+
+// ---------------------------------------------------------------------------
+// Client keys
+// ---------------------------------------------------------------------------
+
+/// What a client key may do and where it stands: whether it works, what it
+/// may use, and what it has used of each of its limits.
+pub fn client(model: &Model, c: &ClientView) -> Lines {
+    let mut sheet = Lines::default();
+    let expired = c.expired(model.now);
+    let state = if c.disabled {
+        "switched off: refused everywhere until it is switched on"
+    } else if expired {
+        "expired: refused everywhere"
+    } else {
+        "switched on"
+    };
+    sheet.styled(
+        "State",
+        format!(
+            "{state} · role {} · kept in the {}",
+            c.role,
+            format::source(c.source)
+        ),
+        if c.disabled || expired {
+            Tone::Warn
+        } else {
+            Tone::Plain
+        },
+    );
+    match c.expires_at {
+        Some(at) if expired => sheet.styled(
+            "Expiry",
+            format!(
+                "expired {} ({} UTC)",
+                format::ago(model.now, at),
+                format::date_time(at)
+            ),
+            Tone::Warn,
+        ),
+        Some(at) => sheet.row(
+            "Expiry",
+            format!(
+                "{} ({} UTC)",
+                format::until(model.now, at),
+                format::date_time(at)
+            ),
+        ),
+        None => {}
+    }
+    if let Some(note) = &c.note {
+        sheet.row("Note", note);
+    }
+    let mut key = Vec::new();
+    if !c.prefix.is_empty() {
+        key.push(format!("starts {}…", c.prefix));
+    }
+    key.push(format!("created {}", format::ago(model.now, c.created_at)));
+    match c.last_used_at {
+        Some(at) => key.push(format!("last used {}", format::ago(model.now, at))),
+        // A key from the config file is not tracked.
+        None if c.source == Source::Config => {}
+        None => key.push("never used".to_owned()),
+    }
+    sheet.row("Key", key.join(" · "));
+
+    // What it may send inference to.
+    if c.allow.iter().any(|rule| rule == ALL_PROVIDERS) {
+        sheet.row("May use", "every provider and model");
+    } else if c.allow.is_empty() {
+        sheet.styled("May use", "nothing: no rule names a provider", Tone::Warn);
+    } else {
+        for (at, rule) in c.allow.iter().enumerate() {
+            let text = match rule.split_once('/') {
+                Some((provider, models)) => format!("{provider}, the models named {models}"),
+                None => format!("{rule}, every model"),
+            };
+            sheet.row(if at == 0 { "May use" } else { "" }, text);
+        }
+    }
+    if c.mcp.is_empty() {
+        sheet.styled("MCP servers", "none", Tone::Dim);
+    } else {
+        sheet.row("MCP servers", format::grants(&c.mcp));
+    }
+
+    // What it may use of that, and what it has.
+    if c.limits.is_empty() {
+        sheet.styled("Limits", "none", Tone::Dim);
+    }
+    let standing = model.client_limits.get(&c.name);
+    for (at, limit) in c.limits.iter().enumerate() {
+        sheet.row(if at == 0 { "Limits" } else { "" }, format::limit(limit));
+        let Some(view) = standing.and_then(|views| views.iter().find(|view| view.limit == *limit))
+        else {
+            sheet.styled("", "reading what is used…", Tone::Dim);
+            continue;
+        };
+        let used_up = view.left.is_zero();
+        sheet.styled(
+            "",
+            format!(
+                "{} used · {} · starts again {}",
+                format::limit_figure(limit, view.used),
+                if used_up {
+                    "none left, so refused".to_owned()
+                } else {
+                    format!("{} left", format::limit_figure(limit, view.left))
+                },
+                format::until(model.now, view.resets_at)
+            ),
+            if used_up { Tone::Warn } else { Tone::Dim },
+        );
+        if view.unmetered > 0 {
+            sheet.styled(
+                "",
+                format!(
+                    "{} not counted: what {} used could not be read or priced",
+                    if view.unmetered == 1 {
+                        "1 answer was".to_owned()
+                    } else {
+                        format!("{} answers were", view.unmetered)
+                    },
+                    if view.unmetered == 1 { "it" } else { "they" }
+                ),
+                Tone::Warn,
+            );
+        }
+    }
+    sheet.gap();
+    sheet.text(
+        "Changed with homebase client scope, enable, disable, expire, limit and unlimit.",
+        Tone::Dim,
+    );
     sheet
 }
 

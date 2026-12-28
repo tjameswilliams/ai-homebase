@@ -1,8 +1,9 @@
 //! Text for values that every interface shows the same way.
 
 use homebase_api::{
-    ALL_MCP_SERVERS, AuthSpec, BalanceSource, BalanceView, Change, Decimal, McpServerView, Money,
-    NamedAuth, ProviderSpec, ProviderView, RequestSummary, Source, Usage, UsageRow,
+    ALL_MCP_SERVERS, ALL_PROVIDERS, AuthSpec, BalanceSource, BalanceView, Change, ClientView,
+    Decimal, LimitSpec, McpServerView, Money, NamedAuth, ProviderSpec, ProviderView,
+    RequestSummary, Source, Usage, UsageRow,
 };
 
 /// How long ago `then` was, as seen at `now` (both Unix seconds).
@@ -130,6 +131,83 @@ pub fn key_header(auth: Option<&AuthSpec>) -> String {
         }) => format!("{header}: {scheme}"),
         Some(AuthSpec::Custom { header, .. }) => header.clone(),
     }
+}
+
+/// How long until `then`, as seen at `now` (both Unix seconds), in its
+/// largest whole unit: `in 41m`.
+pub fn until(now: i64, then: i64) -> String {
+    match then - now {
+        s if s <= 0 => "now".to_owned(),
+        s if s < 120 => format!("in {s}s"),
+        s if s < 2 * 3600 => format!("in {}m", s / 60),
+        s if s < 2 * 86_400 => format!("in {}h", s / 3600),
+        s => format!("in {}d", s / 86_400),
+    }
+}
+
+/// The providers and models a client key may use, as a person writes
+/// them: `all`, or its rules.
+pub fn scope(allow: &[String]) -> String {
+    if allow.iter().any(|rule| rule == ALL_PROVIDERS) {
+        "all".to_owned()
+    } else {
+        allow.join(", ")
+    }
+}
+
+/// Whether a client key works now, in a word.
+pub fn key_state(client: &ClientView, now: i64) -> &'static str {
+    if client.disabled {
+        "off"
+    } else if client.expired(now) {
+        "expired"
+    } else {
+        "on"
+    }
+}
+
+/// A count with its thousands set apart, so that a long one can be read:
+/// `2,000,000`. What follows a decimal point is left as it is.
+pub fn grouped(number: &str) -> String {
+    let (whole, rest) = match number.find('.') {
+        Some(at) => number.split_at(at),
+        None => (number, ""),
+    };
+    let digits = whole.trim_start_matches('-');
+    let mut out = String::from(&whole[..whole.len() - digits.len()]);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out + rest
+}
+
+/// An amount under a limit, as a bare figure in what the limit counts:
+/// requests, tokens, or money in the limit's currency.
+pub fn limit_figure(limit: &LimitSpec, value: Decimal) -> String {
+    match limit.currency {
+        Some(_) => amount(value),
+        None => grouped(&value.to_string()),
+    }
+}
+
+/// A limit in words: `2,000,000 tokens per day at openai`.
+pub fn limit(limit: &LimitSpec) -> String {
+    let unit = match &limit.currency {
+        Some(currency) => currency.clone(),
+        None => limit.metric.to_string(),
+    };
+    let place = match limit.rule.as_str() {
+        ALL_PROVIDERS => String::new(),
+        rule => format!(" at {rule}"),
+    };
+    format!(
+        "{} {unit} per {}{place}",
+        limit_figure(limit, limit.amount),
+        limit.period
+    )
 }
 
 /// The MCP servers a client key may reach, as a person writes them.

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use homebase_api::{
-    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, McpServerSpec,
+    AuditEntry, BalanceView, ClientConfig, ClientView, Event, EventKind, LimitView, McpServerSpec,
     McpServerView, McpTestResult, PendingChange, PendingState, ProviderSpec, ProviderView, Role,
     Settings, Status, TemplateView, TestResult, UsageReport,
 };
@@ -390,6 +390,9 @@ pub struct Model {
     pub mcp_tests: BTreeMap<String, McpTestState>,
     pub templates: Vec<TemplateView>,
     pub clients: Loadable<Vec<ClientView>>,
+    /// Where a client key stands against its limits, as last read, by the
+    /// key's name. Read for the key that is being looked at.
+    pub client_limits: BTreeMap<String, Vec<LimitView>>,
     pub audit: Vec<AuditEntry>,
     /// Changes kept for approval: the waiting ones first, then the decided
     /// ones, each newest first.
@@ -435,6 +438,7 @@ impl Model {
             mcp_tests: BTreeMap::new(),
             templates: Vec::new(),
             clients: Loadable::Loading,
+            client_limits: BTreeMap::new(),
             audit: Vec::new(),
             pending: Vec::new(),
             activity: VecDeque::new(),
