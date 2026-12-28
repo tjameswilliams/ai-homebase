@@ -1,10 +1,13 @@
 //! `homebase doctor`: read-only checks of this installation. Nothing here
 //! changes anything, and nothing prints a secret.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use homebase::limits::{Priced, unpriced};
 use homebase::{Config, paths, tailnet};
+use homebase_api::{LimitMetric, ProviderView};
 
 use super::{Cli, connect, env, settings_path, systemd_version, tool_version};
 
@@ -157,6 +160,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
     }
 
     // -- providers ----------------------------------------------------------
+    let mut enabled: Vec<ProviderView> = Vec::new();
     if let Some(client) = &running {
         match client.providers().await {
             Err(e) => report.fail(format!("could not list providers: {e}")),
@@ -170,6 +174,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         report.info(format!("provider {name}: disabled, not tested"));
                         continue;
                     }
+                    enabled.push(provider.clone());
                     if let Some(key) = &provider.key
                         && !key.unbound_surfaces.is_empty()
                     {
@@ -199,6 +204,69 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         Err(e) => report.fail(format!("provider {name}: {e}")),
                     }
                 }
+            }
+        }
+    }
+
+    // -- limits on cost -----------------------------------------------------
+    // A limit on cost counts a request by a price, or by the provider's own
+    // figure. Where neither exists the request goes through uncounted.
+    if let Some(client) = &running
+        && !enabled.is_empty()
+        && let Ok(keys) = client.clients().await
+    {
+        let now = crate::ledger_cli::unix_now();
+        let limited: Vec<_> = keys
+            .iter()
+            .filter(|key| !key.disabled && key.expires_at.is_none_or(|at| at > now))
+            .filter(|key| key.limits.iter().any(|l| l.metric == LimitMetric::Cost))
+            .collect();
+        if !limited.is_empty() {
+            // The models of a provider are asked for only where its prices
+            // name some models and not the rest.
+            let mut listings: HashMap<&str, Vec<String>> = HashMap::new();
+            for provider in &enabled {
+                let partly = provider
+                    .spec
+                    .pricing
+                    .as_ref()
+                    .is_some_and(|pricing| !pricing.models.contains_key("*"));
+                if partly && let Ok(listing) = client.models(&provider.name, false).await {
+                    listings.insert(&provider.name, listing.models);
+                }
+            }
+            let priced: Vec<Priced<'_>> = enabled
+                .iter()
+                .map(|provider| Priced {
+                    name: &provider.name,
+                    pricing: provider.spec.pricing.as_ref(),
+                    models: listings.get(provider.name.as_str()).map(Vec::as_slice),
+                })
+                .collect();
+            // One line for each thing that is missing, with the keys it
+            // matters to, however many keys share it.
+            let mut gaps: BTreeMap<_, BTreeSet<&str>> = BTreeMap::new();
+            for key in &limited {
+                for limit in &key.limits {
+                    for gap in unpriced(&key.allow, limit, &priced) {
+                        gaps.entry(gap).or_default().insert(&key.name);
+                    }
+                }
+            }
+            if gaps.is_empty() {
+                report.ok(format!(
+                    "limits on cost: {} client key(s) have one, and everything they cover has a price",
+                    limited.len()
+                ));
+            }
+            for (gap, keys) in gaps {
+                let keys: Vec<&str> = keys.into_iter().collect();
+                report.warn(format!(
+                    "{}; this matters to the limit on cost of {}; set prices with `homebase provider price {}`",
+                    gap.reason,
+                    keys.join(", "),
+                    gap.provider
+                ));
             }
         }
     }

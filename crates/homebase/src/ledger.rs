@@ -40,7 +40,7 @@ const READ_WHEN_ACTIVE: Duration = Duration::from_secs(60);
 const STALE_AFTER_SECS: i64 = 45 * 60;
 /// The currency assumed for a cost the provider reported itself, when no
 /// prices or starting balance say otherwise.
-const REPORTED_COST_CURRENCY: &str = "USD";
+pub(crate) const REPORTED_COST_CURRENCY: &str = "USD";
 const NO_KEY: &str = "no key is stored for this provider, so its balance cannot be read";
 
 /// True when the balance address wants a key and none is stored. Such a

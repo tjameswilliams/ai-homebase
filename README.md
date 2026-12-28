@@ -890,6 +890,8 @@ than lose count:
   period, under NOT COUNTED, so that a limit which is not seeing a key's
   use does not read as one that is holding it. A limit on cost is only as
   good as the prices: set them for the models the key may use.
+  `homebase doctor` warns of each provider and model that a key's limit on
+  cost covers and that has no price in the limit's currency.
 
 What is counted is kept by the gateway apart from the request log, and
 written to the database every second, so a limit holds across a restart

@@ -316,6 +316,82 @@ async fn the_cli_manages_a_daemon_whose_state_survives_a_restart() {
     let report = ok(doctor);
     assert!(report.contains("[ ok ] provider m: answered"), "{report}");
     assert!(report.contains("0 failure(s)"), "{report}");
+    // No key has a limit on cost, so nothing is said about prices.
+    assert!(!report.contains("limit"), "{report}");
+
+    // A limit on cost is only as good as the prices: doctor says where a
+    // request would go through uncounted, and stops saying so once every
+    // model has a price.
+    let doctor = || ok(cli(dir, &["doctor"]));
+    ok(cli(
+        dir,
+        &["client", "limit", "laptop", "--cost", "5", "--per", "month"],
+    ));
+    let report = doctor();
+    assert!(
+        report.contains(
+            "[warn] provider m has no prices, so a limit on cost counts a request there only when m itself reports what it cost; this matters to the limit on cost of laptop; set prices with `homebase provider price m`"
+        ),
+        "{report}"
+    );
+    assert!(report.contains("0 failure(s)"), "{report}");
+    ok(cli(
+        dir,
+        &[
+            "provider", "price", "m", "model-a", "--input", "1", "--output", "2",
+        ],
+    ));
+    let report = doctor();
+    assert!(
+        report.contains("[warn] provider m has no price for model-b, so a limit on cost counts a request for it only when m itself reports what it cost; this matters"),
+        "{report}"
+    );
+    ok(cli(
+        dir,
+        &[
+            "client",
+            "limit",
+            "laptop",
+            "--cost",
+            "1",
+            "--per",
+            "day",
+            "--for",
+            "m/model-a",
+        ],
+    ));
+    ok(cli(
+        dir,
+        &["client", "unlimit", "laptop", "cost", "--per", "month"],
+    ));
+    let report = doctor();
+    assert!(
+        report.contains(
+            "[ ok ] limits on cost: 1 client key(s) have one, and everything they cover has a price"
+        ),
+        "{report}"
+    );
+    ok(cli(
+        dir,
+        &[
+            "client",
+            "limit",
+            "laptop",
+            "--cost",
+            "5",
+            "--per",
+            "month",
+            "--currency",
+            "EUR",
+        ],
+    ));
+    let report = doctor();
+    assert!(
+        report.contains("[warn] provider m is priced in USD, so a limit in EUR counts nothing there; this matters"),
+        "{report}"
+    );
+    ok(cli(dir, &["client", "unlimit", "laptop", "--all"]));
+    assert!(!doctor().contains("limit"));
 
     // The key is not on disk in plain text anywhere in the state directory.
     for entry in std::fs::read_dir(dir.join("state")).unwrap() {

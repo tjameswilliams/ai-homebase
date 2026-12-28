@@ -21,13 +21,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use axum::body::Body;
-use homebase_api::{Decimal, LimitMetric, LimitPeriod, LimitSpec, LimitView};
+use homebase_api::{Decimal, LimitMetric, LimitPeriod, LimitSpec, LimitView, PricingSpec};
 use http::header::RETRY_AFTER;
 use http::{HeaderValue, Response, StatusCode};
 
 use crate::balance::check_currency;
+use crate::ledger::REPORTED_COST_CURRENCY;
 use crate::proxy::gateway_error;
-use crate::scope::Rule;
+use crate::scope::{self, Access, Rule, Scope};
 
 /// The most limits one key may have.
 pub const LIMITS_LIMIT: usize = 50;
@@ -496,6 +497,125 @@ impl Counters {
     }
 }
 
+/// A provider as a limit on cost sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct Priced<'a> {
+    pub name: &'a str,
+    pub pricing: Option<&'a PricingSpec>,
+    /// The models the provider lists, where that is known.
+    pub models: Option<&'a [String]>,
+}
+
+/// Somewhere a limit on cost lets requests through without counting them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gap {
+    pub provider: String,
+    /// What is missing and what follows from it, as a clause that starts
+    /// with the provider: `provider m has no prices, so ...`.
+    pub reason: String,
+}
+
+/// Where `limit`, on a key allowed `allow`, cannot count what a request
+/// costs: for each of `providers` that both the limit and the key's rules
+/// cover, whether something there has no price in the limit's currency.
+/// Nothing for a limit that is not on cost.
+///
+/// A provider's own figure for a request is counted without any price, so
+/// a gap means requests are counted only where the provider gives one, or
+/// not at all where that figure would be in another currency.
+pub fn unpriced(allow: &[String], limit: &LimitSpec, providers: &[Priced<'_>]) -> Vec<Gap> {
+    let (Some(currency), Ok(rule), Ok(scope)) = (
+        limit
+            .currency
+            .as_deref()
+            .filter(|_| limit.metric == LimitMetric::Cost),
+        Rule::parse(&limit.rule),
+        Scope::parse(allow),
+    ) else {
+        return Vec::new();
+    };
+    let mut gaps = Vec::new();
+    for provider in providers {
+        let name = provider.name;
+        if rule.provider.as_deref().is_some_and(|named| named != name) {
+            continue;
+        }
+        let access = scope.access(name);
+        // A model a request of this key could name under this limit.
+        let in_play = |model: &str| {
+            rule.model
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(model))
+                && match access {
+                    Access::Refused => false,
+                    Access::Every => true,
+                    Access::Matching(patterns) => scope::allows(patterns, model),
+                }
+        };
+        let reason = match (access, provider.pricing) {
+            (Access::Refused, _) => continue,
+            (_, None) if currency == REPORTED_COST_CURRENCY => format!(
+                "provider {name} has no prices, so a limit on cost counts a request there only when {name} itself reports what it cost"
+            ),
+            (_, None) => format!(
+                "provider {name} has no prices, so a limit in {currency} counts nothing there"
+            ),
+            (_, Some(pricing)) if pricing.currency != currency => format!(
+                "provider {name} is priced in {}, so a limit in {currency} counts nothing there",
+                pricing.currency
+            ),
+            (_, Some(pricing)) if pricing.models.contains_key("*") => continue,
+            (access, Some(pricing)) => {
+                // The models to look up: the one the limit names, or those
+                // the provider lists, or failing that the ones the key's
+                // rules name outright.
+                let literal = |pattern: &scope::Pattern| {
+                    (!pattern.as_str().contains('*')).then(|| pattern.as_str().to_owned())
+                };
+                let named: Option<Vec<String>> = match (&rule.model, provider.models, access) {
+                    (Some(pattern), _, _) if literal(pattern).is_some() => {
+                        Some(literal(pattern).into_iter().collect())
+                    }
+                    (_, Some(models), _) => Some(models.to_vec()),
+                    (_, None, Access::Matching(patterns)) => patterns.iter().map(literal).collect(),
+                    (_, None, _) => None,
+                };
+                let Some(named) = named else {
+                    gaps.push(Gap {
+                        provider: name.to_owned(),
+                        reason: format!(
+                            "provider {name} has prices for some models only, and its models could not be listed to check them against"
+                        ),
+                    });
+                    continue;
+                };
+                let mut missing: Vec<&str> = named
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|model| in_play(model) && !pricing.models.contains_key(*model))
+                    .collect();
+                missing.sort_unstable();
+                missing.dedup();
+                let (shown, more) = missing.split_at(missing.len().min(3));
+                let list = match (shown, more.len()) {
+                    ([], _) => continue,
+                    (shown, 0) => shown.join(", "),
+                    (shown, more) => format!("{} and {more} more", shown.join(", ")),
+                };
+                format!(
+                    "provider {name} has no price for {list}, so a limit on cost counts a request for {} only when {name} itself reports what it cost",
+                    if missing.len() == 1 { "it" } else { "them" }
+                )
+            }
+        };
+        gaps.push(Gap {
+            provider: name.to_owned(),
+            reason,
+        });
+    }
+    gaps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +760,128 @@ mod tests {
                 model: false,
                 usage: true
             }
+        );
+    }
+
+    #[test]
+    fn a_limit_on_cost_is_checked_against_the_prices() {
+        use homebase_api::Price;
+        let pricing = |currency: &str, models: &[&str]| PricingSpec {
+            currency: currency.into(),
+            models: models
+                .iter()
+                .map(|model| ((*model).to_owned(), Price::default()))
+                .collect(),
+        };
+        let cost = |rule: &str, currency: &str| LimitSpec {
+            currency: Some(currency.into()),
+            ..spec(rule, LimitMetric::Cost, "5", LimitPeriod::Month)
+        };
+        let all = vec!["*".to_owned()];
+        let listed = names(&["gpt-5", "gpt-5-mini", "gpt-4o", "o3", "o4"]);
+        let some = pricing("USD", &["gpt-5", "gpt-5-mini"]);
+        let every = pricing("USD", &["*"]);
+        let euros = pricing("EUR", &["*"]);
+        let providers = [
+            Priced {
+                name: "openai",
+                pricing: Some(&some),
+                models: Some(&listed),
+            },
+            Priced {
+                name: "local",
+                pricing: None,
+                models: None,
+            },
+            Priced {
+                name: "priced",
+                pricing: Some(&every),
+                models: None,
+            },
+            Priced {
+                name: "euro",
+                pricing: Some(&euros),
+                models: None,
+            },
+        ];
+        let reasons = |allow: &[String], limit: &LimitSpec| -> Vec<String> {
+            unpriced(allow, limit, &providers)
+                .into_iter()
+                .map(|gap| gap.reason)
+                .collect()
+        };
+
+        // A limit on everything meets every gap there is.
+        assert_eq!(
+            reasons(&all, &cost("*", "USD")),
+            [
+                "provider openai has no price for gpt-4o, o3, o4, so a limit on cost counts a request for them only when openai itself reports what it cost",
+                "provider local has no prices, so a limit on cost counts a request there only when local itself reports what it cost",
+                "provider euro is priced in EUR, so a limit in USD counts nothing there",
+            ]
+        );
+        // In another currency a provider's own figure is no help either.
+        assert_eq!(
+            reasons(&all, &cost("*", "EUR")),
+            [
+                "provider openai is priced in USD, so a limit in EUR counts nothing there",
+                "provider local has no prices, so a limit in EUR counts nothing there",
+                "provider priced is priced in USD, so a limit in EUR counts nothing there",
+            ]
+        );
+        // Only what the limit covers, and only what the key may use.
+        assert!(reasons(&all, &cost("priced", "USD")).is_empty());
+        assert!(reasons(&all, &cost("openai/gpt-5*", "USD")).is_empty());
+        assert!(reasons(&all, &cost("openai/gpt-5-mini", "USD")).is_empty());
+        assert_eq!(reasons(&all, &cost("openai/o*", "USD")).len(), 1);
+        assert_eq!(
+            reasons(&all, &cost("openai/gpt-4o", "USD")),
+            [
+                "provider openai has no price for gpt-4o, so a limit on cost counts a request for it only when openai itself reports what it cost"
+            ]
+        );
+        let narrow = vec!["openai/gpt-5*".to_owned(), "priced".to_owned()];
+        assert!(reasons(&narrow, &cost("*", "USD")).is_empty());
+        let wider = vec!["openai/gpt-*".to_owned()];
+        assert_eq!(
+            unpriced(&wider, &cost("*", "USD"), &providers),
+            [Gap {
+                provider: "openai".into(),
+                reason: "provider openai has no price for gpt-4o, so a limit on cost counts a request for it only when openai itself reports what it cost".into(),
+            }]
+        );
+        // A limit on anything but cost needs no prices.
+        assert!(reasons(&all, &spec("*", LimitMetric::Tokens, "5", LimitPeriod::Day)).is_empty());
+
+        // Without a listing, the models the key's rules name are looked
+        // up; where they name none outright, the check says it could not
+        // be made.
+        let unlisted = [Priced {
+            name: "openai",
+            pricing: Some(&some),
+            models: None,
+        }];
+        let named = vec!["openai/gpt-5".to_owned(), "openai/gpt-4o".to_owned()];
+        let found = unpriced(&named, &cost("*", "USD"), &unlisted);
+        assert!(
+            found[0].reason.contains("no price for gpt-4o, so"),
+            "{found:?}"
+        );
+        let found = unpriced(&all, &cost("*", "USD"), &unlisted);
+        assert!(found[0].reason.contains("could not be listed"), "{found:?}");
+        // Many unpriced models are counted, not all spelled out.
+        let many = names(&["a", "b", "c", "d", "e", "gpt-5"]);
+        let long = [Priced {
+            name: "openai",
+            pricing: Some(&some),
+            models: Some(&many),
+        }];
+        let found = unpriced(&all, &cost("*", "USD"), &long);
+        assert!(
+            found[0]
+                .reason
+                .contains("no price for a, b, c and 2 more, so"),
+            "{found:?}"
         );
     }
 
