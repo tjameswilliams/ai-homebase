@@ -18,6 +18,7 @@ use crate::asked::{self, Endpoint, Watched};
 use crate::body::{ObservedBody, StreamInfo, Tap};
 use crate::config::{Auth, uri_origin};
 use crate::gateway::{Gateway, ProviderEntry, Snapshot};
+use crate::limits::{self, Charge};
 use crate::mcp;
 use crate::route::{self, Route, RouteError, SurfaceKind};
 use crate::rpc;
@@ -244,6 +245,16 @@ fn mcp_tail(path: &str) -> Option<&str> {
 }
 
 /// A request sent upstream, and what is known about it so far.
+/// The far end of a request, as a failed one is reported and counted.
+#[derive(Clone, Copy)]
+enum Far<'a> {
+    /// A provider, with the limits the request counts under.
+    Provider(Option<&'a Charge>),
+    /// A proxied MCP server, with the reader of the call, whose findings a
+    /// failed call is logged with.
+    McpServer(Option<&'a rpc::Shared>),
+}
+
 struct Sent {
     response: Response<Incoming>,
     summary: RequestSummary,
@@ -252,26 +263,27 @@ struct Sent {
 
 /// Send `request` upstream and wait for the response headers, for at most
 /// `first_byte`. A failure is logged and reported, and comes back as the
-/// answer to give the caller. `upstream` is what the far end is called in
-/// that answer; `called` is the reader of a call to an MCP server, whose
-/// findings a failed call is reported with.
+/// answer to give the caller.
 async fn send(
     gateway: &Arc<Gateway>,
     client: &crate::upstream::UpstreamClient,
     request: Request<Body>,
     first_byte: Duration,
     mut summary: RequestSummary,
-    upstream: &'static str,
-    called: Option<&rpc::Shared>,
+    far: Far<'_>,
 ) -> Result<Sent, Response<Body>> {
     let started = Instant::now();
+    let (upstream, charge) = match far {
+        Far::Provider(charge) => ("the provider", charge),
+        Far::McpServer(_) => ("the MCP server", None),
+    };
     let failed = |mut summary: RequestSummary, status: StatusCode| {
-        if let Some(called) = called {
+        if let Far::McpServer(Some(called)) = far {
             rpc::read(called).note(&mut summary);
         }
         summary.status = status.as_u16();
         summary.ms = started.elapsed().as_millis() as u64;
-        gateway.finished(summary);
+        gateway.finished(summary, charge);
     };
     let response = match tokio::time::timeout(first_byte, client.request(request)).await {
         Ok(Ok(response)) => response,
@@ -467,8 +479,7 @@ async fn handle_mcp(
         upstream_req,
         server.timeouts.first_byte,
         summary,
-        "the MCP server",
-        called.as_ref(),
+        Far::McpServer(called.as_ref()),
     )
     .await
     {
@@ -485,6 +496,7 @@ async fn handle_mcp(
         gateway,
         asked: None,
         called,
+        charge: None,
     };
     Response::from_parts(
         parts,
@@ -598,12 +610,27 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     // Some requests are the only place that says what was asked for.
     let endpoint = asked::endpoint(surface_kind, &method, tail);
 
-    // A key that may use only some of this provider's models: read the
-    // request first, and forward it only if it is for one of them. Every
-    // other request goes on unread.
-    if let Access::Matching(patterns) = access {
-        req = match admit::admit(patterns, surface_kind, &log_path[1..], req).await {
-            Ok(req) => req,
+    // A key that may use only some of this provider's models, or has a
+    // limit that turns on the model or on what an answer used: look at the
+    // request first, reading its body where that is where the answer is,
+    // and forward it only if it passes. Every other request goes on unread.
+    let limits = client.map_or(&[][..], |client| &client.limits[..]);
+    let asks = limits::asks(limits, &provider_name);
+    let check = admit::Check {
+        models: match access {
+            Access::Matching(patterns) => admit::Models::Allowed(patterns),
+            _ if asks.model => admit::Models::Named,
+            _ => admit::Models::Any,
+        },
+        usage: asks.usage,
+    };
+    let mut named = Vec::new();
+    if check.applies() {
+        match admit::admit(&check, surface_kind, &log_path[1..], req).await {
+            Ok(admitted) => {
+                req = admitted.req;
+                named = admitted.models;
+            }
             Err(refusal) => {
                 if let admit::Refusal::NotGranted(model) = &refusal {
                     gateway.note_refused_request(
@@ -612,10 +639,22 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
                         &format!("the client key may not use the model {model:?}"),
                     );
                 }
-                return refusal.answer();
+                return refusal.answer(&check);
             }
-        };
+        }
     }
+    // Then the limits themselves. A request that is let through is counted
+    // under those on requests now, and under the others when it has ended.
+    let charge = match gateway
+        .limits
+        .admit(limits, &provider_name, &named, crate::store::now())
+    {
+        Ok(charge) => charge,
+        Err(over) => {
+            gateway.note_limit_reached(&client_name, &over);
+            return over.answer();
+        }
+    };
 
     let upgrade = is_upgrade(req.headers())
         .then(|| req.headers().get(UPGRADE).cloned())
@@ -675,8 +714,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         upstream_req,
         timeouts.first_byte,
         summary,
-        "the provider",
-        None,
+        Far::Provider(charge.as_deref()),
     )
     .await
     {
@@ -727,13 +765,16 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
             // another model used in it.
             let mut used = upstream_io.finish().into_iter();
             summary.usage = used.next();
-            relay_gateway.finished(summary.clone());
+            relay_gateway.finished(summary.clone(), charge.as_deref());
             for usage in used {
-                relay_gateway.finished(RequestSummary {
-                    bytes: 0,
-                    usage: Some(usage),
-                    ..summary.clone()
-                });
+                relay_gateway.finished(
+                    RequestSummary {
+                        bytes: 0,
+                        usage: Some(usage),
+                        ..summary.clone()
+                    },
+                    charge.as_deref(),
+                );
             }
         });
 
@@ -748,7 +789,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
     // Read usage from a copy of the answer, when it is of a kind that has any.
     let tap = usage::plan(surface_kind, &method, status, &parts.headers)
         .map(|plan| plan.transcript(endpoint == Some(Endpoint::Transcription)))
-        .map(|plan| Tap::start(plan, gateway.clone()));
+        .map(|plan| Tap::start(plan, gateway.clone(), charge.clone()));
     strip_hop_by_hop(&mut parts.headers);
     parts.version = Version::HTTP_11;
     let info = StreamInfo {
@@ -758,6 +799,7 @@ pub async fn handle(State(gateway): State<Arc<Gateway>>, mut req: Request<Body>)
         // What was asked for was used only if the provider went on to do it.
         asked: asked.filter(|_| status.is_success()),
         called: None,
+        charge,
     };
     Response::from_parts(
         parts,

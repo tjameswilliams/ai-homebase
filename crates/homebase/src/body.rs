@@ -22,6 +22,7 @@ use tokio::time::Sleep;
 
 use crate::asked;
 use crate::gateway::Gateway;
+use crate::limits::Charge;
 use crate::rpc;
 use crate::usage::{self, Observer, Plan};
 
@@ -44,6 +45,8 @@ pub struct StreamInfo {
     /// The reader of a call to an MCP server, when its headers did not say
     /// what it was for.
     pub called: Option<rpc::Shared>,
+    /// The limits the request is counted under once it has ended.
+    pub charge: Option<Arc<Charge>>,
 }
 
 /// The stream's side of a usage reader.
@@ -58,7 +61,7 @@ pub struct Tap {
 impl Tap {
     /// Start a reader for one response. It reports the request, with
     /// whatever usage it found, once the stream has ended.
-    pub fn start(plan: Plan, gateway: Arc<Gateway>) -> Self {
+    pub fn start(plan: Plan, gateway: Arc<Gateway>, charge: Option<Arc<Charge>>) -> Self {
         let (frames, mut incoming) = mpsc::channel::<Bytes>(TAP_DEPTH);
         let (done, ended) = oneshot::channel::<RequestSummary>();
         let lost = Arc::new(AtomicBool::new(false));
@@ -76,7 +79,7 @@ impl Tap {
             if !gave_up.load(Ordering::Relaxed) {
                 summary.usage = usage::combine(summary.usage.take(), observer.finish());
             }
-            gateway.finished(summary);
+            gateway.finished(summary, charge.as_deref());
         });
         Self {
             frames,
@@ -158,7 +161,7 @@ pin_project! {
                 None => Some(summary),
             };
             if let Some(summary) = unread {
-                this.info.gateway.finished(summary);
+                this.info.gateway.finished(summary, this.info.charge.as_deref());
             }
         }
     }
@@ -288,7 +291,7 @@ mod tests {
         let body = br#"{"model":"m","usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
 
         let gateway = Gateway::open(Default::default(), StateLocation::Memory).unwrap();
-        let mut tap = Tap::start(json_plan(), gateway.clone());
+        let mut tap = Tap::start(json_plan(), gateway.clone(), None);
         tap.offer(&Bytes::from_static(body));
         assert!(tap.finish(summary()).is_none());
         drop(tap);
@@ -302,7 +305,7 @@ mod tests {
         // What it did get is a complete answer followed by blank space, so
         // only the knowledge that frames are missing keeps it from counting.
         let gateway = Gateway::open(Default::default(), StateLocation::Memory).unwrap();
-        let mut tap = Tap::start(json_plan(), gateway.clone());
+        let mut tap = Tap::start(json_plan(), gateway.clone(), None);
         tap.offer(&Bytes::from_static(body));
         for _ in 0..TAP_DEPTH - 1 {
             tap.offer(&Bytes::from_static(b" "));

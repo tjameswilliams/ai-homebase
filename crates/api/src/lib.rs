@@ -591,6 +591,10 @@ pub struct ClientView {
     /// from the config file, which are not tracked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<i64>,
+    /// The limits on what the key may use. What has been used under each
+    /// is read from `GET /clients/{name}/limits`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<LimitSpec>,
 }
 
 impl ClientView {
@@ -639,6 +643,146 @@ impl Default for CreateClient {
             note: None,
         }
     }
+}
+
+/// What a limit counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitMetric {
+    /// Requests let through. Counted when a request is let through, so
+    /// this limit is exact.
+    Requests,
+    /// Input, output and cache tokens, summed. Counted when an answer
+    /// ends, so requests under way when the limit is reached still finish.
+    Tokens,
+    /// What the provider says a request cost, or failing that the
+    /// gateway's own prices. Counted when an answer ends, as for tokens.
+    Cost,
+}
+
+impl LimitMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitMetric::Requests => "requests",
+            LimitMetric::Tokens => "tokens",
+            LimitMetric::Cost => "cost",
+        }
+    }
+}
+
+impl fmt::Display for LimitMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LimitMetric {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "requests" => Ok(LimitMetric::Requests),
+            "tokens" => Ok(LimitMetric::Tokens),
+            "cost" => Ok(LimitMetric::Cost),
+            other => Err(format!(
+                "unknown metric {other:?}; expected requests, tokens or cost"
+            )),
+        }
+    }
+}
+
+/// How long a limit counts for before it starts again. Periods are fixed
+/// and in UTC: the minute, the hour, the day from midnight, the calendar
+/// month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitPeriod {
+    Minute,
+    Hour,
+    Day,
+    Month,
+}
+
+impl LimitPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitPeriod::Minute => "minute",
+            LimitPeriod::Hour => "hour",
+            LimitPeriod::Day => "day",
+            LimitPeriod::Month => "month",
+        }
+    }
+}
+
+impl fmt::Display for LimitPeriod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LimitPeriod {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "minute" => Ok(LimitPeriod::Minute),
+            "hour" => Ok(LimitPeriod::Hour),
+            "day" => Ok(LimitPeriod::Day),
+            "month" => Ok(LimitPeriod::Month),
+            other => Err(format!(
+                "unknown period {other:?}; expected minute, hour, day or month"
+            )),
+        }
+    }
+}
+
+/// One limit on a client key. A key may have several, and a request has to
+/// pass every one that covers it. A key has at most one limit for each
+/// combination of `rule`, `metric`, `period` and `currency`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSpec {
+    /// What the limit covers, written as a rule in [`ClientView::allow`] is:
+    /// [`ALL_PROVIDERS`] for everything, `<provider>`, or
+    /// `<provider>/<pattern>` for the models whose names match.
+    #[serde(default = "all_providers")]
+    pub rule: String,
+    pub metric: LimitMetric,
+    /// How much the key may use in one period: a whole number of requests
+    /// or tokens, or an amount of money.
+    pub amount: Decimal,
+    /// The currency of a `cost` limit, such as `USD`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    pub period: LimitPeriod,
+}
+
+fn all_providers() -> String {
+    ALL_PROVIDERS.to_owned()
+}
+
+/// A limit and where the key stands against it in the current period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitView {
+    pub limit: LimitSpec,
+    /// What has been counted since `period_start`.
+    pub used: Decimal,
+    /// What is left, never below zero.
+    pub left: Decimal,
+    /// Unix seconds at which the current period began.
+    pub period_start: i64,
+    /// Unix seconds at which the count starts again.
+    pub resets_at: i64,
+    /// Requests under this limit, in this period, that were answered but
+    /// could not be counted: the answer carried no usage the gateway could
+    /// read, or nothing says what it cost in the limit's currency.
+    #[serde(default)]
+    pub unmetered: u64,
+}
+
+/// Replaces every limit on a client key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLimits {
+    pub limits: Vec<LimitSpec>,
 }
 
 /// Changes a client key. Every field is optional, and one left out is left
@@ -1481,7 +1625,15 @@ mod tests {
         assert_eq!(client.allow, [ALL_PROVIDERS]);
         assert!(!client.disabled && client.expires_at.is_none());
         let written = serde_json::to_value(&client).unwrap();
-        for field in ["allow", "disabled", "expires_at", "note", "last_used_at"] {
+        assert!(client.limits.is_empty());
+        for field in [
+            "allow",
+            "disabled",
+            "expires_at",
+            "note",
+            "last_used_at",
+            "limits",
+        ] {
             assert!(written.get(field).is_none(), "{field}");
         }
 
@@ -1492,6 +1644,51 @@ mod tests {
             serde_json::from_str::<McpServerSpec>(r#"{"url":"https://e.com","api_key":"x"}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_limit_reads_as_it_is_written() {
+        // What a limit covers defaults to everything, and an amount may be
+        // a number or a string.
+        let budget: LimitSpec = serde_json::from_str(
+            r#"{"metric":"cost","amount":"50","currency":"USD","period":"month"}"#,
+        )
+        .unwrap();
+        assert_eq!(budget.rule, ALL_PROVIDERS);
+        assert_eq!(budget.amount, Decimal::from_int(50));
+        let rate: LimitSpec = serde_json::from_str(
+            r#"{"rule":"openai/gpt-5*","metric":"requests","amount":60,"period":"minute"}"#,
+        )
+        .unwrap();
+        assert_eq!(rate.currency, None);
+        assert_eq!(
+            serde_json::to_string(&rate).unwrap(),
+            r#"{"rule":"openai/gpt-5*","metric":"requests","amount":"60","period":"minute"}"#
+        );
+        assert!(
+            serde_json::from_str::<LimitSpec>(
+                r#"{"metric":"tokens","amount":1,"period":"day","per":"day"}"#
+            )
+            .is_err()
+        );
+        for (text, metric) in [
+            ("requests", LimitMetric::Requests),
+            ("tokens", LimitMetric::Tokens),
+            ("cost", LimitMetric::Cost),
+        ] {
+            assert_eq!(text.parse::<LimitMetric>().unwrap(), metric);
+            assert_eq!(metric.to_string(), text);
+        }
+        for (text, period) in [
+            ("minute", LimitPeriod::Minute),
+            ("hour", LimitPeriod::Hour),
+            ("day", LimitPeriod::Day),
+            ("month", LimitPeriod::Month),
+        ] {
+            assert_eq!(text.parse::<LimitPeriod>().unwrap(), period);
+            assert_eq!(period.to_string(), text);
+        }
+        assert!("week".parse::<LimitPeriod>().is_err());
     }
 
     #[test]

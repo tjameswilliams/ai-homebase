@@ -194,6 +194,7 @@ fn sample() -> Model {
             expires_at: None,
             note: None,
             last_used_at: None,
+            limits: Vec::new(),
         },
         ClientView {
             name: "macbook".into(),
@@ -207,6 +208,7 @@ fn sample() -> Model {
             expires_at: None,
             note: None,
             last_used_at: None,
+            limits: Vec::new(),
         },
     ]);
     // One MCP server in use, and one the config file declares.

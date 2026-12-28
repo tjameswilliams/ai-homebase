@@ -17,6 +17,7 @@ use homebase_api::{
 
 use crate::balance::{self, Reading};
 use crate::gateway::{Gateway, OpError, ProviderEntry};
+use crate::limits::{Charge, Measured};
 use crate::store::{Audit, UsageFilter, UsageGroup, now};
 
 type Op<T> = Result<T, OpError>;
@@ -164,9 +165,58 @@ fn add_group(row: &mut UsageRow, group: &UsageGroup, costed: Costed) {
 impl Gateway {
     // -- the request log ----------------------------------------------------
 
-    /// Report a proxied request that has ended: announce it, and queue it for
-    /// the log. Never blocks and never fails.
-    pub(crate) fn finished(&self, summary: RequestSummary) {
+    /// What an ended request used, as far as a limit can count it: the
+    /// tokens its answer reported, and what it cost by the provider's own
+    /// figure or, failing that, by the prices set for the provider.
+    fn measured(&self, summary: &RequestSummary) -> Measured {
+        // As the usage report has it: answered, and of a kind that uses
+        // something.
+        let answered = (summary.method == "POST" || summary.status == 101) && summary.status < 400;
+        let Some(usage) = &summary.usage else {
+            return Measured {
+                answered,
+                ..Measured::default()
+            };
+        };
+        let tokens = [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(0u64, u64::saturating_add);
+        let snapshot = self.snapshot();
+        let pricing = snapshot
+            .providers
+            .get(&summary.provider)
+            .and_then(|entry| entry.provider.pricing.as_ref());
+        let cost = match (usage.cost, pricing) {
+            (Some(amount), Some(pricing)) => Some((amount, pricing.currency.clone())),
+            (Some(amount), None) => Some((amount, REPORTED_COST_CURRENCY.to_owned())),
+            (None, Some(pricing)) => pricing
+                .price_of(usage.model.as_deref().unwrap_or(""))
+                .and_then(|price| price.cost_of(usage))
+                .map(|amount| (amount, pricing.currency.clone())),
+            (None, None) => None,
+        };
+        Measured {
+            answered,
+            tokens: Some(tokens),
+            cost,
+        }
+    }
+
+    /// Report a proxied request that has ended: count it under the limits
+    /// it was let through under, announce it, and queue it for the log.
+    /// Never blocks and never fails.
+    pub(crate) fn finished(&self, summary: RequestSummary, charge: Option<&Charge>) {
+        // Counted here, before the log: a request the log has no room for
+        // is counted all the same.
+        if let Some(charge) = charge {
+            self.limits.charge(charge, &self.measured(&summary), now());
+        }
         // A call to an MCP server is logged under the server's name, which
         // is not a provider's and has no balance to read.
         if summary.surface != crate::route::SurfaceKind::Mcp.as_str() {
@@ -697,6 +747,7 @@ impl Gateway {
                 _ = flush.tick() => {}
             }
             self.flush_requests();
+            self.flush_limits();
             if last_prune.elapsed() >= PRUNE_EVERY {
                 last_prune = Instant::now();
                 self.prune_requests();
@@ -704,6 +755,7 @@ impl Gateway {
         }
         poller.abort();
         self.flush_requests();
+        self.flush_limits();
     }
 }
 

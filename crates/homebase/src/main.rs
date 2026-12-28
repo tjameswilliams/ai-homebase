@@ -12,9 +12,9 @@ use clap::{Args, Parser, Subcommand};
 use homebase::gateway::{Gateway, StateLocation};
 use homebase::{Config, lifecycle, paths, server, service};
 use homebase_api::{
-    AddPasskey, AskPage, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind,
-    PendingChange, PendingState, ProviderSpec, ProviderView, Role, Source, SurfaceSpec,
-    UpdateClient, UpdateProvider,
+    AddPasskey, AskPage, AuthSpec, Awaiting, CreateClient, CreateProvider, EventKind, LimitMetric,
+    LimitPeriod, LimitSpec, LimitView, PendingChange, PendingState, ProviderSpec, ProviderView,
+    Role, Source, SurfaceSpec, UpdateClient, UpdateProvider,
 };
 use homebase_client::{Client, Endpoint};
 
@@ -361,6 +361,57 @@ enum ClientCmd {
     },
     /// Set a client key's note, or remove it by giving none
     Note { name: String, text: Option<String> },
+    /// Show a client key's limits and what is used under each
+    Limits { name: String },
+    /// Limit what a client key may use in a minute, an hour, a day or a month
+    ///
+    /// Give one of --requests, --tokens or --cost, and --per. A limit on
+    /// requests is exact. Tokens and cost are counted when an answer ends,
+    /// so requests under way when such a limit is reached still finish.
+    /// Setting a limit that the key already has changes its amount and
+    /// keeps what was counted. With --for <provider>/<model>, the gateway
+    /// reads each request the key sends to that provider, to find the model.
+    Limit {
+        name: String,
+        /// The most requests in one period
+        #[arg(long, value_name = "COUNT")]
+        requests: Option<u64>,
+        /// The most tokens in one period: input, output and cache, summed
+        #[arg(long, value_name = "COUNT")]
+        tokens: Option<u64>,
+        /// The most money in one period, by the provider's own figure for a
+        /// request or else by the prices set with `homebase provider price`
+        #[arg(long, value_name = "AMOUNT")]
+        cost: Option<homebase_api::Decimal>,
+        /// The currency of --cost
+        #[arg(long, value_name = "CODE", default_value = "USD")]
+        currency: String,
+        /// minute, hour, day or month, each fixed and in UTC
+        #[arg(long, value_name = "PERIOD")]
+        per: LimitPeriod,
+        /// What the limit covers: a provider, or <provider>/<model> as in
+        /// `homebase client scope`. Without it, everything.
+        #[arg(long = "for", value_name = "RULE")]
+        rule: Option<String>,
+    },
+    /// Remove a limit from a client key, or every limit with --all
+    Unlimit {
+        name: String,
+        /// requests, tokens or cost
+        #[arg(required_unless_present = "all")]
+        metric: Option<LimitMetric>,
+        #[arg(long, value_name = "PERIOD", required_unless_present = "all")]
+        per: Option<LimitPeriod>,
+        /// What the limit covers, as it was set
+        #[arg(long = "for", value_name = "RULE")]
+        rule: Option<String>,
+        /// The currency of a limit on cost
+        #[arg(long, value_name = "CODE", default_value = "USD")]
+        currency: String,
+        /// Remove every limit the key has
+        #[arg(long, conflicts_with_all = ["metric", "per", "rule"])]
+        all: bool,
+    },
     /// Let a client key reach proxied MCP servers (see `homebase mcp list`)
     ///
     /// Calls made with the key then use the server's stored key. `all`
@@ -1157,6 +1208,93 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                 None => println!("{} does not expire", view.name),
             }
         }
+        ClientCmd::Limits { name } => {
+            show_limits(cli, &name, &client.client_limits(&name).await?, now)?;
+        }
+        ClientCmd::Limit {
+            name,
+            requests,
+            tokens,
+            cost,
+            currency,
+            per,
+            rule,
+        } => {
+            let whole =
+                |count: u64| homebase_api::Decimal::from_int(count.min(i64::MAX as u64) as i64);
+            let (metric, amount) = match (requests, tokens, cost) {
+                (Some(count), None, None) => (LimitMetric::Requests, whole(count)),
+                (None, Some(count), None) => (LimitMetric::Tokens, whole(count)),
+                (None, None, Some(amount)) => (LimitMetric::Cost, amount),
+                _ => bail!("give exactly one of --requests, --tokens or --cost"),
+            };
+            let limit = LimitSpec {
+                rule: limit_rule(rule.as_deref())?,
+                metric,
+                amount,
+                currency: (metric == LimitMetric::Cost)
+                    .then(|| currency.trim().to_ascii_uppercase()),
+                period: per,
+            };
+            let mut limits: Vec<LimitSpec> = client
+                .client_limits(&name)
+                .await?
+                .into_iter()
+                .map(|view| view.limit)
+                .filter(|had| !same_limit(had, &limit))
+                .collect();
+            limits.push(limit);
+            show_limits(
+                cli,
+                &name,
+                &client.set_client_limits(&name, &limits).await?,
+                now,
+            )?;
+        }
+        ClientCmd::Unlimit {
+            name,
+            metric,
+            per,
+            rule,
+            currency,
+            all,
+        } => {
+            let had: Vec<LimitSpec> = client
+                .client_limits(&name)
+                .await?
+                .into_iter()
+                .map(|view| view.limit)
+                .collect();
+            let kept: Vec<LimitSpec> = match (all, metric, per) {
+                (true, _, _) => Vec::new(),
+                (false, Some(metric), Some(period)) => {
+                    let gone = LimitSpec {
+                        rule: limit_rule(rule.as_deref())?,
+                        metric,
+                        amount: homebase_api::Decimal::ZERO,
+                        currency: (metric == LimitMetric::Cost)
+                            .then(|| currency.trim().to_ascii_uppercase()),
+                        period,
+                    };
+                    if !had.iter().any(|limit| same_limit(limit, &gone)) {
+                        bail!(
+                            "{name} has no limit on {metric} per {period} for {}; see: homebase client limits {name}",
+                            scope_in_words(std::slice::from_ref(&gone.rule))
+                        );
+                    }
+                    had.into_iter()
+                        .filter(|limit| !same_limit(limit, &gone))
+                        .collect()
+                }
+                _ => bail!("say which limit: a metric and --per, or --all"),
+            };
+            show_limits(
+                cli,
+                &name,
+                &client.set_client_limits(&name, &kept).await?,
+                now,
+            )?;
+        }
         ClientCmd::Note { name, text } => {
             let view = client
                 .update_client(
@@ -1199,6 +1337,92 @@ async fn switch_client(cli: &Cli, client: &Client, name: &str, disabled: bool) -
         if view.disabled { "off" } else { "on" }
     );
     Ok(())
+}
+
+/// What a limit covers, as the gateway will store it: the rule in its
+/// shortest form, so that a limit typed two ways is found to be the same.
+fn limit_rule(typed: Option<&str>) -> Result<String> {
+    match typed {
+        None | Some("all") => Ok(homebase_api::ALL_PROVIDERS.to_owned()),
+        Some(rule) => Ok(homebase::scope::Rule::parse(rule)?.to_string()),
+    }
+}
+
+/// True when two limits are the same but for their amounts.
+fn same_limit(a: &LimitSpec, b: &LimitSpec) -> bool {
+    a.rule == b.rule && a.metric == b.metric && a.period == b.period && a.currency == b.currency
+}
+
+/// A limit's amount with what it counts: `2000000 tokens`, `50 USD`.
+fn limit_amount(limit: &LimitSpec, amount: homebase_api::Decimal) -> String {
+    match &limit.currency {
+        Some(currency) => format!("{amount} {currency}"),
+        None => format!("{amount} {}", limit.metric),
+    }
+}
+
+fn show_limits(cli: &Cli, name: &str, limits: &[LimitView], now: i64) -> Result<()> {
+    if cli.json {
+        return print_json(&limits);
+    }
+    if limits.is_empty() {
+        println!(
+            "{name} has no limits. Set one with: homebase client limit {name} --tokens <count> --per day"
+        );
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = limits
+        .iter()
+        .map(|view| {
+            vec![
+                format!(
+                    "{} per {}",
+                    limit_amount(&view.limit, view.limit.amount),
+                    view.limit.period
+                ),
+                scope_in_words(std::slice::from_ref(&view.limit.rule)),
+                view.used.to_string(),
+                view.left.to_string(),
+                format!(
+                    "{} (in {})",
+                    when(view.resets_at),
+                    span(view.resets_at - now)
+                ),
+                if view.unmetered == 0 {
+                    "-".to_owned()
+                } else {
+                    view.unmetered.to_string()
+                },
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "LIMIT",
+            "FOR",
+            "USED",
+            "LEFT",
+            "STARTS AGAIN",
+            "NOT COUNTED",
+        ],
+        &rows,
+    );
+    if limits.iter().any(|view| view.unmetered > 0) {
+        println!(
+            "\nNOT COUNTED: requests that were answered but whose use could not be read or priced, so the limit did not count them."
+        );
+    }
+    Ok(())
+}
+
+/// A length of time in its largest whole unit: `41s`, `12m`, `5h`, `3d`.
+fn span(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 120 => format!("{s}s"),
+        s if s < 2 * 3600 => format!("{}m", s / 60),
+        s if s < 2 * 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
 }
 
 /// Rules as typed, with `all` turned into the rule that means everything.
@@ -1266,6 +1490,24 @@ fn show_client(view: &homebase_api::ClientView, now: i64) {
     println!("  expires:      {}", or_dash(view.expires_at));
     println!("  last used:    {}", or_dash(view.last_used_at));
     println!("  note:         {}", view.note.as_deref().unwrap_or("-"));
+    match view.limits.as_slice() {
+        [] => println!("  limits:       -"),
+        limits => {
+            for (i, limit) in limits.iter().enumerate() {
+                println!(
+                    "  {}  {} per {} for {}",
+                    if i == 0 {
+                        "limits:     "
+                    } else {
+                        "            "
+                    },
+                    limit_amount(limit, limit.amount),
+                    limit.period,
+                    scope_in_words(std::slice::from_ref(&limit.rule))
+                );
+            }
+        }
+    }
 }
 
 /// Server names as typed, with `all` turned into the name that means it.

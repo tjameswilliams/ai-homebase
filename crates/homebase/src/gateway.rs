@@ -13,8 +13,8 @@ use arc_swap::ArcSwap;
 use axum::body::Body;
 use homebase_api::{
     AuditEntry, Change, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
-    EventKind, KeyView, ModelsView, ProviderSpec, ProviderView, Role, Settings, Source, Status,
-    TemplateView, TestResult, UpdateClient, UpdateProvider,
+    EventKind, KeyView, LimitSpec, LimitView, ModelsView, ProviderSpec, ProviderView, Role,
+    Settings, Source, Status, TemplateView, TestResult, UpdateClient, UpdateProvider,
 };
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -29,6 +29,7 @@ use crate::config::{
 use crate::crypto::{self, Sealer};
 use crate::events::EventBus;
 use crate::ledger::Ledger;
+use crate::limits::{Counters, LIMITS_LIMIT, Limit};
 use crate::proxy;
 use crate::route;
 use crate::scope::Scope;
@@ -139,6 +140,8 @@ pub struct ClientCred {
     pub disabled: bool,
     /// Unix seconds after which the key is refused.
     pub expires_at: Option<i64>,
+    /// The limits on what the key may use.
+    pub limits: Vec<Arc<Limit>>,
 }
 
 /// Why a key that was recognised is refused all the same.
@@ -211,6 +214,8 @@ pub struct Gateway {
     pub(crate) config: Config,
     pub(crate) store: Store,
     pub(crate) ledger: Ledger,
+    /// What has been counted under each client key's limits.
+    pub(crate) limits: Counters,
     sealer: Sealer,
     key_source: String,
     persistent: bool,
@@ -291,6 +296,7 @@ impl Gateway {
             closing: watch::channel(false).0,
             started: Instant::now(),
             ledger: Ledger::default(),
+            limits: Counters::default(),
             config,
             store,
             sealer,
@@ -300,6 +306,7 @@ impl Gateway {
         gateway.adopt_template_balances()?;
         gateway.reload()?;
         gateway.load_readings()?;
+        gateway.load_limit_usage()?;
 
         let snapshot = gateway.snapshot();
         if snapshot.clients.is_empty() && !gateway.config.listen.ip().is_loopback() {
@@ -423,6 +430,7 @@ impl Gateway {
                 scope: c.allow.clone(),
                 disabled: false,
                 expires_at: None,
+                limits: c.limits.clone(),
             })
             .collect();
         for row in self.store.clients()? {
@@ -436,6 +444,19 @@ impl Gateway {
                 tracing::error!(client = %row.name, error = format!("{e:#}"), "a stored client key's rules cannot be read; it reaches no provider");
                 Scope::default()
             });
+            // Limits too are checked when they are written. One that does
+            // not read cannot be enforced, and the log says so.
+            let limits = row
+                .limits
+                .iter()
+                .filter_map(|spec| match Limit::new(&row.name, spec) {
+                    Ok(limit) => Some(Arc::new(limit)),
+                    Err(e) => {
+                        tracing::error!(client = %row.name, error = format!("{e:#}"), "a stored limit cannot be read and is not enforced");
+                        None
+                    }
+                })
+                .collect();
             clients.push(ClientCred {
                 name: row.name,
                 hash: row.hash,
@@ -444,8 +465,15 @@ impl Gateway {
                 scope,
                 disabled: row.disabled,
                 expires_at: row.expires_at,
+                limits,
             });
         }
+        // A limit that is gone takes what was counted under it.
+        let live = clients
+            .iter()
+            .flat_map(|client| client.limits.iter().map(|limit| limit.id().clone()))
+            .collect();
+        self.limits.keep(&live);
 
         let open_access = clients.is_empty() && self.config.listen.ip().is_loopback();
         self.snapshot.store(Arc::new(Snapshot {
@@ -982,6 +1010,7 @@ impl Gateway {
                 expires_at: None,
                 note: None,
                 last_used_at: None,
+                limits: c.limits.iter().map(|limit| limit.spec()).collect(),
             })
             .collect();
         for row in self.store.clients()? {
@@ -1056,6 +1085,7 @@ impl Gateway {
             expires_at: req.expires_at,
             note,
             last_used_at: None,
+            limits: Vec::new(),
         };
         self.store.insert_client(
             Audit {
@@ -1182,6 +1212,124 @@ impl Gateway {
             name: name.to_owned(),
             change: Change::Updated,
         })
+    }
+
+    /// A client key's limits, each with where the key stands against it.
+    pub fn client_limits(&self, name: &str) -> Op<Vec<LimitView>> {
+        let snapshot = self.snapshot();
+        let client = snapshot
+            .clients
+            .iter()
+            .find(|client| client.name == name)
+            .ok_or_else(|| no_client(name))?;
+        let now = now();
+        Ok(client
+            .limits
+            .iter()
+            .map(|limit| self.limits.view(limit, now))
+            .collect())
+    }
+
+    /// Replace a client key's limits. A limit that stays, whatever its new
+    /// amount, keeps what was counted under it; one that is taken away and
+    /// set again later starts from nothing. Applied at once, as a change to
+    /// what a key may reach is, and written to the audit log.
+    pub fn set_client_limits(
+        &self,
+        actor: &str,
+        name: &str,
+        limits: Vec<LimitSpec>,
+    ) -> Op<Vec<LimitView>> {
+        if self.config.clients.iter().any(|c| c.name == name) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} is declared in the config file and can only be changed there"
+            )));
+        }
+        if limits.len() > LIMITS_LIMIT {
+            return Err(OpError::Invalid(format!(
+                "a client key may have at most {LIMITS_LIMIT} limits"
+            )));
+        }
+        let snapshot = self.snapshot();
+        let current = snapshot
+            .clients
+            .iter()
+            .find(|client| client.name == name)
+            .ok_or_else(|| no_client(name))?;
+        let mut checked: Vec<Limit> = Vec::new();
+        for spec in &limits {
+            let limit = Limit::new(name, spec).map_err(invalid)?;
+            if checked.iter().any(|other| other.id() == limit.id()) {
+                return Err(OpError::Invalid(format!(
+                    "two limits are the same but for their amounts: {} per {} for {}",
+                    spec.metric,
+                    spec.period,
+                    limit.spec().rule
+                )));
+            }
+            // As for a rule: a provider nobody registered is more likely a
+            // slip of the hand, unless a limit of the key already named it.
+            if let Some(provider) = limit.provider() {
+                let had = current
+                    .limits
+                    .iter()
+                    .any(|old| old.provider() == Some(provider));
+                if !had && !snapshot.providers.contains_key(provider) {
+                    return Err(no_provider(provider));
+                }
+            }
+            checked.push(limit);
+        }
+        let specs: Vec<LimitSpec> = checked.iter().map(Limit::spec).collect();
+        let stored = self.store.set_client_limits(
+            Audit {
+                actor,
+                action: "client.set_limits",
+                target: name,
+                detail: serde_json::json!({ "limits": specs }),
+            },
+            name,
+            &specs,
+        )?;
+        if !stored {
+            return Err(no_client(name));
+        }
+        self.changed(EventKind::ClientChanged {
+            name: name.to_owned(),
+            change: Change::Updated,
+        })?;
+        self.client_limits(name)
+    }
+
+    /// Take up what earlier runs counted under the limits that still exist,
+    /// and drop what was counted under those that do not.
+    fn load_limit_usage(&self) -> Result<()> {
+        let snapshot = self.snapshot();
+        let live: HashMap<&str, &Arc<Limit>> = snapshot
+            .clients
+            .iter()
+            .flat_map(|client| client.limits.iter())
+            .map(|limit| (limit.id().as_ref(), limit))
+            .collect();
+        for saved in self.store.limit_usage()? {
+            match live.get(saved.id().as_str()) {
+                Some(limit) => self.limits.restore(limit, &saved),
+                None => self.store.forget_limit_usage(&saved)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Write what has been counted under limits since it was last written.
+    /// Called on a timer with the request log, and when the gateway stops.
+    pub fn flush_limits(&self) {
+        let changed = self.limits.take_changed();
+        if let Err(e) = self.store.save_limit_usage(&changed) {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "could not save what was counted under client key limits"
+            );
+        }
     }
 
     pub fn remove_client(&self, actor: &str, name: &str) -> Op<()> {
@@ -1414,6 +1562,7 @@ fn client_view(row: &ClientRow) -> ClientView {
         expires_at: row.expires_at,
         note: row.note.clone(),
         last_used_at: row.last_used_at,
+        limits: row.limits.clone(),
     }
 }
 
@@ -1862,6 +2011,7 @@ mod tests {
                  DROP TABLE client_mcp_grants; DROP TABLE mcp_server_keys;
                  DROP TABLE mcp_servers;
                  DROP TABLE client_scopes;
+                 DROP TABLE client_limits; DROP TABLE limit_usage;
                  ALTER TABLE client_keys DROP COLUMN disabled;
                  ALTER TABLE client_keys DROP COLUMN expires_at;
                  ALTER TABLE client_keys DROP COLUMN note;

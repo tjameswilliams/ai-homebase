@@ -19,6 +19,7 @@ mod form;
 pub mod gateway;
 mod ledger;
 pub mod lifecycle;
+pub mod limits;
 pub mod mcp;
 mod pages;
 pub mod paths;

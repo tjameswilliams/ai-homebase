@@ -9,14 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use homebase_api::{
-    Anchor, AuditEntry, Decimal, McpServerSpec, ProviderSpec, RequestRecord, RequestSummary, Role,
-    Usage,
+    Anchor, AuditEntry, Decimal, LimitSpec, McpServerSpec, ProviderSpec, RequestRecord,
+    RequestSummary, Role, Usage,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::limits::Counted;
 use crate::scope::{rule_columns, rule_of};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -195,6 +196,34 @@ INSERT INTO client_scopes (client, provider, model) SELECT name, '*', '*' FROM c
 CREATE INDEX requests_by_client ON requests (client, ts);
 ";
 
+/// Limits on client keys, and what has been counted under each in its
+/// current period. A limit is told apart by everything but its amount. The
+/// counts are not tied to `client_limits`, because a key declared in the
+/// config file has limits too and no row here.
+const SCHEMA_V7: &str = "
+CREATE TABLE client_limits (
+    client   TEXT NOT NULL REFERENCES client_keys(name) ON DELETE CASCADE,
+    rule     TEXT NOT NULL,
+    metric   TEXT NOT NULL,
+    period   TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT '',
+    amount   TEXT NOT NULL,
+    PRIMARY KEY (client, rule, metric, period, currency)
+) STRICT;
+
+CREATE TABLE limit_usage (
+    client    TEXT NOT NULL,
+    rule      TEXT NOT NULL,
+    metric    TEXT NOT NULL,
+    period    TEXT NOT NULL,
+    currency  TEXT NOT NULL DEFAULT '',
+    starts_at INTEGER NOT NULL,
+    used      TEXT NOT NULL,
+    unmetered INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (client, rule, metric, period, currency)
+) STRICT;
+";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -252,6 +281,8 @@ pub struct ClientRow {
     pub note: Option<String>,
     /// Not written by `insert_client`: the request log sets it.
     pub last_used_at: Option<i64>,
+    /// Not written by `insert_client`: a key is created without any.
+    pub limits: Vec<LimitSpec>,
 }
 
 /// What to change about a stored client key. A field left `None` is left
@@ -477,7 +508,7 @@ impl Store {
         let mut upgraded_from = None;
         // What an older database lacks, oldest first.
         let steps = [
-            SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+            SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
         ];
         match version {
             SCHEMA_VERSION => {}
@@ -882,6 +913,16 @@ impl Store {
     pub fn delete_provider(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
         let changed = self.write(audit, |tx| {
             tx.execute("DELETE FROM client_scopes WHERE provider = ?1", [name])?;
+            // And the limits whose rule names it: `name`, or `name/...`.
+            for table in ["client_limits", "limit_usage"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE rule = ?1
+                         OR substr(rule, 1, length(?1) + 1) = ?1 || '/'"
+                    ),
+                    [name],
+                )?;
+            }
             tx.execute("DELETE FROM providers WHERE name = ?1", [name])
         })?;
         Ok(changed > 0)
@@ -960,6 +1001,37 @@ impl Store {
                 .or_default()
                 .push(rule_of(&provider, &model));
         }
+        let mut limits: BTreeMap<String, Vec<LimitSpec>> = BTreeMap::new();
+        let mut limited = conn.prepare(
+            "SELECT client, rule, metric, period, currency, amount FROM client_limits
+             ORDER BY client, rule, metric, period, currency",
+        )?;
+        for limit in limited.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })? {
+            let (client, rule, metric, period, currency, amount) = limit?;
+            let spec = LimitSpec {
+                metric: metric
+                    .parse()
+                    .map_err(|e| anyhow!("a stored limit of client {client:?}: {e}"))?,
+                period: period
+                    .parse()
+                    .map_err(|e| anyhow!("a stored limit of client {client:?}: {e}"))?,
+                amount: amount
+                    .parse()
+                    .map_err(|e| anyhow!("a stored limit of client {client:?}: {e}"))?,
+                currency: (!currency.is_empty()).then_some(currency),
+                rule,
+            };
+            limits.entry(client).or_default().push(spec);
+        }
         let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut granted =
             conn.prepare("SELECT client, server FROM client_mcp_grants ORDER BY client, server")?;
@@ -982,6 +1054,7 @@ impl Store {
                     .map_err(|e| anyhow!("stored role of client {name:?}: {e}"))?,
                 mcp: grants.remove(&name).unwrap_or_default(),
                 allow: scopes.remove(&name).unwrap_or_default(),
+                limits: limits.remove(&name).unwrap_or_default(),
                 name,
                 prefix,
                 created_at,
@@ -1060,9 +1133,166 @@ impl Store {
 
     pub fn delete_client(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
         let changed = self.write(audit, |tx| {
+            tx.execute("DELETE FROM limit_usage WHERE client = ?1", [name])?;
             tx.execute("DELETE FROM client_keys WHERE name = ?1", [name])
         })?;
         Ok(changed > 0)
+    }
+
+    /// Replace the limits of a stored client key. A limit that stays keeps
+    /// what was counted under it, whatever its new amount; one that goes
+    /// takes its count with it. Returns false when no such key is stored.
+    pub fn set_client_limits(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        limits: &[LimitSpec],
+    ) -> Result<bool> {
+        let currency = |limit: &LimitSpec| limit.currency.clone().unwrap_or_default();
+        self.write(audit, |tx| {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM client_keys WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Ok(false);
+            }
+            let had: Vec<(String, String, String, String)> = tx
+                .prepare(
+                    "SELECT rule, metric, period, currency FROM client_limits WHERE client = ?1",
+                )?
+                .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (rule, metric, period, code) in had {
+                let stays = limits.iter().any(|limit| {
+                    limit.rule == rule
+                        && limit.metric.as_str() == metric
+                        && limit.period.as_str() == period
+                        && currency(limit) == code
+                });
+                if !stays {
+                    let which = params![name, rule, metric, period, code];
+                    for table in ["client_limits", "limit_usage"] {
+                        tx.execute(
+                            &format!(
+                                "DELETE FROM {table} WHERE client = ?1 AND rule = ?2
+                                 AND metric = ?3 AND period = ?4 AND currency = ?5"
+                            ),
+                            which,
+                        )?;
+                    }
+                }
+            }
+            for limit in limits {
+                tx.execute(
+                    "INSERT INTO client_limits (client, rule, metric, period, currency, amount)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (client, rule, metric, period, currency)
+                     DO UPDATE SET amount = excluded.amount",
+                    params![
+                        name,
+                        limit.rule,
+                        limit.metric.as_str(),
+                        limit.period.as_str(),
+                        currency(limit),
+                        limit.amount.to_string()
+                    ],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// What was counted under each limit when it was last saved.
+    pub fn limit_usage(&self) -> Result<Vec<Counted>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT client, rule, metric, period, currency, starts_at, used, unmetered
+             FROM limit_usage",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (client, rule, metric, period, currency, starts_at, used, unmetered) = row?;
+            // A count that does not read is a count of nothing known, and
+            // is left out: its limit starts from zero.
+            let (Ok(metric), Ok(period), Ok(used)) = (metric.parse(), period.parse(), used.parse())
+            else {
+                continue;
+            };
+            out.push(Counted {
+                client,
+                rule,
+                metric,
+                period,
+                currency,
+                starts_at,
+                used,
+                unmetered: unmetered.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Save what has been counted under some limits, over what was saved.
+    pub fn save_limit_usage(&self, counted: &[Counted]) -> Result<()> {
+        if counted.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO limit_usage
+                    (client, rule, metric, period, currency, starts_at, used, unmetered)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (client, rule, metric, period, currency) DO UPDATE SET
+                    starts_at = excluded.starts_at, used = excluded.used,
+                    unmetered = excluded.unmetered",
+            )?;
+            for count in counted {
+                stmt.execute(params![
+                    count.client,
+                    count.rule,
+                    count.metric.as_str(),
+                    count.period.as_str(),
+                    count.currency,
+                    count.starts_at,
+                    count.used.to_string(),
+                    i64::try_from(count.unmetered).unwrap_or(i64::MAX)
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove the saved count of a limit that no longer exists.
+    pub fn forget_limit_usage(&self, count: &Counted) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM limit_usage WHERE client = ?1 AND rule = ?2 AND metric = ?3
+             AND period = ?4 AND currency = ?5",
+            params![
+                count.client,
+                count.rule,
+                count.metric.as_str(),
+                count.period.as_str(),
+                count.currency
+            ],
+        )?;
+        Ok(())
     }
 
     /// Replace the MCP servers a stored client key may reach. Returns false
@@ -1941,6 +2171,7 @@ mod tests {
             expires_at: None,
             note: None,
             last_used_at: None,
+            limits: Vec::new(),
         };
         store
             .insert_client(audit("client.create", "laptop"), &client)
@@ -2211,6 +2442,7 @@ mod tests {
             expires_at: Some(900),
             note: Some("the build machine".into()),
             last_used_at: None,
+            limits: Vec::new(),
         };
         store
             .insert_client(audit("client.create", "ci"), &row)
@@ -2291,6 +2523,141 @@ mod tests {
     }
 
     #[test]
+    fn limits_are_kept_by_what_tells_them_apart() {
+        use homebase_api::{LimitMetric, LimitPeriod};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO client_keys (name, hash, role, prefix, created_at)
+                 VALUES ('ci', ?1, 'inference', 'hb_1234', 9)",
+                [vec![7u8; 32]],
+            )
+            .unwrap();
+        }
+        // A database from before limits gains the tables, and its keys
+        // have none.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(6));
+        assert!(Store::backup_path(&path, 6).ends_with("homebase.db.before-v7"));
+        let read = || store.clients().unwrap().remove(0).limits;
+        assert!(read().is_empty());
+        assert!(store.limit_usage().unwrap().is_empty());
+
+        let spec = |rule: &str, metric, amount: &str, period| LimitSpec {
+            rule: rule.into(),
+            metric,
+            amount: amount.parse().unwrap(),
+            currency: (metric == LimitMetric::Cost).then(|| "USD".to_owned()),
+            period,
+        };
+        let tokens = spec("openai", LimitMetric::Tokens, "500", LimitPeriod::Day);
+        let money = spec("*", LimitMetric::Cost, "12.5", LimitPeriod::Month);
+        let rate = spec(
+            "local/small-*",
+            LimitMetric::Requests,
+            "60",
+            LimitPeriod::Minute,
+        );
+        let set = |limits: &[LimitSpec]| {
+            store
+                .set_client_limits(audit("client.set_limits", "ci"), "ci", limits)
+                .unwrap()
+        };
+        assert!(set(&[tokens.clone(), money.clone(), rate.clone()]));
+        assert_eq!(read(), [money.clone(), rate.clone(), tokens.clone()]);
+        assert!(
+            !store
+                .set_client_limits(
+                    audit("client.set_limits", "x"),
+                    "x",
+                    std::slice::from_ref(&tokens)
+                )
+                .unwrap()
+        );
+
+        // What was counted under each is saved over what was saved before.
+        let counted = |limit: &LimitSpec, used: &str| Counted {
+            client: "ci".into(),
+            rule: limit.rule.clone(),
+            metric: limit.metric,
+            period: limit.period,
+            currency: limit.currency.clone().unwrap_or_default(),
+            starts_at: 86_400,
+            used: used.parse().unwrap(),
+            unmetered: 2,
+        };
+        store
+            .save_limit_usage(&[counted(&tokens, "10"), counted(&money, "0.25")])
+            .unwrap();
+        store
+            .save_limit_usage(&[counted(&tokens, "480"), counted(&rate, "3")])
+            .unwrap();
+        let saved = || {
+            let mut rows = store.limit_usage().unwrap();
+            rows.sort_by(|a, b| a.rule.cmp(&b.rule));
+            rows
+        };
+        assert_eq!(
+            saved(),
+            [
+                counted(&money, "0.25"),
+                counted(&rate, "3"),
+                counted(&tokens, "480")
+            ]
+        );
+
+        // A new amount keeps the count; a limit that goes takes its count.
+        let raised = LimitSpec {
+            amount: "900".parse().unwrap(),
+            ..tokens.clone()
+        };
+        assert!(set(&[raised.clone(), rate.clone()]));
+        assert_eq!(read(), [rate.clone(), raised.clone()]);
+        assert_eq!(saved(), [counted(&rate, "3"), counted(&tokens, "480")]);
+
+        // A provider that goes takes the limits whose rule names it, by
+        // itself or with a model, and no other provider's.
+        store
+            .set_client_limits(
+                audit("client.set_limits", "ci"),
+                "ci",
+                &[
+                    raised.clone(),
+                    rate.clone(),
+                    spec("local", LimitMetric::Tokens, "5", LimitPeriod::Day),
+                    spec("localhost", LimitMetric::Tokens, "5", LimitPeriod::Day),
+                ],
+            )
+            .unwrap();
+        store
+            .delete_provider(audit("provider.delete", "local"), "local")
+            .unwrap();
+        let rules: Vec<String> = read().into_iter().map(|limit| limit.rule).collect();
+        assert_eq!(rules, ["localhost", "openai"]);
+        assert_eq!(saved(), [counted(&tokens, "480")]);
+        store.forget_limit_usage(&counted(&tokens, "0")).unwrap();
+        assert!(saved().is_empty());
+
+        // A key that goes takes its limits and their counts.
+        store.save_limit_usage(&[counted(&tokens, "7")]).unwrap();
+        store
+            .delete_client(audit("client.delete", "ci"), "ci")
+            .unwrap();
+        assert!(store.limit_usage().unwrap().is_empty());
+        let left: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM client_limits", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn mcp_servers_keys_and_grants() {
         let store = Store::in_memory().unwrap();
         let spec = McpServerSpec::new("https://a/mcp");
@@ -2332,6 +2699,7 @@ mod tests {
                 expires_at: None,
                 note: None,
                 last_used_at: None,
+                limits: Vec::new(),
             };
             store
                 .insert_client(audit("client.create", name), &client)

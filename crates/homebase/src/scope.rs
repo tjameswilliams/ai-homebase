@@ -76,6 +76,63 @@ impl Pattern {
     }
 }
 
+/// One rule, read: what it names, with nothing where it does not narrow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    /// `None` for every provider.
+    pub provider: Option<String>,
+    /// `None` for every model of the provider.
+    pub model: Option<Pattern>,
+}
+
+impl Rule {
+    /// Read `*`, `<provider>` or `<provider>/<model pattern>`.
+    pub fn parse(rule: &str) -> Result<Self> {
+        if rule == ALL_PROVIDERS {
+            return Ok(Self {
+                provider: None,
+                model: None,
+            });
+        }
+        let (provider, pattern) = match rule.split_once('/') {
+            Some((provider, pattern)) => (provider, Some(Pattern::parse(pattern)?)),
+            None => (rule, None),
+        };
+        if provider == ALL_PROVIDERS {
+            bail!(
+                "{rule:?} names no provider; a rule is '*', a provider, or <provider>/<model pattern>"
+            );
+        }
+        validate_provider_name(provider)?;
+        Ok(Self {
+            provider: Some(provider.to_owned()),
+            // A pattern of nothing but `*` is every model.
+            model: pattern.filter(|pattern| !pattern.is_any()),
+        })
+    }
+
+    /// True when the rule covers a request to `provider` for `model`. A
+    /// rule for some models covers only a request that names one of them.
+    pub fn covers(&self, provider: &str, model: Option<&str>) -> bool {
+        self.provider.as_deref().is_none_or(|name| name == provider)
+            && self
+                .model
+                .as_ref()
+                .is_none_or(|pattern| model.is_some_and(|model| pattern.matches(model)))
+    }
+}
+
+/// The rule in its shortest written form.
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.provider, &self.model) {
+            (None, _) => f.write_str(ALL_PROVIDERS),
+            (Some(provider), None) => f.write_str(provider),
+            (Some(provider), Some(model)) => write!(f, "{provider}/{}", model.as_str()),
+        }
+    }
+}
+
 /// True when one of `patterns` matches `model`.
 pub fn allows(patterns: &[Pattern], model: &str) -> bool {
     patterns.iter().any(|pattern| pattern.matches(model))
@@ -123,27 +180,17 @@ impl Scope {
         }
         let mut scope = Self::default();
         for rule in rules {
-            let rule = rule.as_ref();
-            if rule == ALL_PROVIDERS {
+            let Rule { provider, model } = Rule::parse(rule.as_ref())?;
+            let Some(provider) = provider else {
                 scope.everything = true;
                 continue;
-            }
-            let (provider, pattern) = match rule.split_once('/') {
-                Some((provider, pattern)) => (provider, Some(Pattern::parse(pattern)?)),
-                None => (rule, None),
             };
-            if provider == ALL_PROVIDERS {
-                bail!(
-                    "{rule:?} names no provider; a rule is '*', a provider, or <provider>/<model pattern>"
-                );
-            }
-            validate_provider_name(provider)?;
             let models = scope
                 .providers
-                .entry(provider.to_owned())
+                .entry(provider)
                 .or_insert_with(|| Models::Matching(Vec::new()));
-            match (pattern, &mut *models) {
-                (Some(pattern), Models::Matching(patterns)) if !pattern.is_any() => {
+            match (model, &mut *models) {
+                (Some(pattern), Models::Matching(patterns)) => {
                     if !patterns.contains(&pattern) {
                         patterns.push(pattern);
                     }

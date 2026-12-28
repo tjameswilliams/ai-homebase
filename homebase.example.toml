@@ -46,6 +46,22 @@ key_env = "HOMEBASE_CLIENT_KEY"        # at least 16 characters
 #                                      # Left out, or ["all"]: everything.
 # mcp = ["notes"]                      # proxied MCP servers it may reach
 #                                      # (see the end of this file), or ["all"]
+#
+# Limits on what the key may use, up to fifty of them. `metric` is "requests",
+# "tokens" or "cost" (with a `currency`); `period` is "minute", "hour", "day"
+# or "month", fixed and in UTC; `rule` is what the limit covers, written as
+# an entry of `allow` is, and left out it covers everything.
+# [[clients.limits]]
+# metric = "tokens"
+# amount = 2000000
+# period = "day"
+# rule = "openai"
+#
+# [[clients.limits]]
+# metric = "cost"
+# amount = "50"
+# currency = "USD"
+# period = "month"
 
 # The providers below match the built-in templates (`homebase templates`), so
 # `homebase provider add openai --template openai` registers the same thing.

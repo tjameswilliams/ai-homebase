@@ -664,6 +664,19 @@ impl Gateway {
         );
     }
 
+    /// Record that a client key was refused because a limit of its is used
+    /// up: once in a while for each limit, as for the other refusals.
+    pub(crate) fn note_limit_reached(&self, client: &str, over: &crate::limits::Over) {
+        let limit = over.limit().spec();
+        self.note_refused(
+            client,
+            format!("limit/{}", over.limit().id()),
+            "client.limit_reached",
+            client,
+            &format!("{} per {} for {}", limit.metric, limit.period, limit.rule),
+        );
+    }
+
     /// Write a refusal to the audit log, unless one for the same key and
     /// `what` was written in the last while.
     fn note_refused(&self, client: &str, what: String, action: &str, target: &str, reason: &str) {

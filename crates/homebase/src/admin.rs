@@ -20,10 +20,10 @@ use axum::{Extension, Json, Router};
 use futures_util::Stream;
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, Event, EventKind, McpServerView,
-    McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord,
-    Role, SetAnchor, SetKey, Settings, Status, TemplateView, TestResult, UpdateClient,
-    UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
+    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, Event, EventKind, LimitView,
+    McpServerView, McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView,
+    RequestRecord, Role, SetAnchor, SetKey, SetLimits, Settings, Status, TemplateView, TestResult,
+    UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -251,6 +251,10 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
             axum::routing::delete(remove_client).patch(update_client),
         )
         .route(
+            "/clients/{name}/limits",
+            get(client_limits).put(set_client_limits),
+        )
+        .route(
             "/mcp-servers",
             get(list_mcp_servers).post(create_mcp_server),
         )
@@ -446,6 +450,26 @@ async fn update_client(
 ) -> Api<ClientView> {
     require(&caller, Role::Admin)?;
     Ok(Json(gw.update_client(&caller.actor, &name, body(req)?)?))
+}
+
+/// A client key's limits, each with what has been used under it.
+async fn client_limits(
+    State(gw): State<Arc<Gateway>>,
+    Path(name): Path<String>,
+) -> Api<Vec<LimitView>> {
+    Ok(Json(gw.client_limits(&name)?))
+}
+
+/// Replace a client key's limits.
+async fn set_client_limits(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    req: Result<Json<SetLimits>, JsonRejection>,
+) -> Api<Vec<LimitView>> {
+    require(&caller, Role::Admin)?;
+    let SetLimits { limits } = body(req)?;
+    Ok(Json(gw.set_client_limits(&caller.actor, &name, limits)?))
 }
 
 // ---------------------------------------------------------------------------

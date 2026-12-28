@@ -230,6 +230,7 @@ fn sample() -> Model {
             expires_at: None,
             note: None,
             last_used_at: None,
+            limits: Vec::new(),
         },
         ClientView {
             name: "macbook".into(),
@@ -243,6 +244,7 @@ fn sample() -> Model {
             expires_at: None,
             note: None,
             last_used_at: None,
+            limits: Vec::new(),
         },
     ]);
 
@@ -825,6 +827,7 @@ fn the_dialogs_look_like_this() {
                 expires_at: None,
                 note: None,
                 last_used_at: None,
+                limits: Vec::new(),
             },
             key: "hb_feed00000000000000000000000000000000000000000000".into(),
         })),

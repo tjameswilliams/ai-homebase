@@ -80,6 +80,8 @@ pub struct ClientKey {
     pub mcp: Vec<String>,
     /// The providers and models this key may send inference to.
     pub allow: Scope,
+    /// The limits on what this key may use.
+    pub limits: Vec<std::sync::Arc<crate::limits::Limit>>,
 }
 
 /// A provider as declared: its description and, separately, its credential.
@@ -337,6 +339,9 @@ struct FileClient {
     /// The providers and models this key may send inference to. Left out:
     /// all of them.
     allow: Option<Vec<String>>,
+    /// Limits on what this key may use.
+    #[serde(default)]
+    limits: Vec<homebase_api::LimitSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,12 +454,36 @@ impl Config {
                     Scope::parse(&rules).with_context(|| format!("client {:?}: allow", c.name))?
                 }
             };
+            let mut limits: Vec<std::sync::Arc<crate::limits::Limit>> = Vec::new();
+            for spec in &c.limits {
+                let mut spec = spec.clone();
+                if spec.rule == "all" {
+                    spec.rule = ALL_PROVIDERS.to_owned();
+                }
+                let limit = crate::limits::Limit::new(&c.name, &spec)
+                    .with_context(|| format!("client {:?}: limits", c.name))?;
+                if limits.iter().any(|other| other.id() == limit.id()) {
+                    bail!(
+                        "client {:?}: two limits are the same but for their amounts",
+                        c.name
+                    );
+                }
+                limits.push(std::sync::Arc::new(limit));
+            }
+            if limits.len() > crate::limits::LIMITS_LIMIT {
+                bail!(
+                    "client {:?} has more than {} limits",
+                    c.name,
+                    crate::limits::LIMITS_LIMIT
+                );
+            }
             clients.push(ClientKey {
                 name: c.name,
                 key,
                 role: c.role.unwrap_or(Role::Inference),
                 mcp,
                 allow,
+                limits,
             });
         }
 

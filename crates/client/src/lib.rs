@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use bytes::{Bytes, BytesMut};
 use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
-    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, McpServerView,
-    McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView, RequestRecord,
-    SetAnchor, SetKey, Settings, Status, TemplateView, TestResult, UpdateClient, UpdateMcpServer,
-    UpdateProvider, UsageBy, UsageReport,
+    CreateMcpServer, CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, LimitSpec,
+    LimitView, McpServerView, McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange,
+    ProviderView, RequestRecord, SetAnchor, SetKey, SetLimits, Settings, Status, TemplateView,
+    TestResult, UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -428,6 +428,26 @@ impl Client {
     /// when it expires, its note. What `req` leaves out stays as it is.
     pub async fn update_client(&self, name: &str, req: &UpdateClient) -> Result<ClientView> {
         self.with_body(Method::PATCH, &format!("/clients/{name}"), req)
+            .await
+    }
+
+    /// A client key's limits, each with what has been used under it in its
+    /// current period.
+    pub async fn client_limits(&self, name: &str) -> Result<Vec<LimitView>> {
+        self.get(&format!("/clients/{name}/limits")).await
+    }
+
+    /// Replace a client key's limits. A limit that stays, whatever its new
+    /// amount, keeps what was counted under it.
+    pub async fn set_client_limits(
+        &self,
+        name: &str,
+        limits: &[LimitSpec],
+    ) -> Result<Vec<LimitView>> {
+        let req = SetLimits {
+            limits: limits.to_vec(),
+        };
+        self.with_body(Method::PUT, &format!("/clients/{name}/limits"), &req)
             .await
     }
 

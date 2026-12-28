@@ -53,7 +53,7 @@ Version 0.1. It runs on Linux and macOS.
 | Status page in a browser, and a page for entering a provider key | |
 | Desktop window with the views and actions of the terminal interface, in the release packages since 0.5.0 | |
 | Proxying remote MCP servers that take a fixed key, each reached only by the client keys it was granted to; shown in the terminal interface, the desktop window and the status page, and to agents. Since 0.6.0 | |
-| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key. Not yet released | Limits on what a key may spend; which tools of an MCP server a key may call |
+| Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use. Not yet released | Which tools of an MCP server a key may call |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -100,6 +100,9 @@ still change between versions.
 - Limits a client key to the providers and models an administrator names,
   and lets the key be switched off, switched back on, or given a date after
   which it stops. See [Limiting a key](#limiting-a-key).
+- Limits how many requests, how many tokens or how much money a client key
+  may use in a minute, an hour, a day or a month. See
+  [Limits on use](#limits-on-use).
 
 ## Install
 
@@ -810,6 +813,9 @@ forwarding it. For those requests:
 | `model_not_granted` | 403 | the provider is allowed, this model is not |
 | `model_not_named` | 403 | the request names no model, or more than one, where the gateway can read it |
 | `scope_not_enforceable` | 403 | the model cannot be known for a request of this kind |
+| `limit_not_enforceable` | 403 | what the request uses cannot be read, and a limit on tokens or cost covers it |
+| `usage_not_requested` | 400 | a streamed request that would not say what it used, under such a limit |
+| `rate_limited`, `limit_reached` | 429 | a limit is used up; `Retry-After` says for how long |
 | `body_too_large` | 413 | the body is larger than the gateway will read |
 
 The gateway checks the name a request carries. A provider that lets a
@@ -819,6 +825,79 @@ give a key a whole provider only where every model there is acceptable.
 A refusal for a provider or a model is written to the audit log, at most
 once every ten minutes for each key and provider. A key declared in the
 configuration file takes its rules from `allow` there.
+
+### Limits on use
+
+A key can be held to so many requests, so many tokens or so much money in a
+period. The periods are fixed and in UTC: the minute, the hour, the day
+from midnight, the calendar month. A short period gives a rate, a long one
+a budget.
+
+```bash
+homebase client limit ci --requests 60 --per minute
+homebase client limit ci --tokens 2000000 --per day --for openai
+homebase client limit ci --cost 50 --per month              # --currency USD
+homebase client limit ci --cost 5 --per day --for 'openai/gpt-5*'
+homebase client limits ci                    # used, left, when each starts again
+homebase client unlimit ci tokens --per day --for openai    # or --all
+```
+
+`--for` takes a rule as `homebase client scope` does: a provider, or
+`<provider>/<model>`; without it a limit covers everything. A key may have
+several limits, and a request has to pass every one that covers it. Setting
+a limit the key already has changes its amount and keeps what was counted;
+a limit that is removed and set again starts from nothing. Limits are about
+inference: calls to proxied MCP servers are not counted.
+
+| Limit on | Counts | Counted |
+|---|---|---|
+| `--requests` | requests the gateway lets through | when a request is let through, so the limit is exact |
+| `--tokens` | input, output and cache tokens, summed | when an answer ends |
+| `--cost` | the provider's own figure for a request where it gives one, and otherwise the [prices set for the provider](#what-it-cost) | when an answer ends |
+
+A key that has used up a limit is refused with status 429 and a
+`Retry-After` header that says how many seconds are left in the period. The
+refusal is named `rate_limited` for a limit by the minute or the hour, and
+`limit_reached` for one by the day or the month.
+
+Tokens and money are known only when an answer ends, so a key that reaches
+such a limit is refused from its next request on, and the requests it had
+under way finish and are counted. It can therefore pass the limit by as
+much as those requests use. A limit on requests by the minute, on the same
+key, bounds that.
+
+A limit can only count what the gateway can read, and it refuses rather
+than lose count:
+
+- **A limit on tokens or cost** makes the gateway read the key's requests
+  to Chat Completions (and the older Completions), which report what a
+  streamed answer used only when asked. A streamed request without
+  `"stream_options": {"include_usage": true}` is refused with
+  `usage_not_requested`, status 400. Other requests of the key are not
+  read. On a provider's custom (raw) API the gateway reads no usage at all,
+  so the key is refused there with `limit_not_enforceable`; a limit on
+  requests works anywhere.
+- **A limit for some models** (`--for <provider>/<model>`) makes the gateway
+  read every request the key sends to that provider, to find the model,
+  as for a key that [may use only some models](#limiting-a-key): a request
+  there has to name its model, and a WebSocket session is refused.
+- **A WebSocket session** under a limit on tokens or cost is checked when
+  it opens and counted when it closes, so a long session can pass the
+  limit by all that it uses.
+- **An answer that could not be counted** (it carried no usage the gateway
+  could read, or nothing prices it in the limit's currency) has already
+  been given. `homebase client limits` shows how many there were in the
+  period, under NOT COUNTED, so that a limit which is not seeing a key's
+  use does not read as one that is holding it. A limit on cost is only as
+  good as the prices: set them for the models the key may use.
+
+What is counted is kept by the gateway apart from the request log, and
+written to the database every second, so a limit holds across a restart
+and does not depend on how long the log is kept. Changing a price changes
+what later requests are counted as, not what a limit has counted already.
+Reaching a limit is written to the audit log, at most once every ten
+minutes for each limit. A key declared in the configuration file takes its
+limits from `[[clients.limits]]` there.
 
 The admin socket is how the CLI reaches a gateway on the same machine.
 Whoever can open that file is an administrator, so never forward it to a
@@ -1091,7 +1170,7 @@ those headers, including your Tailscale login, before forwarding to a provider.
 Optional. See [`homebase.example.toml`](homebase.example.toml). It holds the
 gateway's own settings and, if you prefer files to commands, providers,
 proxied MCP servers and client keys with the providers, models and servers
-they may reach. Entries
+they may reach and the limits on what they may use. Entries
 declared there are read-only through the API and never contain a key: each
 secret is named by an environment variable or a file path.
 
@@ -1122,6 +1201,8 @@ typed client in `homebase-client`.
 | `GET /clients` | read | client keys, without the keys |
 | `POST /clients`, `DELETE /clients/{name}` | admin | create or revoke a client key |
 | `PATCH /clients/{name}` | admin | change any of: `allow` (the rules for providers and models), `disabled`, `expires_at`, `note`, and `mcp` (the MCP servers the key may reach). What is left out stays as it is; `null` removes an expiry or a note |
+| `GET /clients/{name}/limits` | read | the key's limits, each with what is used, what is left, when it starts again and how many requests could not be counted |
+| `PUT /clients/{name}/limits` | admin | replace the key's limits; one that stays keeps its count |
 | `GET /mcp-servers`, `GET /mcp-servers/{name}` | read | the proxied MCP servers, without keys |
 | `POST /mcp-servers` | admin | register one |
 | `PATCH /mcp-servers/{name}` | operate to enable or disable, admin to change the address | |
@@ -1243,7 +1324,8 @@ across a restart.
 | `crates/app-state` | what an interface knows, does and says, with nothing about how it is drawn; shared by the terminal interface and the desktop window |
 | `crates/homebase/src/tui` | the terminal interface: key bindings and drawing only |
 | `crates/desktop` | the desktop window and the `homebase-desktop` binary: finding or asking for the gateway, remembering it, and drawing |
-| `crates/homebase/src/scope.rs`, `admit.rs` | what a client key may reach, and the reading of a request before it is forwarded for a key limited to some models |
+| `crates/homebase/src/scope.rs`, `admit.rs` | what a client key may reach, and the reading of a request before it is forwarded for a key whose rules or limits need it |
+| `crates/homebase/src/limits.rs` | limits on what a client key may use, and the counts kept under them |
 | `crates/homebase/src/mcp.rs` | the MCP server: the tools, and nothing they do that the admin API does not |
 | `crates/homebase/src/gateway/mcp_servers.rs` | the registry of proxied MCP servers, their keys and the grants; the forwarding itself is in `proxy.rs` |
 | `crates/homebase/templates` | provider descriptions, one TOML file each |

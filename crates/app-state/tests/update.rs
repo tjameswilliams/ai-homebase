@@ -406,6 +406,7 @@ fn a_client_key_is_created_shown_once_and_removed() {
         expires_at: None,
         note: None,
         last_used_at: None,
+        limits: Vec::new(),
     };
     let commands = update(
         &mut model,
@@ -1301,6 +1302,7 @@ fn client(name: &str, source: Source, mcp: &[&str]) -> ClientView {
         expires_at: None,
         note: None,
         last_used_at: None,
+        limits: Vec::new(),
     }
 }
 

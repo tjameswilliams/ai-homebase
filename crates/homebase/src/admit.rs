@@ -1,19 +1,20 @@
-//! Reading a request before it is forwarded, for a client key that may use
-//! only some of a provider's models.
+//! Reading a request before it is forwarded, for a client key whose rules
+//! or limits cannot be judged from the address alone.
 //!
 //! Every other request passes through the gateway unread. This path exists
-//! because such a key's request cannot be judged from its address: the
-//! model is in the body. So the body is held, the model it names is checked
-//! against the key's rules, and the same bytes are then sent on. Nothing is
-//! rewritten here.
+//! for three kinds of key. One that may use only some of a provider's
+//! models, and one with a limit on some of its models: the model is in the
+//! body. And one with a limit on tokens or money: whether a streamed answer
+//! will say what it used is in the body too. So the body is held, read, and
+//! the same bytes are then sent on. Nothing is rewritten here.
 //!
-//! The rule is to refuse what cannot be judged. A request is forwarded only
-//! if it names exactly one model, at the top of a JSON object or in the
-//! `model` field of a form, and that model is allowed; or if it is one of
-//! the few requests known to run no model at all. A body is read to its end
-//! before a byte of it is sent, because a second `model` member further on
-//! would otherwise reach the provider, and which of the two a provider
-//! honours is not for the gateway to guess.
+//! The rule is to refuse what cannot be judged. Where the model matters, a
+//! request is forwarded only if it names exactly one, at the top of a JSON
+//! object or in the `model` field of a form, and that model is allowed; or
+//! if it is one of the few requests known to run no model at all. A body
+//! is read to its end before a byte of it is sent, because a second `model`
+//! member further on would otherwise reach the provider, and which of the
+//! two a provider honours is not for the gateway to guess.
 
 use axum::body::Body;
 use bytes::Bytes;
@@ -27,7 +28,67 @@ use crate::route::SurfaceKind;
 use crate::scope::{Pattern, allows};
 use crate::unified::{BODY_LIMIT, Members};
 
-const HOW: &str = "this client key may use only some of this provider's models, so the gateway has to read which one a request is for";
+/// What a request has to say about the model it is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Models<'a> {
+    /// Nothing: no rule or limit of the key turns on the model.
+    Any,
+    /// Which one: a limit of the key is on some models only.
+    Named,
+    /// One of these: the key may use only some models.
+    Allowed(&'a [Pattern]),
+}
+
+/// What a key's rules and limits ask of its requests to one provider.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Check<'a> {
+    pub models: Models<'a>,
+    /// A limit is on tokens or money, so an answer has to say what was
+    /// used.
+    pub usage: bool,
+}
+
+impl<'a> Check<'a> {
+    #[cfg(test)]
+    fn allowed(patterns: &'a [Pattern]) -> Self {
+        Self {
+            models: Models::Allowed(patterns),
+            usage: false,
+        }
+    }
+
+    /// False when nothing about a request needs looking at.
+    pub(crate) fn applies(&self) -> bool {
+        self.reads_model() || self.usage
+    }
+
+    fn reads_model(&self) -> bool {
+        self.models != Models::Any
+    }
+
+    /// Why the gateway looks at this key's requests, to end a refusal with.
+    fn how(&self) -> &'static str {
+        match self.models {
+            Models::Allowed(_) => {
+                "this client key may use only some of this provider's models, so the gateway has to read which one a request is for"
+            }
+            Models::Named => {
+                "this client key has a limit on some of this provider's models, so the gateway has to read which one a request is for"
+            }
+            Models::Any => {
+                "this client key has a limit on tokens or cost here, so the gateway has to be able to read what a request used"
+            }
+        }
+    }
+}
+
+/// A request that was let through, ready to forward.
+pub(crate) struct Admitted {
+    pub req: Request<Body>,
+    /// The models the request names, where that was read: the one it is
+    /// for, then any it may fall back on.
+    pub models: Vec<String>,
+}
 
 /// Why a request was not let through.
 #[derive(Debug, PartialEq)]
@@ -39,6 +100,10 @@ pub(crate) enum Refusal {
     NotNamed(&'static str),
     /// The model cannot be known for a request of this kind.
     NotEnforceable(&'static str),
+    /// What the request uses cannot be known, and a limit needs it.
+    NotMeasurable(&'static str),
+    /// A streamed answer that would not say what it used.
+    UsageNotRequested,
     /// The body is not what its `Content-Type` says.
     Unreadable(&'static str),
     TooLarge,
@@ -51,6 +116,8 @@ impl Refusal {
             Refusal::NotGranted(_) => "model_not_granted",
             Refusal::NotNamed(_) => "model_not_named",
             Refusal::NotEnforceable(_) => "scope_not_enforceable",
+            Refusal::NotMeasurable(_) => "limit_not_enforceable",
+            Refusal::UsageNotRequested => "usage_not_requested",
             Refusal::Unreadable(_) => "invalid_request",
             Refusal::TooLarge => "body_too_large",
         }
@@ -58,31 +125,38 @@ impl Refusal {
 
     fn status(&self) -> StatusCode {
         match self {
-            Refusal::NotGranted(_) | Refusal::NotNamed(_) | Refusal::NotEnforceable(_) => {
-                StatusCode::FORBIDDEN
-            }
-            Refusal::Unreadable(_) => StatusCode::BAD_REQUEST,
+            Refusal::NotGranted(_)
+            | Refusal::NotNamed(_)
+            | Refusal::NotEnforceable(_)
+            | Refusal::NotMeasurable(_) => StatusCode::FORBIDDEN,
+            Refusal::UsageNotRequested | Refusal::Unreadable(_) => StatusCode::BAD_REQUEST,
             Refusal::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
 
-    fn message(&self) -> String {
+    fn message(&self, check: &Check<'_>) -> String {
+        let how = check.how();
         match self {
             Refusal::NotGranted(model) => format!(
                 "this client key may not use the model {model:?} at this provider; an administrator allows it with: homebase client scope <client> --add <provider>/<model>"
             ),
-            Refusal::NotNamed(why) | Refusal::NotEnforceable(why) | Refusal::Unreadable(why) => {
-                format!("{why}; {HOW}")
-            }
+            Refusal::NotNamed(why)
+            | Refusal::NotEnforceable(why)
+            | Refusal::NotMeasurable(why)
+            | Refusal::Unreadable(why) => format!("{why}; {how}"),
+            Refusal::UsageNotRequested => format!(
+                "a streamed request to this address says what it used only when asked: add \"stream_options\": {{\"include_usage\": true}} to the request; {how}"
+            ),
             Refusal::TooLarge => format!(
-                "the request body could not be read, or is larger than {} MiB; {HOW}",
+                "the request body could not be read, or is larger than {} MiB; {how}",
                 BODY_LIMIT / (1024 * 1024)
             ),
         }
     }
 
-    pub(crate) fn answer(&self) -> Response<Body> {
-        gateway_error(self.status(), self.kind(), &self.message())
+    /// The answer to give, for a request that was looked at for `check`.
+    pub(crate) fn answer(&self, check: &Check<'_>) -> Response<Body> {
+        gateway_error(self.status(), self.kind(), &self.message(check))
     }
 }
 
@@ -152,6 +226,12 @@ fn needs<'a>(method: &Method, tail: &'a str) -> Result<Needs<'a>, Refusal> {
     Err(Refusal::NotNamed("this request names no model"))
 }
 
+/// True for the two addresses whose streamed answers say what they used
+/// only when the request asks: Chat Completions and the older Completions.
+fn usage_on_request(tail: &str) -> bool {
+    matches!(below_version(tail), "chat/completions" | "completions")
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Listed {
@@ -159,44 +239,90 @@ enum Listed {
     Other(serde::de::IgnoredAny),
 }
 
-/// Check the model a JSON request names. `models`, where a provider reads
-/// it as a list of models to fall back on, is held to the same rules.
-fn check_json(patterns: &[Pattern], body: &[u8]) -> Result<(), Refusal> {
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: Option<bool>,
+}
+
+/// Check a JSON request, and give the models it names. `models`, where a
+/// provider reads it as a list of models to fall back on, is held to the
+/// same rules as `model`. With `streamed_usage`, a request for a streamed
+/// answer also has to ask for its usage.
+fn check_json(
+    check: &Check<'_>,
+    body: &[u8],
+    streamed_usage: bool,
+) -> Result<Vec<String>, Refusal> {
     const NOT_AN_OBJECT: Refusal = Refusal::Unreadable("the request body is not a JSON object");
     let text = std::str::from_utf8(body).map_err(|_| NOT_AN_OBJECT)?;
     let Members(members) = serde_json::from_str(text).map_err(|_| NOT_AN_OBJECT)?;
-
-    let mut models = members.iter().filter(|(key, _)| key == "model");
-    let (Some((_, raw)), None) = (models.next(), models.next()) else {
-        return Err(Refusal::NotNamed(
-            "the request must name exactly one model, as the top-level \"model\" of its JSON body",
-        ));
+    let named = |name: &'static str| {
+        members
+            .iter()
+            .filter(move |(key, _)| key == name)
+            .map(|(_, raw)| raw.get())
     };
-    let model: String = serde_json::from_str(raw.get())
-        .map_err(|_| Refusal::NotNamed("the \"model\" of the request is not a string"))?;
-    if !allows(patterns, &model) {
-        return Err(Refusal::NotGranted(model));
+    let allowed = |model: &str| match check.models {
+        Models::Allowed(patterns) => allows(patterns, model),
+        Models::Any | Models::Named => true,
+    };
+
+    let mut found = Vec::new();
+    let mut models = named("model");
+    match (models.next(), models.next()) {
+        (Some(raw), None) => match serde_json::from_str::<String>(raw) {
+            Ok(model) if allowed(&model) => found.push(model),
+            Ok(model) => return Err(Refusal::NotGranted(model)),
+            Err(_) if check.reads_model() => {
+                return Err(Refusal::NotNamed(
+                    "the \"model\" of the request is not a string",
+                ));
+            }
+            Err(_) => {}
+        },
+        _ if check.reads_model() => {
+            return Err(Refusal::NotNamed(
+                "the request must name exactly one model, as the top-level \"model\" of its JSON body",
+            ));
+        }
+        _ => {}
     }
 
-    for (_, raw) in members.iter().filter(|(key, _)| key == "models") {
-        match serde_json::from_str(raw.get()) {
+    for raw in named("models") {
+        match serde_json::from_str(raw) {
             Ok(Listed::Names(names)) => {
-                if let Some(other) = names.into_iter().find(|name| !allows(patterns, name)) {
-                    return Err(Refusal::NotGranted(other));
+                if let Some(other) = names.iter().find(|name| !allowed(name)) {
+                    return Err(Refusal::NotGranted(other.clone()));
                 }
+                found.extend(names);
             }
-            _ => {
+            _ if check.reads_model() => {
                 return Err(Refusal::NotNamed(
                     "the \"models\" of the request is not a list of model names",
                 ));
             }
+            _ => {}
         }
     }
-    Ok(())
+
+    if streamed_usage {
+        let streamed = named("stream").any(|raw| raw == "true");
+        let mut options = named("stream_options").peekable();
+        let asked = options.peek().is_some()
+            && options.all(|raw| {
+                serde_json::from_str::<StreamOptions>(raw)
+                    .is_ok_and(|options| options.include_usage == Some(true))
+            });
+        if streamed && !asked {
+            return Err(Refusal::UsageNotRequested);
+        }
+    }
+    Ok(found)
 }
 
 /// Check the model a multipart form names in its one `model` field.
-fn check_form(patterns: &[Pattern], body: &[u8], boundary: &str) -> Result<(), Refusal> {
+fn check_form(check: &Check<'_>, body: &[u8], boundary: &str) -> Result<Vec<String>, Refusal> {
     let field = model_field(body, boundary).map_err(|e| match e {
         crate::form::FormError::NotForm => Refusal::Unreadable(
             "the request body is not a multipart form divided by the boundary its Content-Type names",
@@ -207,17 +333,28 @@ fn check_form(patterns: &[Pattern], body: &[u8], boundary: &str) -> Result<(), R
     })?;
     let model = std::str::from_utf8(&body[field])
         .map_err(|_| Refusal::NotNamed("the \"model\" field of the form is not text"))?;
-    if !allows(patterns, model) {
+    if let Models::Allowed(patterns) = check.models
+        && !allows(patterns, model)
+    {
         return Err(Refusal::NotGranted(model.to_owned()));
     }
-    Ok(())
+    Ok(vec![model.to_owned()])
 }
 
 /// Check a body that is held in memory, by the kind its request says it is.
-fn check_body(patterns: &[Pattern], content_type: &str, body: &[u8]) -> Result<(), Refusal> {
+fn check_body(
+    check: &Check<'_>,
+    content_type: &str,
+    body: &[u8],
+    streamed_usage: bool,
+) -> Result<Vec<String>, Refusal> {
     match kind(content_type) {
-        Some(Kind::Json) => check_json(patterns, body),
-        Some(Kind::Form(Some(boundary))) => check_form(patterns, body, boundary),
+        Some(Kind::Json) => check_json(check, body, streamed_usage),
+        // Only the model is ever read from a form.
+        Some(Kind::Form(_)) | None if !check.reads_model() => Err(Refusal::Unreadable(
+            "a request to this address has a JSON body, and this one does not say it is JSON",
+        )),
+        Some(Kind::Form(Some(boundary))) => check_form(check, body, boundary),
         Some(Kind::Form(None)) => Err(Refusal::Unreadable(
             "the request is a multipart form whose Content-Type names no boundary",
         )),
@@ -227,38 +364,60 @@ fn check_body(patterns: &[Pattern], content_type: &str, body: &[u8]) -> Result<(
     }
 }
 
-/// Let a request through if the model it is for is one of `patterns`, and
-/// give it back ready to forward, its body the bytes that arrived. `tail`
-/// is the path after `/<provider>/`.
+/// Let a request through if it passes `check`, and give it back ready to
+/// forward: unread where nothing in its body matters, and otherwise with a
+/// body of the bytes that arrived. `tail` is the path after `/<provider>/`.
 pub(crate) async fn admit(
-    patterns: &[Pattern],
+    check: &Check<'_>,
     surface: SurfaceKind,
     tail: &str,
     req: Request<Body>,
-) -> Result<Request<Body>, Refusal> {
+) -> Result<Admitted, Refusal> {
+    let unread = |req, models| Ok(Admitted { req, models });
     // A raw surface forwards an API the gateway knows nothing about.
     if !matches!(surface, SurfaceKind::OpenAi | SurfaceKind::Anthropic) {
-        return Err(Refusal::NotEnforceable(
-            "the gateway cannot tell which model a request to this provider's own API is for",
-        ));
+        if check.reads_model() {
+            return Err(Refusal::NotEnforceable(
+                "the gateway cannot tell which model a request to this provider's own API is for",
+            ));
+        }
+        if check.usage {
+            return Err(Refusal::NotMeasurable(
+                "the gateway cannot read what a request to this provider's own API used",
+            ));
+        }
+        return unread(req, Vec::new());
     }
     // Over a WebSocket the model is named, or changed, in messages the
-    // gateway relays without reading what the client sends.
+    // gateway relays without reading what the client sends. What a session
+    // used is read from the provider's side, and counted when it ends.
     if is_upgrade(req.headers()) {
-        return Err(Refusal::NotEnforceable(
-            "the gateway cannot tell which model each message of a WebSocket session is for",
-        ));
-    }
-    match needs(req.method(), tail)? {
-        Needs::Nothing => return Ok(req),
-        Needs::Named(model) => {
-            return if allows(patterns, model) {
-                Ok(req)
-            } else {
-                Err(Refusal::NotGranted(model.to_owned()))
-            };
+        if check.reads_model() {
+            return Err(Refusal::NotEnforceable(
+                "the gateway cannot tell which model each message of a WebSocket session is for",
+            ));
         }
-        Needs::Body => {}
+        return unread(req, Vec::new());
+    }
+    match needs(req.method(), tail) {
+        Ok(Needs::Nothing) => return unread(req, Vec::new()),
+        Ok(Needs::Named(model)) => {
+            if let Models::Allowed(patterns) = check.models
+                && !allows(patterns, model)
+            {
+                return Err(Refusal::NotGranted(model.to_owned()));
+            }
+            let models = vec![model.to_owned()];
+            return unread(req, models);
+        }
+        Ok(Needs::Body) => {}
+        // Which model it is for matters only to some keys.
+        Err(refusal) if check.reads_model() => return Err(refusal),
+        Err(_) => return unread(req, Vec::new()),
+    }
+    let streamed_usage = check.usage && usage_on_request(tail);
+    if !check.reads_model() && !streamed_usage {
+        return unread(req, Vec::new());
     }
 
     let coded = req
@@ -281,14 +440,17 @@ pub(crate) async fn admit(
     let bytes: Bytes = axum::body::to_bytes(body, BODY_LIMIT)
         .await
         .map_err(|_| Refusal::TooLarge)?;
-    check_body(patterns, &content_type, &bytes)?;
+    let models = check_body(check, &content_type, &bytes, streamed_usage)?;
 
     // The body is whole now, whatever framing it arrived in.
     parts.headers.remove(TRANSFER_ENCODING);
     parts
         .headers
         .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-    Ok(Request::from_parts(parts, Body::from(bytes)))
+    Ok(Admitted {
+        req: Request::from_parts(parts, Body::from(bytes)),
+        models,
+    })
 }
 
 #[cfg(test)]
@@ -309,7 +471,7 @@ mod tests {
 
     fn json(body: &str) -> Result<(), Refusal> {
         let scope = rules(&["openai/gpt-5*", "openai/o4"]);
-        check_json(patterns(&scope), body.as_bytes())
+        check_json(&Check::allowed(patterns(&scope)), body.as_bytes(), false).map(drop)
     }
 
     #[test]
@@ -402,9 +564,17 @@ mod tests {
         }
         let scope = rules(&["openai/gpt-5*"]);
         assert!(matches!(
-            check_json(patterns(&scope), b"{\"model\":\"gpt-5\xff\"}"),
+            check_json(
+                &Check::allowed(patterns(&scope)),
+                b"{\"model\":\"gpt-5\xff\"}",
+                false
+            ),
             Err(Refusal::Unreadable(_))
         ));
+    }
+
+    fn body_of(patterns: &[Pattern], content_type: &str, body: &[u8]) -> Result<(), Refusal> {
+        check_body(&Check::allowed(patterns), content_type, body, false).map(drop)
     }
 
     fn form(parts: &[(&str, &str)]) -> Vec<u8> {
@@ -425,7 +595,7 @@ mod tests {
     fn a_form_names_its_model_in_one_field() {
         let scope = rules(&["openai/whisper-*"]);
         let check = |parts: &[(&str, &str)]| {
-            check_body(
+            body_of(
                 patterns(&scope),
                 "multipart/form-data; boundary=xyz",
                 &form(parts),
@@ -445,11 +615,11 @@ mod tests {
             Err(Refusal::NotNamed(_))
         ));
         assert!(matches!(
-            check_body(patterns(&scope), "multipart/form-data", &form(&[])),
+            body_of(patterns(&scope), "multipart/form-data", &form(&[])),
             Err(Refusal::Unreadable(_))
         ));
         assert!(matches!(
-            check_body(
+            body_of(
                 patterns(&scope),
                 "multipart/form-data; boundary=other",
                 &form(&[("model", "whisper-1")])
@@ -458,11 +628,11 @@ mod tests {
         ));
         // A body of some other kind names no model the gateway can read.
         assert!(matches!(
-            check_body(patterns(&scope), "application/octet-stream", b"whisper-1"),
+            body_of(patterns(&scope), "application/octet-stream", b"whisper-1"),
             Err(Refusal::NotNamed(_))
         ));
         assert!(matches!(
-            check_body(patterns(&scope), "", b"{\"model\":\"whisper-1\"}"),
+            body_of(patterns(&scope), "", b"{\"model\":\"whisper-1\"}"),
             Err(Refusal::NotNamed(_))
         ));
     }
@@ -500,6 +670,145 @@ mod tests {
         assert!(needs(&Method::PUT, "v1/chat/completions").is_err());
     }
 
+    #[test]
+    fn a_limit_on_some_models_wants_the_model_named_and_no_more() {
+        let check = Check {
+            models: Models::Named,
+            usage: false,
+        };
+        let read = |body: &str| check_json(&check, body.as_bytes(), false);
+        // Any model will do, and the ones it may fall back on are told too.
+        assert_eq!(read(r#"{"model":"anything"}"#), Ok(vec!["anything".into()]));
+        assert_eq!(
+            read(r#"{"model":"a","models":["b","c"]}"#),
+            Ok(vec!["a".into(), "b".into(), "c".into()])
+        );
+        for body in [
+            r#"{"messages":[]}"#,
+            r#"{"model":"a","model":"b"}"#,
+            r#"{"model":7}"#,
+            r#"{"model":"a","models":"b"}"#,
+        ] {
+            assert!(matches!(read(body), Err(Refusal::NotNamed(_))), "{body}");
+        }
+        assert!(matches!(read("[]"), Err(Refusal::Unreadable(_))));
+        assert_eq!(
+            check_body(&check, "text/plain", b"{}", false).map(drop),
+            Err(Refusal::NotNamed(
+                "the request body is neither JSON nor a multipart form, so it names no model the gateway can read"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_limit_on_tokens_wants_a_streamed_answer_to_say_what_it_used() {
+        let check = Check {
+            models: Models::Any,
+            usage: true,
+        };
+        let read = |body: &str| check_json(&check, body.as_bytes(), true);
+        // Not streamed: the answer carries its usage without being asked.
+        assert_eq!(read(r#"{"model":"a"}"#), Ok(vec!["a".into()]));
+        assert_eq!(
+            read(r#"{"model":"a","stream":false}"#),
+            Ok(vec!["a".into()])
+        );
+        assert_eq!(
+            read(r#"{"stream":true,"stream_options":{"include_usage":true},"model":"a"}"#),
+            Ok(vec!["a".into()])
+        );
+        for body in [
+            r#"{"model":"a","stream":true}"#,
+            r#"{"model":"a","stream":true,"stream_options":{"include_usage":false}}"#,
+            r#"{"model":"a","stream":true,"stream_options":{"include_usage":"yes"}}"#,
+            r#"{"model":"a","stream":true,"stream_options":[]}"#,
+            // Said twice, and one of them does not ask.
+            r#"{"stream":true,"stream_options":{"include_usage":true},"stream_options":{}}"#,
+            r#"{"stream":false,"stream":true}"#,
+        ] {
+            assert_eq!(read(body), Err(Refusal::UsageNotRequested), "{body}");
+        }
+        // Which model it is for does not matter to this key: a request
+        // that names none, or two, is the provider's to answer.
+        assert_eq!(read(r#"{"messages":[]}"#), Ok(Vec::new()));
+        assert_eq!(read(r#"{"model":"a","model":"b"}"#), Ok(Vec::new()));
+        assert_eq!(read(r#"{"model":5,"models":"x"}"#), Ok(Vec::new()));
+        // Elsewhere nothing is asked of the stream.
+        assert_eq!(
+            check_json(&check, br#"{"model":"a","stream":true}"#, false),
+            Ok(vec!["a".into()])
+        );
+        assert!(matches!(
+            check_body(&check, "multipart/form-data; boundary=x", b"", true),
+            Err(Refusal::Unreadable(_))
+        ));
+        assert!(matches!(
+            check_body(&check, "", b"{}", true),
+            Err(Refusal::Unreadable(_))
+        ));
+        assert!(usage_on_request("v1/chat/completions"));
+        assert!(usage_on_request("completions/"));
+        assert!(!usage_on_request("v1/responses"));
+        assert!(!usage_on_request("v1/chat/completions/c1"));
+
+        let answer = Refusal::UsageNotRequested.answer(&check);
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(answer.headers()["x-homebase-error"], "usage_not_requested");
+    }
+
+    #[tokio::test]
+    async fn a_request_is_read_only_where_its_body_matters() {
+        let usage = Check {
+            models: Models::Any,
+            usage: true,
+        };
+        // A body that would not pass is not looked at on another address.
+        let unread = admit(
+            &usage,
+            SurfaceKind::OpenAi,
+            "v1/embeddings",
+            request(Method::POST, "application/json", "not json"),
+        )
+        .await
+        .unwrap();
+        assert!(unread.models.is_empty());
+        // It still has the framing it arrived in: nothing was held.
+        assert!(unread.req.headers().get(TRANSFER_ENCODING).is_some());
+        // Nor is a request that has no model to name refused.
+        let listing = admit(
+            &usage,
+            SurfaceKind::OpenAi,
+            "v1/audio/voices",
+            request(Method::GET, "", ""),
+        )
+        .await;
+        assert!(listing.is_ok());
+        let raw = admit(
+            &usage,
+            SurfaceKind::Raw,
+            "v1/speak",
+            request(Method::POST, "application/json", "{}"),
+        )
+        .await;
+        assert!(matches!(raw.map(drop), Err(Refusal::NotMeasurable(_))));
+        let read = admit(
+            &usage,
+            SurfaceKind::OpenAi,
+            "v1/chat/completions",
+            request(Method::POST, "application/json", r#"{"stream":true}"#),
+        )
+        .await;
+        assert_eq!(read.map(drop), Err(Refusal::UsageNotRequested));
+
+        // With nothing to ask of a request, nothing applies.
+        let nothing = Check {
+            models: Models::Any,
+            usage: false,
+        };
+        assert!(!nothing.applies());
+        assert!(usage.applies());
+    }
+
     fn request(method: Method, content_type: &str, body: &'static str) -> Request<Body> {
         Request::builder()
             .method(method)
@@ -517,13 +826,15 @@ mod tests {
         let sent = "{ \"messages\" : [ ] ,\n \"model\":\"gpt-\\u0035\" }";
         let req = request(Method::POST, "application/json", sent);
         let admitted = admit(
-            patterns(&scope),
+            &Check::allowed(patterns(&scope)),
             SurfaceKind::OpenAi,
             "v1/chat/completions",
             req,
         )
         .await
         .unwrap();
+        assert_eq!(admitted.models, ["gpt-5"]);
+        let admitted = admitted.req;
         assert_eq!(
             admitted.headers()[CONTENT_LENGTH],
             sent.len().to_string().as_str()
@@ -541,7 +852,12 @@ mod tests {
         let scope = rules(&["openai/gpt-5*"]);
         let patterns = patterns(&scope);
         let ok = r#"{"model":"gpt-5"}"#;
-        let try_at = |surface, req| admit(patterns, surface, "v1/chat/completions", req);
+        let check = Check::allowed(patterns);
+        let try_at = |surface, req| async move {
+            admit(&check, surface, "v1/chat/completions", req)
+                .await
+                .map(drop)
+        };
 
         let raw = try_at(
             SurfaceKind::Raw,
@@ -576,15 +892,15 @@ mod tests {
         assert_eq!(refused.err(), Some(Refusal::NotGranted("claude".into())));
 
         // Each refusal has its own name and a status that says whose fault.
-        let answer = Refusal::NotGranted("gpt-4".into()).answer();
+        let answer = Refusal::NotGranted("gpt-4".into()).answer(&check);
         assert_eq!(answer.status(), StatusCode::FORBIDDEN);
         assert_eq!(answer.headers()["x-homebase-error"], "model_not_granted");
         assert_eq!(
-            Refusal::TooLarge.answer().status(),
+            Refusal::TooLarge.answer(&check).status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         assert_eq!(
-            Refusal::Unreadable("x").answer().status(),
+            Refusal::Unreadable("x").answer(&check).status(),
             StatusCode::BAD_REQUEST
         );
     }
