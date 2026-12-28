@@ -71,6 +71,8 @@ pub async fn spawn_mock() -> Mock {
         .route("/o/images/generations", post(slow_headers))
         .route("/o/rerank", post(stalls_mid_body))
         .route("/o/realtime", get(ws_echo))
+        .route("/rt/realtime", get(realtime))
+        .route("/rt/realtime/other", get(other_session))
         .route("/quiet", any(quiet_then_speaks))
         .route("/m/models", get(model_listing))
         .route("/m/balance", get(balance))
@@ -436,6 +438,63 @@ async fn quiet_then_speaks(Query(q): Query<HashMap<String, String>>) -> Response
         .header("content-type", "text/event-stream")
         .body(Body::from_stream(stream))
         .unwrap()
+}
+
+/// What a Realtime session says first, and what it says it used: 253
+/// tokens for each response, 64 of them input read from a cache, and 26
+/// for a transcription, by another model.
+pub const RT_CREATED: &str = r#"{"type":"session.created","event_id":"e1","session":{"type":"realtime","id":"sess_1","model":"rt-1","audio":{"input":{"transcription":{"model":"stt-1"}}}}}"#;
+pub const RT_DONE: &str = r#"{"type":"response.done","event_id":"e9","response":{"object":"realtime.response","id":"resp_1","status":"completed","usage":{"total_tokens":253,"input_tokens":132,"output_tokens":121,"input_token_details":{"text_tokens":119,"audio_tokens":13,"cached_tokens":64},"output_token_details":{"text_tokens":30,"audio_tokens":91}}}}"#;
+pub const RT_HEARD: &str = r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"hello","usage":{"type":"tokens","total_tokens":26,"input_tokens":17,"input_token_details":{"audio_tokens":17},"output_tokens":9}}"#;
+
+pub fn rt_audio() -> String {
+    format!(
+        r#"{{"type":"response.output_audio.delta","delta":"{}"}}"#,
+        "QUJD".repeat(20_000)
+    )
+}
+
+/// A session in the shape of the Realtime API: it answers `respond` with
+/// audio and the response's usage, and `listen` with a transcription.
+pub async fn realtime(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        let text = |text: &str| Message::Text(text.into());
+        let mut waiting = vec![text(RT_CREATED)];
+        loop {
+            for message in waiting.drain(..) {
+                if socket.send(message).await.is_err() {
+                    return;
+                }
+            }
+            match socket.recv().await {
+                Some(Ok(Message::Text(asked))) if asked.as_str() == "respond" => {
+                    waiting = vec![
+                        text(&rt_audio()),
+                        Message::Binary(vec![0x7b; 3000].into()),
+                        text(RT_DONE),
+                    ];
+                }
+                Some(Ok(Message::Text(asked))) if asked.as_str() == "listen" => {
+                    waiting = vec![text(RT_HEARD)];
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+}
+
+/// A session in a shape of its own, usage and all.
+pub async fn other_session(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        let hello = r#"{"event":"ready","model":"own-1","usage":{"input_tokens":5}}"#;
+        let _ = socket.send(Message::Text(hello.into())).await;
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
 }
 
 /// Tells the client which credential it received, then echoes every frame.

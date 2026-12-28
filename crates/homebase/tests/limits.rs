@@ -5,7 +5,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Running, UPSTREAM_KEY, spawn_in, spawn_mock, spawn_with_socket};
+use common::{RT_DONE, RT_HEARD, Running, UPSTREAM_KEY, spawn_in, spawn_mock, spawn_with_socket};
+use futures_util::{SinkExt, StreamExt};
 use homebase::Config;
 use homebase_api::{
     CreateClient, CreateProvider, Decimal, LimitMetric, LimitPeriod, LimitSpec, LimitView, Price,
@@ -95,6 +96,20 @@ async fn used(admin: &Client, name: &str, expected: &[Decimal]) -> Vec<LimitView
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("expected {expected:?} to be counted, found {views:?}");
+}
+
+/// Wait until the answers that could not be counted under the key's limits
+/// number `expected`, one figure for each limit in the order they are listed.
+async fn uncounted(admin: &Client, name: &str, expected: &[u64]) -> Vec<LimitView> {
+    let mut views = Vec::new();
+    for _ in 0..60 {
+        views = admin.client_limits(name).await.unwrap();
+        if views.iter().map(|view| view.unmetered).collect::<Vec<_>>() == expected {
+            return views;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("expected {expected:?} not to be counted, found {views:?}");
 }
 
 /// Four providers at the mock. `m` and `n` echo what they are sent, and
@@ -326,19 +341,7 @@ async fn tokens_and_money_are_counted_when_an_answer_ends() {
         .await
         .unwrap();
     assert_eq!(outcome(chat("m").await.unwrap()).await, ok());
-    let mut views = Vec::new();
-    for _ in 0..60 {
-        views = admin.client_limits("ci").await.unwrap();
-        if views[0].unmetered == 1 && views[1].unmetered == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        (views[0].unmetered, views[1].unmetered),
-        (1, 1),
-        "{views:?}"
-    );
+    let views = uncounted(&admin, "ci", &[1, 1]).await;
     assert_eq!(views[0].used, "4".parse().unwrap());
     assert_eq!(views[1].used, whole(3080));
 
@@ -644,6 +647,197 @@ async fn a_provider_s_own_api_can_be_limited_by_requests_only() {
         outcome(speak(&counted).await.unwrap()).await,
         refused(403, "limit_not_enforceable")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_websocket_session_is_checked_when_it_opens_and_counted_when_it_closes() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::{Error as Failed, Message as Sent};
+
+    // A provider whose sessions say what they used: 253 tokens for each
+    // response, and 26 by another model for a transcription.
+    let mock = spawn_mock().await;
+    let running = spawn_with_socket(Config::default()).await;
+    let admin = admin_of(&running);
+    add(&admin, "voice", openai(format!("http://{}/rt", mock.addr))).await;
+
+    type Session = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    let next = async |session: &mut Session| -> Sent {
+        tokio::time::timeout(Duration::from_secs(5), session.next())
+            .await
+            .expect("the provider's message did not arrive")
+            .unwrap()
+            .unwrap()
+    };
+    // A session, once the provider has said its first words in it; or the
+    // status and the name of the gateway's refusal, and how long to wait.
+    let open = async |key: &str, path: &str| -> Result<Session, (u16, String, i64)> {
+        let mut request = format!("ws://{}/voice/v1/{path}", running.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {key}").parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((mut session, handshake)) => {
+                assert_eq!(handshake.status(), 101);
+                next(&mut session).await;
+                Ok(session)
+            }
+            Err(Failed::Http(answer)) => {
+                let header = |name: &str| {
+                    answer
+                        .headers()
+                        .get(name)
+                        .map(|value| value.to_str().unwrap().to_owned())
+                        .unwrap_or_default()
+                };
+                Err((
+                    answer.status().as_u16(),
+                    header("x-homebase-error"),
+                    header("retry-after").parse().unwrap_or(0),
+                ))
+            }
+            Err(other) => panic!("the session failed to open: {other}"),
+        }
+    };
+    let opened = async |key: &str, path: &str| -> Session {
+        open(key, path)
+            .await
+            .unwrap_or_else(|refusal| panic!("the session was refused: {refusal:?}"))
+    };
+    let respond = async |session: &mut Session| {
+        session.send(Sent::Text("respond".into())).await.unwrap();
+        next(session).await;
+        next(session).await;
+        assert_eq!(next(session).await, Sent::Text(RT_DONE.into()));
+    };
+    let close = async |mut session: Session| session.close(None).await.unwrap();
+
+    let secret = key(&admin, "caller").await;
+    admin
+        .set_client_limits(
+            "caller",
+            &[
+                limit("*", LimitMetric::Requests, "5", LimitPeriod::Hour),
+                limit("voice", LimitMetric::Tokens, "500", LimitPeriod::Day),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Opening a session is a request, counted at once. What the session
+    // uses is not known to the limit until it ends.
+    let mut first = opened(&secret, "realtime").await;
+    used(&admin, "caller", &[whole(1), whole(0)]).await;
+    respond(&mut first).await;
+    first.send(Sent::Text("listen".into())).await.unwrap();
+    assert_eq!(next(&mut first).await, Sent::Text(RT_HEARD.into()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    used(&admin, "caller", &[whole(1), whole(0)]).await;
+    // When it ends, what both of its models used is counted, and it is
+    // still one request.
+    close(first).await;
+    used(&admin, "caller", &[whole(1), whole(279)]).await;
+    uncounted(&admin, "caller", &[0, 0]).await;
+
+    // Two sessions open under the limit. The first to end takes the key
+    // past it, by all that it used.
+    let mut second = opened(&secret, "realtime").await;
+    let mut third = opened(&secret, "realtime").await;
+    respond(&mut second).await;
+    close(second).await;
+    used(&admin, "caller", &[whole(3), whole(532)]).await;
+
+    // From then on a session is refused when it asks to open, and the
+    // refusal is not counted as a request.
+    let (status, kind, wait) = open(&secret, "realtime").await.err().unwrap();
+    assert_eq!((status, kind.as_str()), (429, "limit_reached"));
+    assert!((1..=86_400).contains(&wait), "{wait}");
+    // The session that was open already is not cut off: it goes on being
+    // answered, and what it uses is counted when it ends.
+    respond(&mut third).await;
+    close(third).await;
+    used(&admin, "caller", &[whole(3), whole(785)]).await;
+
+    // With a higher limit the key may open sessions again. One in a shape
+    // the gateway cannot read is relayed, and noted as not counted.
+    admin
+        .set_client_limits(
+            "caller",
+            &[
+                limit("*", LimitMetric::Requests, "5", LimitPeriod::Hour),
+                limit("voice", LimitMetric::Tokens, "5000", LimitPeriod::Day),
+            ],
+        )
+        .await
+        .unwrap();
+    close(opened(&secret, "realtime/other").await).await;
+    let views = uncounted(&admin, "caller", &[0, 1]).await;
+    assert_eq!((views[0].used, views[1].used), (whole(4), whole(785)));
+
+    // The limit on requests holds sessions to a number, open or not.
+    let fifth = opened(&secret, "realtime").await;
+    let (status, kind, _) = open(&secret, "realtime").await.err().unwrap();
+    assert_eq!((status, kind.as_str()), (429, "rate_limited"));
+    close(fifth).await;
+
+    // A limit on cost counts a session the same way, by the prices. Only
+    // the session's own model has one here, so what the transcribing
+    // model used is noted as not counted.
+    let mut pricing = PricingSpec {
+        currency: "USD".into(),
+        models: Default::default(),
+    };
+    pricing.models.insert(
+        "rt-1".into(),
+        Price {
+            input: Some("4".parse().unwrap()),
+            output: Some("16".parse().unwrap()),
+            cache_read: Some("0.4".parse().unwrap()),
+            ..Price::default()
+        },
+    );
+    let mut priced = admin.provider("voice").await.unwrap().spec;
+    priced.pricing = Some(pricing);
+    admin
+        .update_provider(
+            "voice",
+            &UpdateProvider {
+                spec: Some(priced),
+                enabled: None,
+            },
+        )
+        .await
+        .unwrap();
+    let paid = key(&admin, "paid").await;
+    admin
+        .set_client_limits(
+            "paid",
+            &[limit(
+                "voice",
+                LimitMetric::Cost,
+                "0.002",
+                LimitPeriod::Month,
+            )],
+        )
+        .await
+        .unwrap();
+    let mut session = opened(&paid, "realtime").await;
+    respond(&mut session).await;
+    session.send(Sent::Text("listen".into())).await.unwrap();
+    assert_eq!(next(&mut session).await, Sent::Text(RT_HEARD.into()));
+    close(session).await;
+    // 68 in at 4, 121 out at 16 and 64 cached at 0.4, a million. The
+    // session's two models are counted one after the other.
+    used(&admin, "paid", &["0.0022336".parse().unwrap()]).await;
+    let views = uncounted(&admin, "paid", &[1]).await;
+    assert_eq!(views[0].used, "0.0022336".parse().unwrap());
+    assert_eq!(views[0].left, whole(0));
+    let (status, kind, _) = open(&paid, "realtime").await.err().unwrap();
+    assert_eq!((status, kind.as_str()), (429, "limit_reached"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

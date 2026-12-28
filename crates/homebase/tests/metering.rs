@@ -12,12 +12,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
-use common::{UPSTREAM_KEY, spawn_with_socket};
+use common::{
+    RT_CREATED, RT_DONE, RT_HEARD, UPSTREAM_KEY, other_session, realtime, rt_audio,
+    spawn_with_socket,
+};
 use futures_util::{SinkExt, StreamExt};
 use homebase::Config;
 use homebase_api::{
@@ -195,60 +197,6 @@ async fn images(body: Bytes) -> Response {
             .into_response();
     }
     json_answer(r#"{"created":1,"data":[{"b64_json":"AAAA"}]}"#)
-}
-
-const RT_CREATED: &str = r#"{"type":"session.created","event_id":"e1","session":{"type":"realtime","id":"sess_1","model":"rt-1","audio":{"input":{"transcription":{"model":"stt-1"}}}}}"#;
-const RT_DONE: &str = r#"{"type":"response.done","event_id":"e9","response":{"object":"realtime.response","id":"resp_1","status":"completed","usage":{"total_tokens":253,"input_tokens":132,"output_tokens":121,"input_token_details":{"text_tokens":119,"audio_tokens":13,"cached_tokens":64},"output_token_details":{"text_tokens":30,"audio_tokens":91}}}}"#;
-const RT_HEARD: &str = r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"hello","usage":{"type":"tokens","total_tokens":26,"input_tokens":17,"input_token_details":{"audio_tokens":17},"output_tokens":9}}"#;
-
-fn rt_audio() -> String {
-    format!(
-        r#"{{"type":"response.output_audio.delta","delta":"{}"}}"#,
-        "QUJD".repeat(20_000)
-    )
-}
-
-/// A session in the shape of the Realtime API: it answers `respond` with
-/// audio and the response's usage, and `listen` with a transcription.
-async fn realtime(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(|mut socket| async move {
-        let text = |text: &str| Message::Text(text.into());
-        let mut waiting = vec![text(RT_CREATED)];
-        loop {
-            for message in waiting.drain(..) {
-                if socket.send(message).await.is_err() {
-                    return;
-                }
-            }
-            match socket.recv().await {
-                Some(Ok(Message::Text(asked))) if asked.as_str() == "respond" => {
-                    waiting = vec![
-                        text(&rt_audio()),
-                        Message::Binary(vec![0x7b; 3000].into()),
-                        text(RT_DONE),
-                    ];
-                }
-                Some(Ok(Message::Text(asked))) if asked.as_str() == "listen" => {
-                    waiting = vec![text(RT_HEARD)];
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    })
-}
-
-/// A session in a shape of its own, usage and all.
-async fn other_session(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(|mut socket| async move {
-        let hello = r#"{"event":"ready","model":"own-1","usage":{"input_tokens":5}}"#;
-        let _ = socket.send(Message::Text(hello.into())).await;
-        while let Some(Ok(message)) = socket.recv().await {
-            if matches!(message, Message::Close(_)) {
-                break;
-            }
-        }
-    })
 }
 
 async fn spawn_upstream() -> (std::net::SocketAddr, Upstream) {
