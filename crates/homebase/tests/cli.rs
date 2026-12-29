@@ -965,6 +965,26 @@ fn a_dry_run_install_changes_nothing_and_never_prints_a_key() {
         .unwrap_or(0);
     assert!(longest_hex < 64);
 
+    // Removing the service's copy of the master key is for systemd, and is
+    // never attempted by anyone who cannot see whether the copy exists.
+    let refused = base_command(tmp.path())
+        .args(["service", "remove-key", "--dry-run"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    if cfg!(target_os = "macos") {
+        assert!(!refused.status.success());
+        assert!(said.contains("systemd service on Linux"), "{said}");
+    } else if !root {
+        assert!(!refused.status.success());
+        assert!(
+            said.contains("sudo homebase service remove-key --dry-run"),
+            "{said}"
+        );
+    }
+
     // Without --dry-run and without root, a system install refuses to start.
     if cfg!(target_os = "linux") {
         // SAFETY: geteuid has no preconditions.

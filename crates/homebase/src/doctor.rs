@@ -115,6 +115,23 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         report.warn("the registry is in memory and will be lost on exit");
                     }
                     report.info(format!("master key source: {}", status.master_key_source));
+                    // Seen only by root: the credential store is closed to
+                    // everyone else.
+                    if status
+                        .master_key_source
+                        .starts_with(homebase::kms::SOURCE_PREFIX)
+                    {
+                        for copy in [
+                            homebase::service::ENCRYPTED_CREDENTIAL,
+                            homebase::service::PLAIN_KEY_FILE,
+                        ] {
+                            if cfg!(target_os = "linux") && Path::new(copy).exists() {
+                                report.warn(format!(
+                                    "the master key is wrapped by AWS KMS, and the service still holds its own copy of it in {copy}; remove that with `sudo homebase service remove-key`"
+                                ));
+                            }
+                        }
+                    }
                     if let Ok(settings) = client.settings().await
                         && let Some(url) = settings.public_url
                     {

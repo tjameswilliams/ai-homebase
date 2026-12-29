@@ -26,6 +26,10 @@ use crate::crypto::{self, MasterKey, MasterKeyProvider};
 /// `alias/homebase`, or an ARN.
 pub const KEY_ENV: &str = "HOMEBASE_MASTER_KEY_KMS_KEY";
 
+/// How [`KmsWrapped`] describes itself begins, for a reader that needs to
+/// know the running gateway's key came from here.
+pub const SOURCE_PREFIX: &str = "AWS KMS key ";
+
 /// The wrapped master key, in the state directory.
 pub const WRAPPED_NAME: &str = "master.key.kms";
 
@@ -109,6 +113,7 @@ impl KmsWrapped {
             if let Some(existing) = &self.existing {
                 tracing::warn!(
                     also_in = %existing.describe(),
+                    to_remove_it = %existing.how_to_remove(),
                     "the master key is wrapped by AWS KMS and is also still readable from where it was before; remove that copy now that the gateway starts without it"
                 );
             }
@@ -138,6 +143,7 @@ impl KmsWrapped {
                 tracing::warn!(
                     wrapped = %self.path.display(),
                     still_in = %existing.describe(),
+                    to_remove_it = %existing.how_to_remove(),
                     "wrapped the master key with AWS KMS; it is still readable from where it was before, so remove that copy once the gateway has started without it"
                 );
                 Ok(key)
@@ -173,7 +179,7 @@ impl KmsWrapped {
 impl MasterKeyProvider for KmsWrapped {
     fn describe(&self) -> String {
         format!(
-            "AWS KMS key {}, wrapped in {}",
+            "{SOURCE_PREFIX}{}, wrapped in {}",
             self.key_id,
             self.path.display()
         )

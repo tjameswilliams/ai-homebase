@@ -554,6 +554,9 @@ enum ServiceCmd {
     Install(ServiceArgs),
     /// Stop and remove the service, leaving the registry and keys in place
     Uninstall(ServiceArgs),
+    /// Linux: remove the service's own copy of the master key, once AWS KMS
+    /// holds the key wrapped and the gateway runs on what KMS unwrapped
+    RemoveKey(ServiceArgs),
 }
 
 #[derive(Args)]
@@ -2057,6 +2060,7 @@ async fn run(mut cli: Cli) -> Result<()> {
     match command {
         Cmd::Serve(args) => serve(cli, &args).await,
         Cmd::Check => check(cli),
+        Cmd::Service(ServiceCmd::RemoveKey(args)) => remove_service_key(cli, &args).await,
         Cmd::Service(command) => service_command(cli, &command),
         Cmd::Tui => homebase::tui::run(connect(cli)?).await,
         Cmd::Doctor => doctor::run(cli).await,
@@ -2191,12 +2195,51 @@ fn systemd_version() -> Option<u32> {
     tool_version("systemctl", &["--version"])?.parse().ok()
 }
 
+/// `homebase service remove-key`.
+async fn remove_service_key(cli: &Cli, args: &ServiceArgs) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        bail!(
+            "this is for the systemd service on Linux. Elsewhere the old copy of the master key is a file, which `homebase doctor` names: delete that file"
+        );
+    }
+    // Root even for a dry run: nobody else can see whether the copy exists.
+    if !is_root() {
+        bail!(
+            "the service's files can only be seen by root; run: sudo homebase service remove-key{}",
+            if args.dry_run { " --dry-run" } else { "" }
+        );
+    }
+    let gateway_key_source = match connect(cli) {
+        Ok(client) => client
+            .status()
+            .await
+            .map(|status| status.master_key_source)
+            .map_err(|e| format!("{e:#}")),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    let unit = std::fs::read_to_string(service::UNIT_PATH).ok();
+    let plan = service::systemd_remove_key(&service::KeyRemovalFacts {
+        unit: unit.clone(),
+        credential_exists: Path::new(service::ENCRYPTED_CREDENTIAL).exists(),
+        plain_key_exists: Path::new(service::PLAIN_KEY_FILE).exists(),
+        wrapped_by_kms: service::wrapped_key_path().exists(),
+        gateway_key_source,
+    })?;
+    service::execute_key_removal(
+        &plan,
+        &unit.unwrap_or_default(),
+        args.dry_run,
+        &mut std::io::stdout(),
+    )
+}
+
 fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
     let exe = std::env::current_exe().context("finding this program's own path")?;
     let (args, action) = match command {
         ServiceCmd::Print(args) => (args, "print"),
         ServiceCmd::Install(args) => (args, "install"),
         ServiceCmd::Uninstall(args) => (args, "uninstall"),
+        ServiceCmd::RemoveKey(_) => unreachable!("handled by remove_service_key"),
     };
     let mut out = std::io::stdout();
 
@@ -2206,7 +2249,11 @@ fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
                 "{}",
                 service::systemd_unit(
                     service::service_binary(&exe),
-                    systemd_version().is_none_or(|v| v >= 250)
+                    if systemd_version().is_none_or(|v| v >= 250) {
+                        service::KeyDelivery::Encrypted
+                    } else {
+                        service::KeyDelivery::Plain
+                    }
                 )
             );
             return Ok(());
@@ -2223,6 +2270,7 @@ fn service_command(cli: &Cli, command: &ServiceCmd) -> Result<()> {
                 has_systemd_creds: tool_version("systemd-creds", &["--version"]).is_some(),
                 credential_exists: Path::new(service::ENCRYPTED_CREDENTIAL).exists(),
                 plain_key_exists: Path::new(service::PLAIN_KEY_FILE).exists(),
+                wrapped_by_kms: service::wrapped_key_path().exists(),
             })?
         } else {
             service::systemd_uninstall(&exe)

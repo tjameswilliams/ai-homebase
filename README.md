@@ -1211,9 +1211,11 @@ start: the gateway says who refused and why, and exits.
 - **A new gateway** asks KMS to make the key (`GenerateDataKey`), uses it,
   and keeps only the wrapped form.
 - **A gateway that has a master key** keeps it, since what is stored was
-  sealed under it: KMS wraps the one it has (`Encrypt`). The plain copy is
-  left where it was, and the log and `homebase doctor` say so until it is
-  removed. Remove it once the gateway has started without complaint.
+  sealed under it: KMS wraps the one it has (`Encrypt`). The copy it had is
+  left where it was, and the log and `homebase doctor` say so, and how to
+  remove it, until it is removed. Remove it once the gateway has started
+  without complaint: for a key file that is deleting the file, and for a
+  service it is [a command](#removing-the-services-own-copy).
 - **Every later start** asks KMS to unwrap it (`Decrypt`), naming the KMS
   key, so a file wrapped under another key is refused.
 
@@ -1245,10 +1247,37 @@ installed as a service it goes in the unit's environment (`sudo systemctl
 edit homebase`, then `Environment=HOMEBASE_MASTER_KEY_KMS_KEY=...` under
 `[Service]`).
 
+#### Removing the service's own copy
+
+A service installed with `homebase service install` was given its master key
+as a systemd credential, which the unit names. Deleting that file by hand
+leaves a unit that systemd will not start. Once the service has been
+restarted with the KMS key set:
+
+```bash
+sudo homebase service remove-key --dry-run   # show every step, change nothing
+sudo homebase service remove-key
+```
+
+It takes the credential out of the unit, restarts the service, and deletes
+the copy only after the service has started without it. It refuses unless
+the wrapped key is there and the running gateway says its master key came
+from KMS, since the copy is otherwise the only way to what is stored. If the
+service does not start, the unit is put back as it was and the copy stays.
+
+The command comes with the release after 0.8.0. From then on the key is
+only in `/var/lib/homebase/master.key.kms`, and
+`homebase service install`, run again for an upgrade, makes no new key and
+names no credential. The master key itself does not change, so one written
+down when the service was installed still reads the stored keys.
+
 This has been run end to end against a stand-in that speaks KMS's protocol
-and checks how each call is signed, with the real AWS SDK in the gateway. It
-has not yet been run against AWS itself, nor under the systemd unit. The SDK
-adds about 8 MB to the binary.
+and checks how each call is signed, with the real AWS SDK in the gateway.
+Under the systemd unit it has been run in an Ubuntu 24.04 virtual machine
+(systemd 255) against a simpler stand-in: wrapping the key a service had,
+unwrapping it at later starts, removing the service's copy, a removal that
+fails because KMS refuses, and installing again afterwards. It has not yet
+been run against AWS itself. The SDK adds about 8 MB to the binary.
 
 A stored key is bound to the addresses it was entered for. If a provider's
 base URL is later changed to a different host, port or scheme, the gateway

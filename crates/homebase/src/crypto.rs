@@ -68,6 +68,11 @@ pub trait MasterKeyProvider: Send + Sync {
     /// A short description for status output. Never includes the key.
     fn describe(&self) -> String;
     fn load(&self) -> Result<MasterKey>;
+    /// What to do to be rid of this copy of the key, once another source
+    /// holds it.
+    fn how_to_remove(&self) -> String {
+        "remove it from where it is kept".into()
+    }
 }
 
 /// A credential delivered by systemd (`LoadCredentialEncrypted=` or
@@ -80,6 +85,9 @@ pub struct SystemdCredential {
 impl MasterKeyProvider for SystemdCredential {
     fn describe(&self) -> String {
         "systemd credential".into()
+    }
+    fn how_to_remove(&self) -> String {
+        "run `sudo homebase service remove-key`".into()
     }
     fn load(&self) -> Result<MasterKey> {
         let text = std::fs::read_to_string(&self.path)
@@ -98,6 +106,9 @@ pub struct KeyFile {
 impl MasterKeyProvider for KeyFile {
     fn describe(&self) -> String {
         format!("key file {}", self.path.display())
+    }
+    fn how_to_remove(&self) -> String {
+        format!("delete {}", self.path.display())
     }
 
     fn load(&self) -> Result<MasterKey> {
