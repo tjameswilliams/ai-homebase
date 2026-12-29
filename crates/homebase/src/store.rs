@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::limits::Counted;
 use crate::scope::{rule_columns, rule_of};
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -245,6 +245,17 @@ const SCHEMA_V9: &str = "
 ALTER TABLE requests ADD COLUMN remote TEXT;
 ";
 
+/// Schema 10: a client key can be given a new secret. The key keeps the
+/// hash of the one it had before for as long as that one was told to go on
+/// working, and when it was last presented.
+const SCHEMA_V10: &str = "
+ALTER TABLE client_keys ADD COLUMN rotated_at INTEGER;
+ALTER TABLE client_keys ADD COLUMN old_hash BLOB;
+ALTER TABLE client_keys ADD COLUMN old_prefix TEXT;
+ALTER TABLE client_keys ADD COLUMN old_until INTEGER;
+ALTER TABLE client_keys ADD COLUMN old_last_used_at INTEGER;
+";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -304,6 +315,23 @@ pub struct ClientRow {
     pub last_used_at: Option<i64>,
     /// Not written by `insert_client`: a key is created without any.
     pub limits: Vec<LimitSpec>,
+    /// When the key was last given a new secret. Not written by
+    /// `insert_client`: `rotate_client` sets it.
+    pub rotated_at: Option<i64>,
+    /// The secret the key had before that, if one was kept. Not written by
+    /// `insert_client`. It is still here after `until` has passed; whoever
+    /// reads it compares `until` with the time.
+    pub old: Option<OldSecret>,
+}
+
+/// The secret a client key had before it was rotated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldSecret {
+    pub hash: [u8; 32],
+    pub prefix: String,
+    /// Unix seconds after which it is refused.
+    pub until: i64,
+    pub last_used_at: Option<i64>,
 }
 
 /// What to change about a stored client key. A field left `None` is left
@@ -530,7 +558,7 @@ impl Store {
         // What an older database lacks, oldest first.
         let steps = [
             SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
-            SCHEMA_V9,
+            SCHEMA_V9, SCHEMA_V10,
         ];
         match version {
             SCHEMA_VERSION => {}
@@ -990,7 +1018,8 @@ impl Store {
     pub fn clients(&self) -> Result<Vec<ClientRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT name, hash, role, prefix, created_at, disabled, expires_at, note, last_used_at
+            "SELECT name, hash, role, prefix, created_at, disabled, expires_at, note, last_used_at,
+                    rotated_at, old_hash, old_prefix, old_until, old_last_used_at
              FROM client_keys ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1004,6 +1033,13 @@ impl Store {
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<i64>>(8)?,
+                (
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, Option<Vec<u8>>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, Option<i64>>(13)?,
+                ),
             ))
         })?;
         let mut scopes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1073,9 +1109,32 @@ impl Store {
         }
         let mut out = Vec::new();
         for row in rows {
-            let (name, hash, role, prefix, created_at, disabled, expires_at, note, last_used_at) =
-                row?;
+            let (
+                name,
+                hash,
+                role,
+                prefix,
+                created_at,
+                disabled,
+                expires_at,
+                note,
+                last_used_at,
+                (rotated_at, old_hash, old_prefix, old_until, old_last_used_at),
+            ) = row?;
+            let old = match (old_hash, old_until) {
+                (Some(hash), Some(until)) => Some(OldSecret {
+                    hash: hash.try_into().map_err(|_| {
+                        anyhow!("stored earlier hash of client {name:?} has the wrong length")
+                    })?,
+                    prefix: old_prefix.unwrap_or_default(),
+                    until,
+                    last_used_at: old_last_used_at,
+                }),
+                _ => None,
+            };
             out.push(ClientRow {
+                rotated_at,
+                old,
                 hash: hash
                     .try_into()
                     .map_err(|_| anyhow!("stored hash of client {name:?} has the wrong length"))?,
@@ -1159,6 +1218,60 @@ impl Store {
             }
             Ok(true)
         })
+    }
+
+    /// Give a stored client key a new secret. With `keep_old_until`, the
+    /// secret it had goes on working until then; without, it stops now.
+    /// Either way a secret kept by an earlier rotation is forgotten.
+    /// Returns false when no such key is stored.
+    pub fn rotate_client(
+        &self,
+        audit: Audit<'_>,
+        name: &str,
+        hash: &[u8; 32],
+        prefix: &str,
+        at: i64,
+        keep_old_until: Option<i64>,
+    ) -> Result<bool> {
+        // Every expression on the right reads the row as it was.
+        let changed = self.write(audit, |tx| {
+            tx.execute(
+                "UPDATE client_keys SET
+                    old_hash = CASE WHEN ?5 IS NULL THEN NULL ELSE hash END,
+                    old_prefix = CASE WHEN ?5 IS NULL THEN NULL ELSE prefix END,
+                    old_until = ?5,
+                    old_last_used_at = NULL,
+                    hash = ?2, prefix = ?3, rotated_at = ?4
+                 WHERE name = ?1",
+                params![name, hash.as_slice(), prefix, at, keep_old_until],
+            )
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Forget the secret a client key had before it was rotated, so that
+    /// it stops working now. Returns false when the key has none.
+    pub fn end_old_key(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
+        let changed = self.write(audit, |tx| {
+            tx.execute(
+                "UPDATE client_keys SET
+                    old_hash = NULL, old_prefix = NULL, old_until = NULL, old_last_used_at = NULL
+                 WHERE name = ?1 AND old_hash IS NOT NULL",
+                [name],
+            )
+        })?;
+        Ok(changed > 0)
+    }
+
+    /// Record that the earlier secret `hash` of a client key was presented
+    /// at `at`. Nothing happens if the key no longer keeps that secret.
+    pub fn note_old_key_use(&self, name: &str, hash: &[u8; 32], at: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE client_keys SET old_last_used_at = ?3
+             WHERE name = ?1 AND old_hash = ?2 AND COALESCE(old_last_used_at, 0) < ?3",
+            params![name, hash.as_slice(), at],
+        )?;
+        Ok(())
     }
 
     pub fn delete_client(&self, audit: Audit<'_>, name: &str) -> Result<bool> {
@@ -2205,6 +2318,8 @@ mod tests {
             note: None,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old: None,
         };
         store
             .insert_client(audit("client.create", "laptop"), &client)
@@ -2462,6 +2577,142 @@ mod tests {
     }
 
     #[test]
+    fn a_version_9_database_gains_rotation_and_every_key_keeps_its_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homebase.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&format!(
+                "BEGIN; {SCHEMA} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5} {SCHEMA_V6}
+                 {SCHEMA_V7} {SCHEMA_V8} {SCHEMA_V9} PRAGMA user_version = 9; COMMIT;"
+            ))
+            .unwrap();
+            old.execute(
+                "INSERT INTO client_keys (name, hash, role, prefix, created_at)
+                 VALUES ('laptop', ?1, 'inference', 'hb_1234', 9)",
+                params![vec![6u8; 32]],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.upgraded_from(), Some(9));
+        assert!(Store::backup_path(&path, 9).ends_with("homebase.db.before-v10"));
+        let clients = store.clients().unwrap();
+        assert_eq!(clients[0].hash, [6; 32]);
+        assert_eq!((clients[0].rotated_at, &clients[0].old), (None, &None));
+    }
+
+    #[test]
+    fn a_client_key_is_given_a_new_secret_and_keeps_at_most_one_earlier() {
+        let store = Store::in_memory().unwrap();
+        let row = ClientRow {
+            name: "ci".into(),
+            hash: [1u8; 32],
+            role: Role::Inference,
+            prefix: "hb_1111".into(),
+            created_at: 5,
+            mcp: Vec::new(),
+            allow: vec!["local".into()],
+            disabled: false,
+            expires_at: Some(900),
+            note: Some("the build machine".into()),
+            last_used_at: None,
+            limits: Vec::new(),
+            rotated_at: None,
+            old: None,
+        };
+        store
+            .insert_client(audit("client.create", "ci"), &row)
+            .unwrap();
+        let read = || store.clients().unwrap().remove(0);
+        let rotate = |hash: u8, prefix: &str, at: i64, keep: Option<i64>| {
+            store
+                .rotate_client(
+                    audit("client.rotate", "ci"),
+                    "ci",
+                    &[hash; 32],
+                    prefix,
+                    at,
+                    keep,
+                )
+                .unwrap()
+        };
+
+        // The secret it had is kept, with the time it has left.
+        assert!(rotate(2, "hb_2222", 100, Some(160)));
+        let now = read();
+        assert_eq!((now.hash, now.prefix.as_str()), ([2; 32], "hb_2222"));
+        assert_eq!(now.rotated_at, Some(100));
+        assert_eq!(
+            now.old,
+            Some(OldSecret {
+                hash: [1; 32],
+                prefix: "hb_1111".into(),
+                until: 160,
+                last_used_at: None,
+            })
+        );
+        // Everything else is as it was.
+        assert_eq!(
+            (now.created_at, now.expires_at, now.note.as_deref()),
+            (5, Some(900), Some("the build machine"))
+        );
+        assert_eq!(now.allow, ["local"]);
+
+        // Its use is dated, never backwards, and only while it is that one.
+        store.note_old_key_use("ci", &[1; 32], 120).unwrap();
+        store.note_old_key_use("ci", &[1; 32], 110).unwrap();
+        store.note_old_key_use("ci", &[9; 32], 130).unwrap();
+        assert_eq!(read().old.unwrap().last_used_at, Some(120));
+
+        // The next rotation keeps the one it replaces, not the one before.
+        assert!(rotate(3, "hb_3333", 200, Some(260)));
+        let now = read();
+        assert_eq!(now.hash, [3; 32]);
+        let old = now.old.unwrap();
+        assert_eq!(
+            (old.hash, old.until, old.last_used_at),
+            ([2; 32], 260, None)
+        );
+
+        // It can be ended, once.
+        assert!(
+            store
+                .end_old_key(audit("client.end_old_key", "ci"), "ci")
+                .unwrap()
+        );
+        assert_eq!(read().old, None);
+        assert!(
+            !store
+                .end_old_key(audit("client.end_old_key", "ci"), "ci")
+                .unwrap()
+        );
+
+        // A rotation that keeps nothing forgets what was kept.
+        assert!(rotate(4, "hb_4444", 300, Some(360)));
+        assert!(rotate(5, "hb_5555", 400, None));
+        let now = read();
+        assert_eq!(
+            (now.hash, now.rotated_at, now.old),
+            ([5; 32], Some(400), None)
+        );
+
+        // And there is nothing to rotate where there is no such key.
+        assert!(
+            !store
+                .rotate_client(
+                    audit("client.rotate", "x"),
+                    "x",
+                    &[7; 32],
+                    "hb_7777",
+                    1,
+                    None
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn a_client_key_s_rules_and_state_are_changed_one_at_a_time() {
         let store = Store::in_memory().unwrap();
         let row = ClientRow {
@@ -2477,6 +2728,8 @@ mod tests {
             note: Some("the build machine".into()),
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old: None,
         };
         store
             .insert_client(audit("client.create", "ci"), &row)
@@ -2846,6 +3099,8 @@ mod tests {
                 note: None,
                 last_used_at: None,
                 limits: Vec::new(),
+                rotated_at: None,
+                old: None,
             };
             store
                 .insert_client(audit("client.create", name), &client)

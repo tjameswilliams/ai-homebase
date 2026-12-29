@@ -386,6 +386,24 @@ enum ClientCmd {
     Show { name: String },
     /// Revoke a client key
     Remove { name: String },
+    /// Give a client key a new secret and print it once
+    ///
+    /// Everything else about the key stays: its role, what it may use, its
+    /// limits and what was counted under them, its MCP servers and its
+    /// usage. The secret it had stops working at once, unless --keep-old
+    /// gives the clients that hold it time to change over. Only one earlier
+    /// secret is kept: rotating again stops the one from the time before.
+    Rotate {
+        name: String,
+        /// How long the secret being replaced goes on working: 30m, 24h,
+        /// 7d; at most 30d
+        #[arg(long, value_name = "HOW LONG", conflicts_with = "end_old")]
+        keep_old: Option<String>,
+        /// Issue nothing new: stop the secret that an earlier --keep-old
+        /// kept working
+        #[arg(long)]
+        end_old: bool,
+    },
     /// Show or change the providers and models a client key may use
     ///
     /// A rule is a provider, for every model there, or <provider>/<model>,
@@ -1263,6 +1281,43 @@ async fn client_keys(cli: &Cli, command: ClientCmd) -> Result<()> {
                 println!("removed {name}");
             }
         }
+        ClientCmd::Rotate {
+            name,
+            end_old: true,
+            ..
+        } => {
+            let view = client.end_old_key(&name).await?;
+            if cli.json {
+                return print_json(&view);
+            }
+            println!(
+                "The secret {name} had before it was rotated no longer works. Its key is now only {}...",
+                view.prefix
+            );
+        }
+        ClientCmd::Rotate { name, keep_old, .. } => {
+            let keep_old_for = keep_old
+                .as_deref()
+                .map(|text| ledger_cli::how_long(text).context("--keep-old"))
+                .transpose()?;
+            let rotated = client
+                .rotate_client(&name, &homebase_api::RotateClient { keep_old_for })
+                .await?;
+            if cli.json {
+                return print_json(&rotated);
+            }
+            // As when a key is created: the key alone on standard output.
+            eprintln!("Client key {name:?} has a new secret. It is shown once:\n");
+            println!("{}", rotated.key);
+            match &rotated.client.old_key {
+                Some(old) => eprintln!(
+                    "\nThe secret it had ({}...) goes on working until {}. See whether it is still used with: homebase client show {name}\nStop it sooner with: homebase client rotate {name} --end-old",
+                    old.prefix,
+                    when(old.until)
+                ),
+                None => eprintln!("\nThe secret it had no longer works."),
+            }
+        }
         ClientCmd::Grant {
             client: name,
             servers,
@@ -1640,6 +1695,18 @@ fn show_client(view: &homebase_api::ClientView, now: i64) {
     );
     println!("  expires:      {}", or_dash(view.expires_at));
     println!("  last used:    {}", or_dash(view.last_used_at));
+    println!("  rotated:      {}", or_dash(view.rotated_at));
+    if let Some(old) = &view.old_key {
+        println!(
+            "  old key:      {}... works until {}; {}",
+            old.prefix,
+            when(old.until),
+            match old.last_used_at {
+                Some(at) => format!("last used {}", when(at)),
+                None => "not used since the rotation".to_owned(),
+            }
+        );
+    }
     println!("  note:         {}", view.note.as_deref().unwrap_or("-"));
     match view.limits.as_slice() {
         [] => println!("  limits:       -"),

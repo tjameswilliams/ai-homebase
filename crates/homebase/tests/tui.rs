@@ -234,6 +234,8 @@ fn sample() -> Model {
             note: None,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old_key: None,
         },
         ClientView {
             name: "macbook".into(),
@@ -248,6 +250,8 @@ fn sample() -> Model {
             note: None,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old_key: None,
         },
     ]);
 
@@ -831,6 +835,8 @@ fn the_dialogs_look_like_this() {
                 note: None,
                 last_used_at: None,
                 limits: Vec::new(),
+                rotated_at: None,
+                old_key: None,
             },
             key: "hb_feed00000000000000000000000000000000000000000000".into(),
         })),
@@ -990,6 +996,8 @@ fn the_client_keys_view_looks_like_this() {
         note: Some("the build machines".into()),
         last_used_at: Some(NOW - 140),
         limits: limits.clone(),
+        rotated_at: None,
+        old_key: None,
     });
     clients.push(ClientView {
         name: "old-laptop".into(),
@@ -1004,6 +1012,8 @@ fn the_client_keys_view_looks_like_this() {
         note: None,
         last_used_at: None,
         limits: Vec::new(),
+        rotated_at: None,
+        old_key: None,
     });
 
     // A key with no limits asks nothing of the gateway when it comes into

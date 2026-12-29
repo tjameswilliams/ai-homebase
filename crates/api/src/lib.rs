@@ -671,6 +671,28 @@ pub struct ClientView {
     /// is read from `GET /clients/{name}/limits`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<LimitSpec>,
+    /// Unix seconds of the latest time the key was given a new secret.
+    /// `None` for a key that still has the secret it was created with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_at: Option<i64>,
+    /// The secret the key had before it was last rotated, while that one
+    /// still works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key: Option<OldKey>,
+}
+
+/// The secret a client key had before it was rotated, kept working for a
+/// while so that clients can be moved to the new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OldKey {
+    /// Its first characters, as [`ClientView::prefix`].
+    pub prefix: String,
+    /// Unix seconds after which it is refused.
+    pub until: i64,
+    /// Unix seconds of the latest time it was presented since the
+    /// rotation, to within a few seconds. `None`: not since then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
 }
 
 impl ClientView {
@@ -900,7 +922,25 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// Returned once, when a client key is created. The key cannot be read again.
+/// Gives a client key a new secret. Everything else about the key stays:
+/// its name, role, scope, limits and what was counted under them, grants
+/// and usage history.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateClient {
+    /// How many seconds the secret being replaced goes on working, at most
+    /// [`MAX_KEEP_OLD_SECS`]. Left out or zero: it stops at once. Only one
+    /// earlier secret is ever kept, so one still working from a rotation
+    /// before this one stops now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_old_for: Option<u64>,
+}
+
+/// The longest a replaced secret may go on working: 30 days.
+pub const MAX_KEEP_OLD_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Returned once, when a client key is created or rotated. The key cannot
+/// be read again.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CreatedClient {
     pub client: ClientView,

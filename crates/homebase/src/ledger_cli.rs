@@ -88,6 +88,25 @@ pub(crate) fn ahead(text: &str, now: i64) -> Result<i64> {
     })
 }
 
+/// A length of time as typed, in seconds: `30m`, `24h` or `7d`.
+pub(crate) fn how_long(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let of = |unit: u64| {
+        text[..text.len() - 1]
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| n.checked_mul(unit))
+    };
+    let parsed = match text.as_bytes().last() {
+        Some(b'm') => of(60),
+        Some(b'h') => of(3600),
+        Some(b'd') => of(86_400),
+        _ => None,
+    };
+    parsed.ok_or_else(|| anyhow!("{text:?} is not a length of time; use 30m, 24h or 7d"))
+}
+
 #[derive(Args)]
 pub struct UsageArgs {
     /// Start of the period: 24h, 7d, today, a date (UTC) or Unix seconds

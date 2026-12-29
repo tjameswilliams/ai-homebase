@@ -57,6 +57,7 @@ Version 0.1. It runs on Linux and macOS.
 | The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Since 0.8.0 | |
 | A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Since 0.8.0 | |
 | Amazon Bedrock as a provider with no stored key: each request is signed with the AWS credentials of the place the gateway runs in. Not yet released | |
+| A new secret for a client key, which keeps its scope, limits, grants and usage; the secret it had can go on working for a set time. Not yet released | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -857,6 +858,43 @@ session that began before a key was switched off runs to its end, and so
 does a browser session on the status page that was signed in with a link
 the key asked for, which only reads and ends within twelve hours.
 
+#### A new secret for a key
+
+A key that has leaked, or is simply old, is given a new secret. The key
+stays the same key: its name, role, rules, expiry, note, limits and what
+has been counted under them, the MCP servers it reaches and its usage
+history. Only what a client sends changes.
+
+```bash
+homebase client rotate ci                    # the new key, printed once; the old one stops now
+homebase client rotate ci --keep-old 24h     # the old one works for a day more: 30m, 24h, 7d
+homebase client show ci                      # when it was rotated, and whether the old one is still used
+homebase client rotate ci --end-old          # stop the old one before its time
+```
+
+- **Without `--keep-old`** the secret the key had is refused from the next
+  request on, as an unknown key. This is the one for a leak.
+- **With `--keep-old`** both secrets are the key until the time is up, at
+  most 30 days, so clients can be moved one at a time. Requests made with
+  either count as the same key's, under the same limits.
+  `homebase client show` gives the first characters of the old secret, when
+  it stops, and when it was last presented, to within a few seconds, so you
+  can see when nothing uses it any more.
+- **Only one earlier secret is kept.** Rotating again while an old one
+  still works stops that one, and keeps the secret just replaced only if
+  `--keep-old` is given again.
+- **A key that is switched off or has expired** can be rotated, and stays
+  off or expired.
+- **A key declared in the config file** has its secret there, and is
+  changed there.
+
+A rotation is written to the audit log. The new key is shown once and kept
+only as a hash, like the first. Rotating an `admin` key
+[waits for a passkey](#approving-sensitive-changes) once one is enrolled,
+and the new key is then shown on the approval page: a new secret for an
+administrator's key is a new way in as an administrator. Whoever holds a
+key cannot rotate it without the `admin` role.
+
 A key given a whole provider is checked by the address alone, and its
 requests pass through unread as every request always has. A key given only
 some of a provider's models is different: the model is in the body, so the
@@ -1046,7 +1084,7 @@ interface, the admin API, the admin socket or an agent over MCP.
 | A change that sends a provider's requests, or its balance check, to an address it did not use before | Switching a provider on or off, timeouts, prices, paths on the same address |
 | Replacing or deleting a provider key | Entering a provider's first key |
 | Removing a provider | Starting balances |
-| Creating a client key with the `admin` role | Client keys with any other role, and removing a client key |
+| Creating a client key with the `admin` role, or giving one a new secret | Client keys with any other role, their new secrets, removing a client key, and stopping the secret a key had before it was rotated |
 | Registering a proxied MCP server, or moving one to another host, port or scheme | Switching one on or off, its timeouts, how its key is sent |
 | Replacing or deleting an MCP server's key, and removing the server | Entering an MCP server's first key |
 | Granting an MCP server to a client key, or more of its tools | Taking a grant away, or narrowing one to some tools |
@@ -1628,6 +1666,8 @@ typed client in `homebase-client`.
 | `GET /clients` | read | client keys, without the keys |
 | `POST /clients`, `DELETE /clients/{name}` | admin | create or revoke a client key |
 | `PATCH /clients/{name}` | admin | change any of: `allow` (the rules for providers and models), `disabled`, `expires_at`, `note`, and `mcp` (the MCP servers the key may reach). What is left out stays as it is; `null` removes an expiry or a note |
+| `POST /clients/{name}/rotate` | admin | give the key a new secret, which is in the answer and nowhere afterwards. The body may be left out, or be `{"keep_old_for": <seconds>}` to keep the secret it had working that long, at most 30 days |
+| `DELETE /clients/{name}/old-key` | admin | stop the secret the key had before it was rotated |
 | `GET /clients/{name}/limits` | read | the key's limits, each with what is used, what is left, when it starts again and how many requests could not be counted |
 | `PUT /clients/{name}/limits` | admin | replace the key's limits; one that stays keeps its count |
 | `GET /mcp-servers`, `GET /mcp-servers/{name}` | read | the proxied MCP servers, without keys |

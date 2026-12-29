@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,9 @@ use arc_swap::ArcSwap;
 use axum::body::Body;
 use homebase_api::{
     AuditEntry, Change, ClientConfig, ClientView, CreateClient, CreateProvider, CreatedClient,
-    EventKind, KeyView, LimitSpec, LimitView, ModelsView, ProviderSpec, ProviderView, Role,
-    Settings, Source, Status, TemplateView, TestResult, UpdateClient, UpdateProvider,
+    EventKind, KeyView, LimitSpec, LimitView, MAX_KEEP_OLD_SECS, ModelsView, OldKey, ProviderSpec,
+    ProviderView, Role, RotateClient, Settings, Source, Status, TemplateView, TestResult,
+    UpdateClient, UpdateProvider,
 };
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
@@ -144,6 +146,28 @@ pub struct ClientCred {
     pub expires_at: Option<i64>,
     /// The limits on what the key may use.
     pub limits: Vec<Arc<Limit>>,
+    /// The secret the key had before it was rotated, while it is kept.
+    pub old: Option<OldCred>,
+}
+
+/// The secret a client key had before it was rotated. It is the same key
+/// in every respect: whoever presents it is that client.
+pub struct OldCred {
+    pub hash: [u8; 32],
+    /// Unix seconds after which it is refused.
+    pub until: i64,
+    /// Unix seconds of the latest time it was presented, 0 for never.
+    /// Shared with the gateway, which writes it down from time to time.
+    pub used: Arc<AtomicI64>,
+}
+
+/// An earlier secret that still works, as the gateway keeps track of it
+/// between one snapshot and the next.
+struct OldKeyUse {
+    hash: [u8; 32],
+    used: Arc<AtomicI64>,
+    /// What of `used` is already in the database.
+    saved: i64,
 }
 
 /// The grants of a client key, read. Grants are checked when they are
@@ -207,10 +231,20 @@ impl Snapshot {
     /// The client whose key the request presents, if any.
     pub fn find_client(&self, headers: &HeaderMap) -> Option<&ClientCred> {
         let presented = crypto::hash_client_key(proxy::presented_key(headers)?);
+        let now = now();
         // Compare against every key so timing does not reveal which matched.
         let mut found = None;
         for client in &self.clients {
             if bool::from(client.hash.ct_eq(&presented)) {
+                found = Some(client);
+            }
+            // The secret a key had before it was rotated is that key too,
+            // until the time it was given runs out.
+            if let Some(old) = &client.old
+                && bool::from(old.hash.ct_eq(&presented))
+                && old.until > now
+            {
+                old.used.fetch_max(now, Ordering::Relaxed);
                 found = Some(client);
             }
         }
@@ -245,6 +279,9 @@ pub struct Gateway {
     /// When a refusal was last written to the audit log, by client key and
     /// what it was refused: `mcp/<server>` or `provider/<name>`.
     refused_mcp: Mutex<HashMap<(String, String), Instant>>,
+    /// The earlier secrets that still work, by client key, and when each
+    /// was last presented.
+    old_key_use: Mutex<HashMap<String, OldKeyUse>>,
     /// Enrolments and approvals under way in browsers.
     ceremonies: Mutex<approval::Ceremonies>,
     /// Browser sessions and the links that lead to the gateway's pages.
@@ -309,6 +346,7 @@ impl Gateway {
             reload_lock: Mutex::new(()),
             models: Mutex::new(HashMap::new()),
             refused_mcp: Mutex::default(),
+            old_key_use: Mutex::default(),
             ceremonies: Mutex::default(),
             web: Mutex::default(),
             events: EventBus::new(),
@@ -450,8 +488,12 @@ impl Gateway {
                 disabled: false,
                 expires_at: None,
                 limits: c.limits.clone(),
+                old: None,
             })
             .collect();
+        let at = now();
+        let mut old_keys = self.old_key_use.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept_old = BTreeSet::new();
         for row in self.store.clients()? {
             if clients.iter().any(|c| c.name == row.name) {
                 tracing::warn!(client = %row.name, "a stored client key is hidden by one of the same name in the config file");
@@ -476,7 +518,35 @@ impl Gateway {
                     }
                 })
                 .collect();
+            // An earlier secret that still works keeps the record of when
+            // it was last presented across snapshots.
+            let old = row.old.filter(|old| old.until > at).map(|old| {
+                let known = old_keys
+                    .get(&row.name)
+                    .filter(|known| known.hash == old.hash)
+                    .map(|known| known.used.clone());
+                let used = known.unwrap_or_else(|| {
+                    let saved = old.last_used_at.unwrap_or(0);
+                    let used = Arc::new(AtomicI64::new(saved));
+                    old_keys.insert(
+                        row.name.clone(),
+                        OldKeyUse {
+                            hash: old.hash,
+                            used: used.clone(),
+                            saved,
+                        },
+                    );
+                    used
+                });
+                kept_old.insert(row.name.clone());
+                OldCred {
+                    hash: old.hash,
+                    until: old.until,
+                    used,
+                }
+            });
             clients.push(ClientCred {
+                old,
                 mcp: grants_of(&row.name, &row.mcp),
                 name: row.name,
                 hash: row.hash,
@@ -487,6 +557,8 @@ impl Gateway {
                 limits,
             });
         }
+        old_keys.retain(|name, _| kept_old.contains(name));
+        drop(old_keys);
         // A limit that is gone takes what was counted under it.
         let live = clients
             .iter()
@@ -1065,15 +1137,161 @@ impl Gateway {
                 note: None,
                 last_used_at: None,
                 limits: c.limits.iter().map(|limit| limit.spec()).collect(),
+                rotated_at: None,
+                old_key: None,
             })
             .collect();
+        let at = now();
+        let old_keys = self.old_key_use.lock().unwrap_or_else(|e| e.into_inner());
         for row in self.store.clients()? {
             if !views.iter().any(|v| v.name == row.name) {
-                views.push(client_view(&row));
+                let mut view = client_view(&row, at);
+                // What is in memory is newer than what was last written.
+                if let (Some(old), Some(known)) = (&mut view.old_key, old_keys.get(&row.name)) {
+                    let used = known.used.load(Ordering::Relaxed);
+                    if used > old.last_used_at.unwrap_or(0) {
+                        old.last_used_at = Some(used);
+                    }
+                }
+                views.push(view);
             }
         }
         views.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(views)
+    }
+
+    /// Write down when each earlier secret was last presented, where that
+    /// is later than what is written. Called on a timer with the request
+    /// log, and when the gateway stops.
+    pub fn flush_old_key_use(&self) {
+        let mut old_keys = self.old_key_use.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, known) in old_keys.iter_mut() {
+            let used = known.used.load(Ordering::Relaxed);
+            if used <= known.saved {
+                continue;
+            }
+            match self.store.note_old_key_use(name, &known.hash, used) {
+                Ok(()) => known.saved = used,
+                Err(e) => tracing::error!(
+                    client = %name,
+                    error = format!("{e:#}"),
+                    "could not save when a client key's earlier secret was last used"
+                ),
+            }
+        }
+    }
+
+    /// Give a client key a new secret, returned here and never again. The
+    /// key stays what it was in every other way. Doing this to an
+    /// administrator's key is a sensitive change, as creating one is.
+    pub fn rotate_client(&self, actor: &str, name: &str, req: RotateClient) -> Op<CreatedClient> {
+        if self.rotatable(name, &req)?.role == Role::Admin {
+            self.gate(
+                actor,
+                Operation::RotateClient {
+                    name: name.to_owned(),
+                    req: req.clone(),
+                },
+            )?;
+        }
+        self.rotate_client_now(actor, name, req)
+    }
+
+    /// Check a request to rotate a client key, and give the key as stored.
+    fn rotatable(&self, name: &str, req: &RotateClient) -> Op<ClientRow> {
+        if self.config.clients.iter().any(|c| c.name == name) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} is declared in the config file, and its secret is changed there"
+            )));
+        }
+        if req
+            .keep_old_for
+            .is_some_and(|secs| secs > MAX_KEEP_OLD_SECS)
+        {
+            return Err(OpError::Invalid(format!(
+                "the secret being replaced can go on working for at most {} days",
+                MAX_KEEP_OLD_SECS / 86_400
+            )));
+        }
+        self.store
+            .clients()?
+            .into_iter()
+            .find(|row| row.name == name)
+            .ok_or_else(|| no_client(name))
+    }
+
+    pub(crate) fn rotate_client_now(
+        &self,
+        actor: &str,
+        name: &str,
+        req: RotateClient,
+    ) -> Op<CreatedClient> {
+        self.rotatable(name, &req)?;
+        let key = crypto::new_client_key()?;
+        let at = now();
+        let keep_old_until = req
+            .keep_old_for
+            .filter(|secs| *secs > 0)
+            .map(|secs| at + secs as i64);
+        let stored = self.store.rotate_client(
+            Audit {
+                actor,
+                action: "client.rotate",
+                target: name,
+                detail: serde_json::json!({ "old_key_until": keep_old_until }),
+            },
+            name,
+            &crypto::hash_client_key(&key),
+            &key[..7],
+            at,
+            keep_old_until,
+        )?;
+        if !stored {
+            return Err(no_client(name));
+        }
+        self.changed(EventKind::ClientChanged {
+            name: name.to_owned(),
+            change: Change::Updated,
+        })?;
+        Ok(CreatedClient {
+            client: self.client(name)?,
+            key,
+        })
+    }
+
+    /// Stop the secret a client key had before it was rotated from working
+    /// any longer.
+    pub fn end_old_key(&self, actor: &str, name: &str) -> Op<ClientView> {
+        if self.config.clients.iter().any(|c| c.name == name) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} is declared in the config file and has one secret, the one written there"
+            )));
+        }
+        let current = self
+            .store
+            .clients()?
+            .into_iter()
+            .find(|row| row.name == name)
+            .ok_or_else(|| no_client(name))?;
+        if !current.old.is_some_and(|old| old.until > now()) {
+            return Err(OpError::Conflict(format!(
+                "client key {name:?} has no earlier secret that still works"
+            )));
+        }
+        self.store.end_old_key(
+            Audit {
+                actor,
+                action: "client.end_old_key",
+                target: name,
+                detail: serde_json::Value::Null,
+            },
+            name,
+        )?;
+        self.changed(EventKind::ClientChanged {
+            name: name.to_owned(),
+            change: Change::Updated,
+        })?;
+        self.client(name)
     }
 
     /// Create a client key. The key is returned here and never again.
@@ -1140,6 +1358,8 @@ impl Gateway {
             note,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old: None,
         };
         self.store.insert_client(
             Audit {
@@ -1159,7 +1379,7 @@ impl Gateway {
             change: Change::Created,
         })?;
         Ok(CreatedClient {
-            client: client_view(&row),
+            client: client_view(&row, row.created_at),
             key,
         })
     }
@@ -1619,7 +1839,9 @@ fn view_of(row: ProviderRow) -> ProviderView {
     }
 }
 
-fn client_view(row: &ClientRow) -> ClientView {
+/// A stored key as it is shown at `at`, in Unix seconds: an earlier secret
+/// whose time has run out is no longer part of it.
+fn client_view(row: &ClientRow, at: i64) -> ClientView {
     ClientView {
         name: row.name.clone(),
         role: row.role,
@@ -1633,6 +1855,16 @@ fn client_view(row: &ClientRow) -> ClientView {
         note: row.note.clone(),
         last_used_at: row.last_used_at,
         limits: row.limits.clone(),
+        rotated_at: row.rotated_at,
+        old_key: row
+            .old
+            .as_ref()
+            .filter(|old| old.until > at)
+            .map(|old| OldKey {
+                prefix: old.prefix.clone(),
+                until: old.until,
+                last_used_at: old.last_used_at,
+            }),
     }
 }
 
@@ -2107,6 +2339,11 @@ mod tests {
                  ALTER TABLE client_keys DROP COLUMN expires_at;
                  ALTER TABLE client_keys DROP COLUMN note;
                  ALTER TABLE client_keys DROP COLUMN last_used_at;
+                 ALTER TABLE client_keys DROP COLUMN rotated_at;
+                 ALTER TABLE client_keys DROP COLUMN old_hash;
+                 ALTER TABLE client_keys DROP COLUMN old_prefix;
+                 ALTER TABLE client_keys DROP COLUMN old_until;
+                 ALTER TABLE client_keys DROP COLUMN old_last_used_at;
                  PRAGMA user_version = 1;",
             )
             .unwrap();

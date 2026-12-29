@@ -22,8 +22,8 @@ use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
     CreateMcpServer, CreateProvider, CreatedClient, Enrolment, Event, EventKind, LimitView,
     McpServerView, McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange, ProviderView,
-    RequestRecord, Role, SetAnchor, SetKey, SetLimits, Settings, Status, TemplateView, TestResult,
-    UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
+    RequestRecord, Role, RotateClient, SetAnchor, SetKey, SetLimits, Settings, Status,
+    TemplateView, TestResult, UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -251,6 +251,11 @@ pub fn router(gateway: Arc<Gateway>) -> Router<Arc<Gateway>> {
             "/clients/{name}",
             axum::routing::delete(remove_client).patch(update_client),
         )
+        .route("/clients/{name}/rotate", post(rotate_client))
+        .route(
+            "/clients/{name}/old-key",
+            axum::routing::delete(end_old_key),
+        )
         .route(
             "/clients/{name}/limits",
             get(client_limits).put(set_client_limits),
@@ -451,6 +456,34 @@ async fn update_client(
 ) -> Api<ClientView> {
     require(&caller, Role::Admin)?;
     Ok(Json(gw.update_client(&caller.actor, &name, body(req)?)?))
+}
+
+/// Give a client key a new secret, which is in the answer and nowhere
+/// else afterwards. The body may be left out.
+async fn rotate_client(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    sent: axum::body::Bytes,
+) -> Api<CreatedClient> {
+    require(&caller, Role::Admin)?;
+    let req: RotateClient = if sent.is_empty() {
+        RotateClient::default()
+    } else {
+        serde_json::from_slice(&sent)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", e.to_string()))?
+    };
+    Ok(Json(gw.rotate_client(&caller.actor, &name, req)?))
+}
+
+/// Stop the secret a client key had before it was rotated.
+async fn end_old_key(
+    State(gw): State<Arc<Gateway>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Api<ClientView> {
+    require(&caller, Role::Admin)?;
+    Ok(Json(gw.end_old_key(&caller.actor, &name)?))
 }
 
 /// A client key's limits, each with what has been used under it.

@@ -792,6 +792,7 @@ impl Gateway {
             }
             self.flush_requests();
             self.flush_limits();
+            self.flush_old_key_use();
             if last_prune.elapsed() >= PRUNE_EVERY {
                 last_prune = Instant::now();
                 self.prune_requests();
@@ -800,6 +801,7 @@ impl Gateway {
         poller.abort();
         self.flush_requests();
         self.flush_limits();
+        self.flush_old_key_use();
     }
 }
 

@@ -834,12 +834,82 @@ async fn the_cli_manages_a_daemon_whose_state_survives_a_restart() {
     ok(cli(dir, &["client", "unlimit", "laptop", "--all"]));
     assert!(!doctor().contains("limit"));
 
+    // A key is given a new secret, printed once and alone on standard
+    // output, and the one it had is kept working for as long as was asked.
+    let turned = ok(cli(dir, &["client", "add", "turned"])).trim().to_owned();
+    let rotated = cli(dir, &["client", "rotate", "turned", "--keep-old", "2h"]);
+    let said = String::from_utf8_lossy(&rotated.stderr).into_owned();
+    let turned_new = ok(rotated).trim().to_owned();
+    assert!(turned_new.starts_with("hb_") && turned_new.len() == 51 && turned_new != turned);
+    assert!(
+        said.contains(&format!("({}...) goes on working until", &turned[..7]))
+            && said.contains("homebase client rotate turned --end-old"),
+        "{said}"
+    );
+    let shown = ok(cli(dir, &["client", "show", "turned"]));
+    assert!(
+        shown.contains(&format!("key:          {}...", &turned_new[..7]))
+            && shown.contains(&format!("old key:      {}... works until", &turned[..7]))
+            && shown.contains("not used since the rotation")
+            && !shown.contains("rotated:      -"),
+        "{shown}"
+    );
+    let as_json: serde_json::Value = serde_json::from_str(&ok(cli(
+        dir,
+        &["client", "rotate", "turned", "--keep-old", "30m", "--json"],
+    )))
+    .unwrap();
+    let turned_last = as_json["key"].as_str().unwrap().to_owned();
+    assert_eq!(as_json["client"]["old_key"]["prefix"], turned_new[..7]);
+    assert!(ok(cli(dir, &["client", "rotate", "turned", "--end-old"])).contains("no longer works"));
+    assert!(!ok(cli(dir, &["client", "show", "turned"])).contains("old key:"));
+    assert!(
+        fails(cli(dir, &["client", "rotate", "turned", "--end-old"]))
+            .contains("no earlier secret that still works")
+    );
+    assert!(
+        fails(cli(
+            dir,
+            &["client", "rotate", "turned", "--keep-old", "31d"]
+        ))
+        .contains("at most 30 days")
+    );
+    assert!(
+        fails(cli(
+            dir,
+            &["client", "rotate", "turned", "--keep-old", "soon"]
+        ))
+        .contains("not a length of time")
+    );
+    assert!(
+        !cli(
+            dir,
+            &[
+                "client",
+                "rotate",
+                "turned",
+                "--keep-old",
+                "1h",
+                "--end-old"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(ok(cli(dir, &["client", "show", "laptop"])).contains("rotated:      -"));
+
     // The key is not on disk in plain text anywhere in the state directory.
     for entry in std::fs::read_dir(dir.join("state")).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
             let bytes = std::fs::read(&path).unwrap();
-            for secret in [UPSTREAM_KEY, client_key.as_str()] {
+            for secret in [
+                UPSTREAM_KEY,
+                client_key.as_str(),
+                turned.as_str(),
+                turned_new.as_str(),
+                turned_last.as_str(),
+            ] {
                 assert!(
                     !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
                     "{} contains a key in plain text",

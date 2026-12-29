@@ -12,8 +12,8 @@ use homebase_api::{
     AddPasskey, AskPage, AuditEntry, Awaiting, BalanceView, ClientConfig, ClientView, CreateClient,
     CreateMcpServer, CreateProvider, CreatedClient, Enrolment, ErrorBody, Event, LimitSpec,
     LimitView, McpServerView, McpTestResult, ModelsView, PageLink, PasskeyView, PendingChange,
-    ProviderView, RequestRecord, SetAnchor, SetKey, SetLimits, Settings, Status, TemplateView,
-    TestResult, UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
+    ProviderView, RequestRecord, RotateClient, SetAnchor, SetKey, SetLimits, Settings, Status,
+    TemplateView, TestResult, UpdateClient, UpdateMcpServer, UpdateProvider, UsageBy, UsageReport,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -413,6 +413,20 @@ impl Client {
         self.call::<serde_json::Value>(Method::DELETE, &format!("/clients/{name}"), None)
             .await
             .map(|_| ())
+    }
+
+    /// Give a client key a new secret, which is in the answer and cannot
+    /// be read again.
+    pub async fn rotate_client(&self, name: &str, req: &RotateClient) -> Result<CreatedClient> {
+        self.with_body(Method::POST, &format!("/clients/{name}/rotate"), req)
+            .await
+    }
+
+    /// Stop the secret a client key had before it was rotated.
+    pub async fn end_old_key(&self, name: &str) -> Result<ClientView> {
+        self.call(Method::DELETE, &format!("/clients/{name}/old-key"), None)
+            .await?
+            .ok_or_else(empty)
     }
 
     /// Replace the MCP servers a client key may reach.

@@ -198,6 +198,8 @@ fn sample() -> Model {
             note: None,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old_key: None,
         },
         ClientView {
             name: "macbook".into(),
@@ -212,6 +214,8 @@ fn sample() -> Model {
             note: None,
             last_used_at: None,
             limits: Vec::new(),
+            rotated_at: None,
+            old_key: None,
         },
     ]);
     // One MCP server in use, and one the config file declares.
@@ -517,6 +521,8 @@ fn limited_key() -> Model {
         note: Some("the build machines".into()),
         last_used_at: Some(NOW - 140),
         limits: limits.clone(),
+        rotated_at: None,
+        old_key: None,
     });
     model.selected.client = 2;
     let standing = |limit: &LimitSpec, used: &str, resets_in: i64, unmetered: u64| {
@@ -607,6 +613,36 @@ fn a_client_key_shows_what_it_may_use_and_what_it_has_used() {
             "switched off: refused everywhere until it is switched on",
             "nothing: no rule names a provider",
         ],
+    );
+
+    // One that was given a new secret says when, and what is left of the
+    // secret it had.
+    let mut model = limited_key();
+    let Loadable::Ready(clients) = &mut model.clients else {
+        unreachable!()
+    };
+    clients[2].rotated_at = Some(NOW - 3 * 3600);
+    clients[2].old_key = Some(homebase_api::OldKey {
+        prefix: "hb_01d0".into(),
+        until: NOW + 21 * 3600,
+        last_used_at: None,
+    });
+    let (labels, _) = shown(&model, None);
+    has(
+        &labels,
+        &[
+            "starts hb_7a1e… · created 12d ago · last used 2m ago · rotated 3h ago",
+            "starts hb_01d0… · stops working in 21h · not used since the rotation",
+        ],
+    );
+    let Loadable::Ready(clients) = &mut model.clients else {
+        unreachable!()
+    };
+    clients[2].old_key.as_mut().unwrap().last_used_at = Some(NOW - 300);
+    let (labels, _) = shown(&model, None);
+    has(
+        &labels,
+        &["starts hb_01d0… · stops working in 21h · last used 5m ago"],
     );
 
     // Coming to a key with limits asks the gateway what it has used.

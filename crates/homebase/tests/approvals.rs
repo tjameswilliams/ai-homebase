@@ -13,7 +13,7 @@ use common::{spawn_in, spawn_mock, spawn_with_socket};
 use homebase::Config;
 use homebase_api::{
     AddPasskey, CreateClient, CreateMcpServer, CreateProvider, McpServerSpec, PendingChange,
-    PendingState, ProviderSpec, Role, SurfaceSpec, UpdateMcpServer, UpdateProvider,
+    PendingState, ProviderSpec, Role, RotateClient, SurfaceSpec, UpdateMcpServer, UpdateProvider,
 };
 use homebase_client::{Client, Endpoint, Error};
 use serde_json::{Value, json};
@@ -1445,4 +1445,124 @@ async fn lending_the_gateways_aws_credentials_waits_for_a_passkey() {
     );
     // And one that signs is given no key.
     assert!(local.provider("acme").await.unwrap().signing.is_none());
+}
+
+#[tokio::test]
+async fn a_new_secret_for_an_administrators_key_waits_for_a_passkey() {
+    let Setup {
+        running,
+        local,
+        browser,
+        phone,
+        ..
+    } = enrolled().await;
+    let over_http = |token: &str| {
+        Client::new(Endpoint::Http {
+            base: running.url(),
+            token: Some(token.to_owned()),
+        })
+        .unwrap()
+    };
+    let change = held(
+        local
+            .create_client(&CreateClient {
+                name: "boss".into(),
+                role: Role::Admin,
+                ..CreateClient::default()
+            })
+            .await,
+    );
+    let (status, done) = browser.approve(link(&change), &phone).await;
+    assert_eq!(status, 200, "{done}");
+    let first = done["client_key"].as_str().unwrap().to_owned();
+    local
+        .create_client(&CreateClient {
+            name: "plain".into(),
+            role: Role::Inference,
+            ..CreateClient::default()
+        })
+        .await
+        .unwrap();
+
+    // A key that is no administrator's is rotated at once, as it is made.
+    let plain = local
+        .rotate_client("plain", &RotateClient::default())
+        .await
+        .unwrap();
+    assert!(plain.client.rotated_at.is_some());
+
+    // An administrator's waits, whoever asks: a new secret for it is a new
+    // way in as an administrator.
+    let change = held(
+        local
+            .rotate_client(
+                "boss",
+                &RotateClient {
+                    keep_old_for: Some(7200),
+                },
+            )
+            .await,
+    );
+    assert_eq!(
+        (change.action.as_str(), change.target.as_str()),
+        ("client.rotate", "boss")
+    );
+    let details: Vec<(&str, &str)> = change
+        .details
+        .iter()
+        .map(|d| (d.label.as_str(), d.value.as_str()))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            (
+                "The secret it has now",
+                "goes on working for 2 hours after this is approved"
+            ),
+            (
+                "The new key",
+                "shown once, on the approval page, to whoever approves"
+            ),
+        ]
+    );
+    let boss = |clients: Vec<homebase_api::ClientView>| {
+        clients.into_iter().find(|c| c.name == "boss").unwrap()
+    };
+    assert_eq!(boss(local.clients().await.unwrap()).rotated_at, None);
+
+    // The new secret goes to the person who approves, and to nobody else.
+    let (status, done) = browser.approve(link(&change), &phone).await;
+    assert_eq!(status, 200, "{done}");
+    let second = done["client_key"].as_str().expect("the new key").to_owned();
+    assert_ne!(second, first);
+    let decided = serde_json::to_string(&local.pending(true).await.unwrap()).unwrap();
+    assert!(!decided.contains(&second));
+    let now = boss(over_http(&second).clients().await.unwrap());
+    assert_eq!(now.prefix, &second[..7]);
+    assert_eq!(now.old_key.as_ref().unwrap().prefix, &first[..7]);
+    // The time it was given runs from the approval.
+    assert!(now.old_key.unwrap().until >= now.rotated_at.unwrap() + 7200);
+    assert!(over_http(&first).clients().await.is_ok());
+
+    // The key cannot give itself a new secret alone either.
+    let change = held(
+        over_http(&second)
+            .rotate_client("boss", &RotateClient::default())
+            .await,
+    );
+    assert!(
+        change
+            .details
+            .iter()
+            .any(|d| d.value == "stops working when this is approved"),
+        "{:?}",
+        change.details
+    );
+    local.withdraw_pending(&change.id).await.unwrap();
+
+    // Stopping the earlier secret only takes a way in away, so it is done
+    // at once.
+    local.end_old_key("boss").await.unwrap();
+    assert!(over_http(&first).clients().await.is_err());
+    assert!(over_http(&second).clients().await.is_ok());
 }

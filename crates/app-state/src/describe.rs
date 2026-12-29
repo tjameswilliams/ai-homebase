@@ -714,7 +714,25 @@ pub fn client(model: &Model, c: &ClientView) -> Lines {
         None if c.source == Source::Config => {}
         None => key.push("never used".to_owned()),
     }
+    if let Some(at) = c.rotated_at {
+        key.push(format!("rotated {}", format::ago(model.now, at)));
+    }
     sheet.row("Key", key.join(" · "));
+    // The secret it had before it was rotated, while that one still works.
+    if let Some(old) = &c.old_key {
+        sheet.row(
+            "Old key",
+            format!(
+                "starts {}… · stops working {} · {}",
+                old.prefix,
+                format::until(model.now, old.until),
+                match old.last_used_at {
+                    Some(at) => format!("last used {}", format::ago(model.now, at)),
+                    None => "not used since the rotation".to_owned(),
+                }
+            ),
+        );
+    }
 
     // What it may send inference to.
     if c.allow.iter().any(|rule| rule == ALL_PROVIDERS) {

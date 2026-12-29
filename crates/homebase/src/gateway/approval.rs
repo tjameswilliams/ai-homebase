@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use homebase_api::{
     ALL_MCP_SERVERS, AddPasskey, Approvals, CreateClient, CreateMcpServer, CreateProvider,
     CreatedClient, Detail, Enrolment, EventKind, PasskeyView, PendingChange, PendingState, Role,
-    UpdateMcpServer, UpdateProvider,
+    RotateClient, UpdateMcpServer, UpdateProvider,
 };
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{
@@ -79,6 +79,11 @@ pub(super) enum Operation {
     CreateClient {
         req: CreateClient,
     },
+    /// A new secret for an administrator's key.
+    RotateClient {
+        name: String,
+        req: RotateClient,
+    },
     AddPasskey {
         name: String,
     },
@@ -113,7 +118,7 @@ pub(super) enum Operation {
 pub enum Applied {
     Done,
     /// A client key, shown once to the person who approved it.
-    Client(CreatedClient),
+    Client(Box<CreatedClient>),
     /// Where the passkey that was allowed is enrolled.
     Enrolment(Enrolment),
 }
@@ -246,6 +251,17 @@ fn grants_in_words(servers: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// A length of time in its largest unit that divides it: `36 hours`.
+fn span_in_words(secs: u64) -> String {
+    let (count, unit) = match secs {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s % 3600 == 0 => (s / 3600, "hour"),
+        s if s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 fn detail(label: &str, value: impl Into<String>) -> Detail {
@@ -615,6 +631,27 @@ impl Gateway {
                     details
                 },
             ),
+            Operation::RotateClient { name, req } => (
+                "client.rotate",
+                name.clone(),
+                format!("Give the client key {name:?}, an administrator's, a new secret"),
+                vec![
+                    detail(
+                        "The secret it has now",
+                        match req.keep_old_for.filter(|secs| *secs > 0) {
+                            Some(secs) => format!(
+                                "goes on working for {} after this is approved",
+                                span_in_words(secs)
+                            ),
+                            None => "stops working when this is approved".to_owned(),
+                        },
+                    ),
+                    detail(
+                        "The new key",
+                        "shown once, on the approval page, to whoever approves",
+                    ),
+                ],
+            ),
             Operation::AddPasskey { name } => (
                 "passkey.add",
                 name.clone(),
@@ -767,7 +804,12 @@ impl Gateway {
                 self.clear_key_now(actor, &name)?;
                 Applied::Done
             }
-            Operation::CreateClient { req } => Applied::Client(self.create_client_now(actor, req)?),
+            Operation::CreateClient { req } => {
+                Applied::Client(Box::new(self.create_client_now(actor, req)?))
+            }
+            Operation::RotateClient { name, req } => {
+                Applied::Client(Box::new(self.rotate_client_now(actor, &name, req)?))
+            }
             Operation::AddPasskey { name } => {
                 let origin = self
                     .approval_origin()?
