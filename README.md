@@ -56,8 +56,8 @@ Version 0.1. It runs on Linux and macOS.
 | Client keys limited to some providers and models, switched off and on, and given an expiry; usage reported for one key; limits on the requests, tokens and money a key may use; client keys granted only some tools of a proxied MCP server; WebSocket sessions of a key whose model matters, read message by message; a key's scope and limits shown in the terminal interface and the desktop window. Since 0.7.0 | |
 | The log as JSON, figures for a monitoring system at `/api/v1/metrics`, and the address each request came from in the request log. Since 0.8.0 | |
 | A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Since 0.8.0 | |
-| Amazon Bedrock as a provider with no stored key: each request is signed with the AWS credentials of the place the gateway runs in. Not yet released | |
-| A new secret for a client key, which keeps its scope, limits, grants and usage; the secret it had can go on working for a set time. Not yet released | |
+| Amazon Bedrock as a provider with no stored key: each request is signed with the AWS credentials of the place the gateway runs in. Since 0.9.0 | |
+| A new secret for a client key, which keeps its scope, limits, grants and usage; the secret it had can go on working for a set time. Since 0.9.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
@@ -1303,7 +1303,7 @@ the wrapped key is there and the running gateway says its master key came
 from KMS, since the copy is otherwise the only way to what is stored. If the
 service does not start, the unit is put back as it was and the copy stays.
 
-The command comes with the release after 0.8.0. From then on the key is
+The command comes with 0.9.0. From then on the key is
 only in `/var/lib/homebase/master.key.kms`, and
 `homebase service install`, run again for an upgrade, makes no new key and
 names no credential. The master key itself does not change, so one written
