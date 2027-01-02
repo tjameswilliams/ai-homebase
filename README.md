@@ -58,7 +58,7 @@ Version 0.1. It runs on Linux and macOS.
 | A container image of the gateway, and the master key kept wrapped by a key in AWS KMS. Since 0.8.0 | |
 | Amazon Bedrock as a provider with no stored key: each request is signed with the AWS credentials of the place the gateway runs in. Since 0.9.0 | |
 | A new secret for a client key, which keeps its scope, limits, grants and usage; the secret it had can go on working for a set time. Since 0.9.0 | |
-| opencode told by the gateway which proxied MCP servers its client key was granted. Not yet released | |
+| opencode told by the gateway which proxied MCP servers its client key was granted. Since 0.10.0 | |
 
 Until a passkey is enrolled, the command line, the terminal interface, the
 desktop window and an agent holding an `admin` key apply every change
