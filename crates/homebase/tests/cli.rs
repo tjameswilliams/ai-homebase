@@ -1646,6 +1646,7 @@ async fn an_agent_on_this_machine_reaches_the_mcp_server_over_stdio() {
     );
     assert!(settings.contains("claude mcp add --transport http homebase"));
     assert!(settings.contains("homebase mcp stdio --role read"));
+    assert!(settings.contains(&format!("opencode auth login {}\n", daemon.url())));
     assert!(settings.contains("<client key>") && !settings.contains("hb_"));
     let elsewhere = ok(cli(
         dir,

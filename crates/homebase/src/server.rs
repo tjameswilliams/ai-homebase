@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
 
 use crate::admin::{self, LocalSocket};
+use crate::discover;
 use crate::gateway::Gateway;
 use crate::mcp;
 use crate::pages;
@@ -62,6 +63,7 @@ pub fn tcp_router(gateway: Arc<Gateway>) -> Router {
         .nest("/api/v1", admin::router(gateway.clone()))
         .merge(mcp_routes(gateway.clone()))
         .merge(pages::router())
+        .merge(discover::router())
         .fallback(proxy::handle)
         .layer(axum::middleware::from_fn(refuse_funnel))
         // Outermost, so that it sees every request and every answer.

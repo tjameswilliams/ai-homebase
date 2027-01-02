@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
+use homebase::discover::KEY_FILE;
 use homebase_api::{
     AuthSpec, CreateMcpServer, McpServerSpec, McpServerView, NamedAuth, Role, Source,
     UpdateMcpServer,
@@ -592,6 +593,7 @@ async fn settings(cli: &Cli, gateway_url: Option<String>) -> Result<()> {
             "url": url,
             "header": {"name": "Authorization", "value": "Bearer <client key>"},
             "stdio": ["homebase", "mcp", "stdio", "--role", "read"],
+            "opencode_sign_in": ["opencode", "auth", "login", base.trim_end_matches('/')],
         }));
     }
     println!("The gateway's MCP server is at {url}");
@@ -618,6 +620,10 @@ async fn settings(cli: &Cli, gateway_url: Option<String>) -> Result<()> {
     println!("For an agent on this machine, without a key (through the admin socket):");
     println!("  claude mcp add homebase -- homebase mcp stdio --role read");
     println!("  opencode mcp add homebase -- homebase mcp stdio --role read");
+    println!();
+    println!("To give opencode every MCP server its client key was granted, and the ones");
+    println!("granted later, save the key in ~/{KEY_FILE} and run once:");
+    println!("  opencode auth login {}", base.trim_end_matches('/'));
     println!();
     println!("No tool can read or set a provider key. Enter keys yourself, with");
     println!("  homebase provider set-key <name>");

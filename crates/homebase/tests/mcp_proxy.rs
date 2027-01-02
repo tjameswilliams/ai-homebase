@@ -13,7 +13,7 @@ use common::{CLIENT_KEY, UPSTREAM_KEY, spawn_gateway, spawn_mock, spawn_with_soc
 use homebase::Config;
 use homebase_api::{
     ALL_MCP_SERVERS, AuthSpec, Change, CreateClient, CreateMcpServer, EventKind, McpServerSpec,
-    Role, Source, UpdateMcpServer, UsageBy,
+    Role, Source, UpdateClient, UpdateMcpServer, UsageBy,
 };
 use homebase_client::{Client, Endpoint, Error};
 use http::StatusCode;
@@ -286,6 +286,158 @@ async fn a_server_is_reached_only_with_a_key_that_was_granted_it() {
         .map(|entry| (entry.actor.as_str(), entry.target.as_str()))
         .collect();
     assert_eq!(refused, [("other", "tools")]);
+}
+
+/// What opencode is told at `path`, asked as `key` and by way of `headers`.
+async fn told(
+    gw: std::net::SocketAddr,
+    path: &str,
+    key: Option<&str>,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut request = reqwest::Client::new().get(format!("http://{gw}{path}"));
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().await.unwrap()
+}
+
+const DISCOVERY: &str = "/.well-known/opencode";
+const DISCOVERED: &str = "/.well-known/opencode/config";
+
+fn servers(settings: &Value) -> Vec<&str> {
+    settings["mcp"]["servers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+#[tokio::test]
+async fn opencode_is_told_the_servers_its_key_was_granted_and_no_others() {
+    let mock = spawn_mock().await;
+    let gw = spawn_gateway(config_for(mock.addr)).await;
+
+    // How to sign in is open to anyone, and says nothing about what is here.
+    let resp = told(gw, DISCOVERY, None, &[]).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let manifest = json(resp).await;
+    assert_eq!(manifest["auth"]["env"], "HOMEBASE_CLIENT_KEY");
+    assert_eq!(
+        manifest["remote_config"]["url"],
+        format!("http://{gw}{DISCOVERED}")
+    );
+    let text = manifest.to_string();
+    for private in ["tools", "custom", "quiet", "laptop"] {
+        assert!(!text.contains(private), "{text}");
+    }
+
+    // The settings are for a key, and only what that key was granted.
+    for (key, expected) in [
+        (None, "missing_client_key"),
+        (Some("not-a-key"), "invalid_client_key"),
+    ] {
+        let resp = told(gw, DISCOVERED, key, &[]).await;
+        assert_eq!(refusal(&resp), (401, expected.to_owned()));
+    }
+    let resp = told(gw, DISCOVERED, Some(CLIENT_KEY), &[]).await;
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let settings = json(resp).await;
+    assert_eq!(
+        servers(&settings),
+        ["custom", "dead", "open", "quiet", "tools"]
+    );
+    assert_eq!(
+        settings["mcp"]["servers"]["tools"],
+        serde_json::json!({
+            "type": "remote",
+            "url": format!("http://{gw}/mcp/tools"),
+            "oauth": false,
+            "headers": { "Authorization": "Bearer {env:HOMEBASE_CLIENT_KEY}" },
+        })
+    );
+    let text = settings.to_string();
+    assert!(!text.contains(CLIENT_KEY) && !text.contains(UPSTREAM_KEY));
+    assert!(!text.contains(&mock.addr.to_string()), "{text}");
+
+    let none = json(told(gw, DISCOVERED, Some(OTHER_KEY), &[]).await).await;
+    assert!(servers(&none).is_empty());
+    let every = json(told(gw, DISCOVERED, Some(EVERY_KEY), &[]).await).await;
+    assert_eq!(servers(&every).len(), 5);
+
+    // Behind a proxy that ends HTTPS, the addresses are the proxy's. What a
+    // caller says its address is never reaches the command it is to run.
+    let proxied = [
+        ("host", "box.example.ts.net:8787"),
+        ("x-forwarded-proto", "https"),
+    ];
+    let outside = json(told(gw, DISCOVERED, Some(CLIENT_KEY), &proxied).await).await;
+    assert_eq!(
+        outside["mcp"]["servers"]["tools"]["url"],
+        "https://box.example.ts.net:8787/mcp/tools"
+    );
+    let outside = json(told(gw, DISCOVERY, None, &proxied).await).await;
+    assert_eq!(
+        outside["remote_config"]["url"],
+        format!("https://box.example.ts.net:8787{DISCOVERED}")
+    );
+    assert_eq!(outside["auth"], manifest["auth"]);
+}
+
+#[tokio::test]
+async fn what_opencode_is_told_follows_the_registry_and_the_key() {
+    let mock = spawn_mock().await;
+    let config = Config::from_toml("", std::path::Path::new("."), &|_| None).unwrap();
+    let running = spawn_with_socket(config).await;
+    let admin = socket_client(&running);
+    let key = new_key(&admin, "editor", Role::Inference).await;
+    let found = async || {
+        let settings = json(told(running.addr, DISCOVERED, Some(&key), &[]).await).await;
+        servers(&settings)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    admin
+        .create_mcp_server(&server("notes", format!("http://{}/open", mock.addr)))
+        .await
+        .unwrap();
+    assert!(found().await.is_empty(), "registered, and not granted");
+    // Some of a server's tools are enough to be told of the server.
+    admin
+        .set_client_grants("editor", &grant(&["notes/search*"]))
+        .await
+        .unwrap();
+    assert_eq!(found().await, ["notes"]);
+    let switched = |on: bool| UpdateMcpServer {
+        enabled: Some(on),
+        ..UpdateMcpServer::default()
+    };
+    admin
+        .update_mcp_server("notes", &switched(false))
+        .await
+        .unwrap();
+    assert!(found().await.is_empty(), "switched off");
+    admin
+        .update_mcp_server("notes", &switched(true))
+        .await
+        .unwrap();
+    assert_eq!(found().await, ["notes"]);
+
+    // A key that is switched off is told nothing.
+    let off = UpdateClient {
+        disabled: Some(true),
+        ..UpdateClient::default()
+    };
+    admin.update_client("editor", &off).await.unwrap();
+    let resp = told(running.addr, DISCOVERED, Some(&key), &[]).await;
+    assert_eq!(refusal(&resp), (401, "client_key_disabled".into()));
 }
 
 #[tokio::test]

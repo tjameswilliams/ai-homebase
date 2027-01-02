@@ -14,6 +14,7 @@ mod body;
 mod clientcfg;
 pub mod config;
 pub mod crypto;
+pub mod discover;
 pub mod events;
 mod form;
 mod gate;
